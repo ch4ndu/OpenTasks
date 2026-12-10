@@ -188,4 +188,11 @@ class AccountSessionUiContractTest {
             )
         )
     }
+
+    @Test
+    fun idleTransitionKeepsRetryAfterDismissingOfflineErrorUntilRestoreStarts() {
+        assertTrue(shouldShowAccountRetry(null, AccountUiError.CONNECTION_UNAVAILABLE, hasPendingTransition = true))
+        assertTrue(shouldShowAccountRetry(null, null, hasPendingTransition = true))
+        assertFalse(shouldShowAccountRetry(AccountOperation.RESTORING, null, hasPendingTransition = true))
+    }
 }

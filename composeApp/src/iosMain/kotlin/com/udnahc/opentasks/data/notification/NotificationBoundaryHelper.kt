@@ -40,6 +40,7 @@ object NotificationBoundaryHelper : KoinComponent {
                 finish(boundary?.accountId, boundary?.boundaryEpoch?.toString())
             } catch (error: CancellationException) {
                 finish(null, null)
+                throw error
             } catch (error: Exception) {
                 log.e(error) { "Unable to restore the account boundary for delivered-notification cleanup" }
                 finish(null, null)
@@ -71,6 +72,7 @@ object NotificationBoundaryHelper : KoinComponent {
                 if (accepted != true) finish(false)
             } catch (error: CancellationException) {
                 finish(false)
+                throw error
             } catch (error: Exception) {
                 log.e(error) { "Unable to validate the account boundary for notification presentation" }
                 finish(false)

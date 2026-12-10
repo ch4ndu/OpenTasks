@@ -1,5 +1,10 @@
 package com.udnahc.opentasks.di
 
+import com.udnahc.opentasks.domain.usecase.task.QuickTaskCreationContext
+import com.udnahc.opentasks.viewmodel.ShortlistViewModel
+import com.udnahc.opentasks.viewmodel.NoteViewModel
+import com.udnahc.opentasks.viewmodel.AuthViewModel
+import com.udnahc.opentasks.viewmodel.QuickAddTaskViewModel
 import androidx.room.Room
 import androidx.room.RoomDatabase
 import com.udnahc.opentasks.data.auth.AccountBoundaryExecutor
@@ -84,6 +89,10 @@ class WaveSixDiResolutionTest {
                 get<com.udnahc.opentasks.viewmodel.BulkTasksViewModel> { parametersOf(null) }
                 get<com.udnahc.opentasks.viewmodel.BulkTasksViewModel> { parametersOf(TaskListFilter.Today) }
                 get<com.udnahc.opentasks.viewmodel.NoteTasksViewModel> { parametersOf("note") }
+                get<AuthViewModel>()
+                get<QuickAddTaskViewModel> { parametersOf(QuickTaskCreationContext()) }
+                get<NoteViewModel>()
+                get<ShortlistViewModel>()
                 get<MatrixViewModel>()
                 get<TaskFormViewModel>()
                 get<ImportCsvViewModel>()

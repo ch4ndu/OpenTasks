@@ -1,5 +1,6 @@
 package com.udnahc.opentasks.domain.time
 
+import com.udnahc.opentasks.data.extensions.MILLIS_PER_HOUR
 import kotlinx.cinterop.ExperimentalForeignApi
 import platform.Foundation.NSDate
 import platform.Foundation.NSDateFormatter
@@ -38,7 +39,7 @@ actual class LocalizedDateTimeFormatter actual constructor() : DateTimeTextForma
         format(localMillis, "jm")
 
     override fun formatHour(hour: Int): String =
-        format((((hour % 24) + 24) % 24) * 60L * 60L * 1000L, "j")
+        format((((hour % 24) + 24) % 24) * MILLIS_PER_HOUR, "j")
 
     override fun formatMonthYear(localMillis: Long): String =
         format(localMillis, "MMMMy")

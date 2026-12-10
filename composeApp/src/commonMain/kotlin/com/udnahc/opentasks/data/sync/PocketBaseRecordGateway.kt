@@ -5,14 +5,15 @@ import com.udnahc.opentasks.data.attachment.AttachmentFilePolicy
 import com.udnahc.opentasks.data.attachment.AttachmentFileTooLargeException
 import com.udnahc.opentasks.data.auth.CacheBinding
 import io.ktor.client.HttpClient
-import io.ktor.client.request.get
-import io.ktor.client.request.delete
-import io.ktor.client.request.patch
-import io.ktor.client.request.post
+import io.ktor.client.request.prepareGet
+import io.ktor.client.request.prepareDelete
+import io.ktor.client.request.preparePatch
+import io.ktor.client.request.preparePost
 import io.ktor.client.request.setBody
 import io.ktor.client.request.url
 import io.ktor.client.request.forms.MultiPartFormDataContent
 import io.ktor.client.request.forms.formData
+import io.ktor.client.statement.HttpStatement
 import io.ktor.client.statement.HttpResponse
 import io.ktor.client.statement.bodyAsChannel
 import io.ktor.http.ContentType
@@ -21,6 +22,8 @@ import io.ktor.http.HttpHeaders
 import io.ktor.http.HttpStatusCode
 import io.ktor.http.path
 import io.ktor.utils.io.readAvailable
+import kotlinx.io.Buffer
+import kotlinx.io.readByteArray
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonPrimitive
@@ -44,7 +47,7 @@ class PocketBaseRecordGateway(
         PocketBaseFileTokenProvider(client, baseUrl, json)
     }
     suspend fun getCapability(): GatewayResponse<PocketBaseSyncMeta> =
-        decode(client.get("$baseUrl/api/collections/opentasks_sync_meta/records?perPage=1")) { text ->
+        decode(client.prepareGet("$baseUrl/api/collections/opentasks_sync_meta/records?perPage=1")) { text ->
             val page = json.decodeFromString<PocketBaseRecordPage<PocketBaseSyncMeta>>(text)
             validatePocketBasePage(requestedPage = 1, perPage = 1, response = page)
             page.items.firstOrNull()
@@ -60,7 +63,7 @@ class PocketBaseRecordGateway(
             "PocketBase page size is outside the supported range"
         }
         val response: GatewayResponse<PocketBaseRecordPage<JsonObject>> = decode(
-            client.get("$baseUrl/api/collections/$collection/records?page=$page&perPage=$perPage&sort=id" + ownerFilter()),
+            client.prepareGet("$baseUrl/api/collections/$collection/records?page=$page&perPage=$perPage&sort=id" + ownerFilter()),
         ) { text -> json.decodeFromString<PocketBaseRecordPage<JsonObject>>(text) }
         val pageBody = response.body?.let { body ->
             validatePocketBasePage(page, perPage, body)
@@ -71,7 +74,7 @@ class PocketBaseRecordGateway(
 
     suspend fun findByLocalId(collection: String, localId: String): GatewayResponse<JsonObject?> {
         val response: GatewayResponse<PocketBaseRecordPage<JsonObject>> = decode(
-            client.get(
+            client.prepareGet(
                 "$baseUrl/api/collections/$collection/records?perPage=1&filter=" +
                     encodeQuery(
                         ownerBinding?.let {
@@ -92,16 +95,16 @@ class PocketBaseRecordGateway(
     }
 
     suspend fun getRecord(collection: String, recordId: String): GatewayResponse<JsonObject> =
-        decodeRecord(client.get("$baseUrl/api/collections/$collection/records/$recordId"))
+        decodeRecord(client.prepareGet("$baseUrl/api/collections/$collection/records/$recordId"))
 
     suspend fun createJson(collection: String, body: JsonObject): GatewayResponse<JsonObject> =
-        decodeRecord(client.post("$baseUrl/api/collections/$collection/records") {
+        decodeRecord(client.preparePost("$baseUrl/api/collections/$collection/records") {
             headers.append(HttpHeaders.ContentType, ContentType.Application.Json.toString())
             setBody(ownedBody(body).toString())
         })
 
     suspend fun updateJson(collection: String, recordId: String, body: JsonObject): GatewayResponse<JsonObject> =
-        decodeRecord(client.patch("$baseUrl/api/collections/$collection/records/$recordId") {
+        decodeRecord(client.preparePatch("$baseUrl/api/collections/$collection/records/$recordId") {
             headers.append(HttpHeaders.ContentType, ContentType.Application.Json.toString())
             setBody(ownedBody(body).toString())
         })
@@ -125,16 +128,17 @@ class PocketBaseRecordGateway(
         val recordId = owned["id"]?.jsonPrimitive?.contentOrNull
             ?.takeIf { it.isNotBlank() }
             ?: throw IllegalArgumentException("PocketBase inventory record has no id")
-        val response = client.delete("$baseUrl/api/collections/$collection/records/$recordId")
-        if (response.status == HttpStatusCode.Unauthorized) {
-            throw SyncAuthenticationRejectedException()
+        return client.prepareDelete("$baseUrl/api/collections/$collection/records/$recordId").execute { response ->
+            if (response.status == HttpStatusCode.Unauthorized) {
+                throw SyncAuthenticationRejectedException()
+            }
+            val rawBody = readPocketBaseUtf8Body(response, POCKETBASE_SMALL_BODY_MAX_BYTES)
+            GatewayResponse(
+                status = response.status,
+                body = Unit.takeIf { response.status.value in 200..299 },
+                rawBody = rawBody,
+            )
         }
-        val rawBody = readPocketBaseUtf8Body(response, POCKETBASE_SMALL_BODY_MAX_BYTES)
-        return GatewayResponse(
-            status = response.status,
-            body = Unit.takeIf { response.status.value in 200..299 },
-            rawBody = rawBody,
-        )
     }
 
     /**
@@ -147,7 +151,7 @@ class PocketBaseRecordGateway(
         fileName: String,
         bytes: ByteArray,
     ): GatewayResponse<JsonObject> =
-        decodeRecord(client.post("$baseUrl/api/collections/attachments/records") {
+        decodeRecord(client.preparePost("$baseUrl/api/collections/attachments/records") {
             setBody(attachmentContent(ownedBody(body), fileName, bytes))
         })
 
@@ -158,7 +162,7 @@ class PocketBaseRecordGateway(
         fileName: String,
         bytes: ByteArray,
     ): GatewayResponse<JsonObject> =
-        decodeRecord(client.patch("$baseUrl/api/collections/attachments/records/$recordId") {
+        decodeRecord(client.preparePatch("$baseUrl/api/collections/attachments/records/$recordId") {
             setBody(attachmentContent(ownedBody(body), fileName, bytes))
         })
 
@@ -179,7 +183,7 @@ class PocketBaseRecordGateway(
         val response = if (currentRemoteFileName.isNullOrBlank()) {
             updateJson("attachments", recordId, cleanBody)
         } else {
-            decodeRecord(client.patch("$baseUrl/api/collections/attachments/records/$recordId") {
+            decodeRecord(client.preparePatch("$baseUrl/api/collections/attachments/records/$recordId") {
                 setBody(
                     MultiPartFormDataContent(
                         formData {
@@ -212,23 +216,25 @@ class PocketBaseRecordGateway(
         recordId: String,
         fileName: String,
         token: String,
-    ): GatewayResponse<ByteArray> {
-        val response = client.get {
-            url {
-                path("api", "files", "attachments", recordId, fileName)
-                parameters.append("token", token)
-            }
+    ): GatewayResponse<ByteArray> = client.prepareGet {
+        url {
+            path("api", "files", "attachments", recordId, fileName)
+            parameters.append("token", token)
         }
+    }.execute { response ->
         val bytes = if (response.status.value in 200..299) {
             readBoundedResponseBytes(response)
         } else {
             readPocketBaseUtf8Body(response, POCKETBASE_SMALL_BODY_MAX_BYTES)
             null
         }
-        return GatewayResponse(response.status, bytes, "")
+        GatewayResponse(response.status, bytes, "")
     }
 
-    private suspend fun <T> decode(response: HttpResponse, decode: (String) -> T?): GatewayResponse<T> {
+    private suspend fun <T> decode(
+        statement: HttpStatement,
+        decode: (String) -> T?,
+    ): GatewayResponse<T> = statement.execute { response ->
         if (response.status == HttpStatusCode.Unauthorized) {
             throw SyncAuthenticationRejectedException()
         }
@@ -240,15 +246,15 @@ class PocketBaseRecordGateway(
                 POCKETBASE_SMALL_BODY_MAX_BYTES
             },
         )
-        return GatewayResponse(
+        GatewayResponse(
             status = response.status,
             body = if (response.status.value in 200..299) decode(text) else null,
             rawBody = text,
         )
     }
 
-    private suspend fun decodeRecord(response: HttpResponse): GatewayResponse<JsonObject> {
-        val decoded: GatewayResponse<JsonObject> = decode(response) { text ->
+    private suspend fun decodeRecord(statement: HttpStatement): GatewayResponse<JsonObject> {
+        val decoded: GatewayResponse<JsonObject> = decode(statement) { text ->
             json.decodeFromString<JsonObject>(text)
         }
         return decoded.copy(body = decoded.body?.let(::requireOwnedRecord))
@@ -260,6 +266,7 @@ class PocketBaseRecordGateway(
         bytes: ByteArray,
     ): MultiPartFormDataContent = MultiPartFormDataContent(
         formData {
+            val safeName = fileName.filterNot { it == '\r' || it == '\n' || it == '"' }.ifBlank { "attachment" }
             body.withoutFileFields().forEach { (key, value) ->
                 append(key, value.jsonPrimitive.content)
             }
@@ -268,7 +275,7 @@ class PocketBaseRecordGateway(
                 bytes,
                 Headers.build {
                     append(HttpHeaders.ContentType, ContentType.Application.OctetStream.toString())
-                    append(HttpHeaders.ContentDisposition, "form-data; name=\"file\"; filename=\"$fileName\"")
+                    append(HttpHeaders.ContentDisposition, "form-data; name=\"file\"; filename=\"$safeName\"")
                 },
             )
         }
@@ -280,17 +287,7 @@ class PocketBaseRecordGateway(
     /** Reads at most the policy cap plus one sentinel byte without buffering an unbounded response. */
     private suspend fun readBoundedResponseBytes(response: HttpResponse): ByteArray {
         val maxBytes = AttachmentFilePolicy.MAX_UPLOAD_BYTES
-        val output = ByteArray((maxBytes + 1L).toInt())
-        val channel = response.bodyAsChannel()
-        var total = 0
-        while (total < output.size) {
-            val read = channel.readAvailable(output, total, output.size - total)
-            if (read < 0) break
-            if (read == 0) continue
-            total += read
-        }
-        if (total > maxBytes) throw AttachmentFileTooLargeException(maxBytes)
-        return output.copyOf(total)
+        return readBoundedBytes(response, maxBytes.toInt()) { AttachmentFileTooLargeException(maxBytes) }
     }
 
     private fun ownedBody(body: JsonObject): JsonObject {
@@ -431,19 +428,9 @@ internal suspend fun readPocketBaseUtf8Body(
     require(maxBytes >= 0 && maxBytes < Int.MAX_VALUE) {
         "PocketBase response byte limit is invalid"
     }
-    val output = ByteArray(maxBytes + 1)
-    val channel = response.bodyAsChannel()
-    var total = 0
-    while (total < output.size) {
-        val read = channel.readAvailable(output, total, output.size - total)
-        if (read < 0) break
-        if (read == 0) continue
-        total += read
+    val bytes = readBoundedBytes(response, maxBytes) {
+        PocketBaseConnectionException("PocketBase response body exceeded its byte limit")
     }
-    if (total > maxBytes) {
-        throw PocketBaseConnectionException("PocketBase response body exceeded its byte limit")
-    }
-    val bytes = output.copyOf(total)
     if (!ExternalInputPolicy.isStrictUtf8(bytes)) {
         throw PocketBaseConnectionException("PocketBase response body was not valid UTF-8")
     }
@@ -458,3 +445,20 @@ data class PocketBaseSyncMeta(
     val legacyOwnerAccount: String? = null,
     val legacyEndpoint: String? = null,
 )
+
+private suspend fun readBoundedBytes(
+    response: HttpResponse,
+    maxBytes: Int,
+    tooLarge: () -> Exception,
+): ByteArray {
+    val channel = response.bodyAsChannel()
+    val chunk = ByteArray(8192)
+    val output = Buffer()
+    while (true) {
+        val remaining = maxBytes - output.size.toInt()
+        val count = channel.readAvailable(chunk, 0, minOf(chunk.size, remaining + 1))
+        if (count < 0) return output.readByteArray()
+        if (count > remaining) throw tooLarge()
+        output.write(chunk, 0, count)
+    }
+}

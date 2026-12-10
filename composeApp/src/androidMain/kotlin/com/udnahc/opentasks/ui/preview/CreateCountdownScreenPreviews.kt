@@ -4,8 +4,11 @@ import androidx.compose.runtime.Composable
 import com.udnahc.opentasks.data.model.Countdown
 import com.udnahc.opentasks.data.model.CountdownType
 import com.udnahc.opentasks.ui.screens.countdown.CreateCountdownContent
+import com.udnahc.opentasks.ui.screens.countdown.countdownPreviewDate
 import com.udnahc.opentasks.ui.theme.OpenTasksTheme
-import kotlinx.datetime.LocalDate
+
+private const val JULY_17_2026_MILLIS = 1_784_246_400_000L
+private val previewCurrentDate = countdownPreviewDate(JULY_17_2026_MILLIS)
 
 @Composable
 @LightDarkPreview
@@ -14,7 +17,7 @@ private fun CreateCountdownContentPreview() {
         CreateCountdownContent(
             editCountdown = null,
             initialType = CountdownType.COUNTDOWN,
-            currentDate = LocalDate(2026, 7, 17),
+            currentDate = previewCurrentDate,
             onSave = {},
             onBack = {},
             isSaving = false,
@@ -34,7 +37,7 @@ private fun CreateCountdownEditPreview() {
                 countdownType = CountdownType.HOLIDAY,
             ),
             initialType = CountdownType.HOLIDAY,
-            currentDate = LocalDate(2026, 7, 17),
+            currentDate = previewCurrentDate,
             onSave = {},
             onBack = {},
             isSaving = false,

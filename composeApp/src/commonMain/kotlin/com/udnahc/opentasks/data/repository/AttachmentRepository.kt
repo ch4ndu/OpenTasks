@@ -11,7 +11,5 @@ interface AttachmentRepository {
     suspend fun nextSortOrder(ownerType: String, ownerId: String, kind: String): Int
     suspend fun insert(attachment: Attachment): Long
     suspend fun update(attachment: Attachment)
-    suspend fun delete(attachment: Attachment)
-    suspend fun hardDelete(attachment: Attachment)
-    suspend fun tombstoneActiveForOwner(ownerType: String, ownerId: String)
+    suspend fun tombstone(id: String): Attachment?
 }

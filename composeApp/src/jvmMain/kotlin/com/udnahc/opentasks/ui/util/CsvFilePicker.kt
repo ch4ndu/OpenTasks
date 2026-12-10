@@ -1,5 +1,8 @@
 package com.udnahc.opentasks.ui.util
 
+import org.jetbrains.compose.resources.stringResource
+import opentasks.composeapp.generated.resources.dialog_select_file_type
+import opentasks.composeapp.generated.resources.Res
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -28,28 +31,33 @@ actual fun rememberFileImportLauncher(
 ): (ImportFileType) -> Unit {
     val currentOnResult = rememberUpdatedState(onResult)
     val scope = rememberCoroutineScope()
-    return remember {
+    val dialogTitles = ImportFileType.entries.associateWith { type ->
+        stringResource(Res.string.dialog_select_file_type, type.extension)
+    }
+    return remember(dialogTitles) {
         { type ->
             SwingUtilities.invokeLater {
-                runCatching {
+                try {
                     val dialog = FileDialog(
                         null as java.awt.Frame?,
-                        "Select .${type.extension} file",
+                        dialogTitles.getValue(type),
                         FileDialog.LOAD,
                     )
-                    dialog.filenameFilter = FilenameFilter { _, name -> type.accepts(name) }
-                    dialog.isVisible = true
-                    val fileName = dialog.file
-                    val directory = dialog.directory
-                    if (fileName == null || directory == null) {
+                    val file = try {
+                        dialog.filenameFilter = FilenameFilter { _, name -> type.accepts(name) }
+                        dialog.isVisible = true
+                        val directory = dialog.directory
+                        val name = dialog.file
+                        if (directory != null && name != null) File(directory, name) else null
+                    } finally {
+                        dialog.dispose()
+                    }
+                    if (file == null) {
                         currentOnResult.value(FileImportResult.Cancelled)
                     } else {
-                        val file = File(directory, fileName)
                         scope.launch {
                             val result = try {
-                                withContext(Dispatchers.IO) {
-                                    readImportedFile(file, type)
-                                }
+                                withContext(Dispatchers.IO) { readImportedFile(file, type) }
                             } catch (e: CancellationException) {
                                 throw e
                             } catch (_: Exception) {
@@ -59,7 +67,11 @@ actual fun rememberFileImportLauncher(
                             currentOnResult.value(result)
                         }
                     }
-                }.onFailure { currentOnResult.value(FileImportResult.Error()) }
+                } catch (error: CancellationException) {
+                    throw error
+                } catch (_: Exception) {
+                    currentOnResult.value(FileImportResult.Error())
+                }
             }
         }
     }

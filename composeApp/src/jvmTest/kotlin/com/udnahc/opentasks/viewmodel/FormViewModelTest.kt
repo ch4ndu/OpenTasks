@@ -52,6 +52,7 @@ import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
+import kotlin.time.Duration
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class FormViewModelTest : MainDispatcherRule() {
@@ -82,7 +83,7 @@ class FormViewModelTest : MainDispatcherRule() {
         )
 
         viewModel.setTaskId("task")
-        viewModel.editTask.test {
+        viewModel.destinationState.map { (it as? TaskFormDestinationState.Ready)?.task }.test {
             assertEquals("task", awaitMatching { it?.id == "task" }?.id)
             cancelAndIgnoreRemainingEvents()
         }
@@ -580,7 +581,7 @@ class FormViewModelTest : MainDispatcherRule() {
         )
 
         viewModel.setCountdownId("countdown")
-        viewModel.editCountdown.test {
+        viewModel.destinationState.map { (it as? CountdownDestinationState.Ready)?.countdown }.test {
             assertEquals("Launch", awaitMatching { it?.id == "countdown" }?.title)
             cancelAndIgnoreRemainingEvents()
         }
@@ -848,11 +849,11 @@ class FormViewModelTest : MainDispatcherRule() {
             updateCountdownAction = UpdateCountdownAction(repository, scheduler),
             deleteCountdownAction = DeleteCountdownAction(repository, scheduler),
             observeCountdownByIdUseCase = ObserveCountdownByIdUseCase(repository),
-            localDaySignal = LocalDaySignal(),
+            localDaySignal = LocalDaySignal(checkInterval = Duration.INFINITE),
             ioDispatcher = dispatcher,
         )
         viewModel.setCountdownId(countdown.id)
-        viewModel.editCountdown.test {
+        viewModel.destinationState.map { (it as? CountdownDestinationState.Ready)?.countdown }.test {
             assertEquals(countdown.id, awaitMatching { it?.id == countdown.id }?.id)
             val error = IllegalStateException("delete failed")
             repository.deleteError = error
@@ -864,7 +865,7 @@ class FormViewModelTest : MainDispatcherRule() {
             assertTrue(failed is CountdownMutationEvent.Failed)
             assertEquals(error, failed.error)
             assertFalse(viewModel.isSaving.value)
-            assertEquals(countdown.id, viewModel.editCountdown.value?.id)
+            assertEquals(countdown.id, (viewModel.destinationState.value as? CountdownDestinationState.Ready)?.countdown?.id)
             assertTrue(repository.deleted.isEmpty())
             assertTrue(viewModel.consumeMutationEvent(failed))
             cancelAndIgnoreRemainingEvents()

@@ -422,7 +422,12 @@ abstract class BaseSyncAdapter<Entity, Record : BaseModel> {
                     allowRemoteMerge = allowRemoteMerge,
                     allowConflictRecovery = false,
                 )
-                if (resolution == PushResolution.Pushed) markSyncedAfterPush(id, timestamp, deleted)
+                when (resolution) {
+                    PushResolution.Pushed -> markSyncedAfterPush(id, timestamp, deleted)
+                    PushResolution.Failed, is PushResolution.Conflict ->
+                        failures += SyncAdapterException("Failed to seed a $collectionName record")
+                    else -> Unit
+                }
             } catch (error: Exception) {
                 if (error is CancellationException) throw error
                 error.rethrowSyncAuthenticationRejected()

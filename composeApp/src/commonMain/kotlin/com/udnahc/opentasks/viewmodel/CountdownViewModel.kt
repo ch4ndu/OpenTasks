@@ -81,7 +81,10 @@ class CountdownViewModel(
         .flowOn(Dispatchers.Default)
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
 
-    val reimaginedCountdownItems = visibleCountdownItems.map { occurrences ->
+    val reimaginedCountdownItems = combine(
+        visibleCountdownItems,
+        localDaySignal.formattingContexts { dateTimeFormatter.formattingContextKey },
+    ) { occurrences, _ ->
         occurrences.sortedWith(compareBy({ abs(it.daysUntil) }, { it.countdown.id })).map { item ->
             val up = item.countdown.countingMode == CountingMode.COUNT_UP
             val days = item.daysUntil

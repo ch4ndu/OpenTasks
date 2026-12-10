@@ -685,4 +685,7 @@
     <string name="note_view_recent">Edited in last 7 days</string>
     <string name="note_view_untagged">Untagged</string>
     <string name="note_view_unfinished">With unfinished tasks</string>
+    <string name="dialog_select_image">Select image</string>
+    <string name="dialog_select_file_type">Select .%1$s file</string>
+    <string name="dialog_save_export_file">Save export file</string>
 </resources>

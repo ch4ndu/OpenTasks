@@ -1,5 +1,7 @@
 package com.udnahc.opentasks.widget
 
+import com.udnahc.opentasks.data.extensions.startOfWeekLocalMillis
+import com.udnahc.opentasks.data.extensions.MILLIS_PER_DAY
 import android.content.Context
 import androidx.compose.runtime.produceState
 import androidx.datastore.preferences.core.Preferences
@@ -59,8 +61,9 @@ class CalendarWidget : GlanceAppWidget() {
                     refreshWidgetWithinBoundary(context, appWidgetId, boundary)
                 }
                 if (refreshed == null) log.d { "Skipped calendar widget refresh without an active cache boundary" }
-            } catch (e: Exception) {
-                log.e(e) { "Failed to refresh calendar widget $appWidgetId" }
+            } catch (error: Exception) {
+                error.rethrowWidgetRefreshStopSignal()
+                log.e(error) { "Failed to refresh calendar widget $appWidgetId" }
             }
         }
 
@@ -90,9 +93,8 @@ class CalendarWidget : GlanceAppWidget() {
                     refreshAllWidgetsWithinBoundary(context, boundary)
                 }
                 if (refreshed == null) log.d { "Skipped calendar widget refresh without an active cache boundary" }
-            } catch (error: CancellationException) {
-                throw error
-            } catch (_: Exception) {
+            } catch (error: Exception) {
+                error.rethrowWidgetRefreshStopSignal()
                 log.e { "Calendar widget family refresh failed" }
             }
         }
@@ -114,9 +116,8 @@ class CalendarWidget : GlanceAppWidget() {
                         }
                     }
                     instance.update(context, glanceId)
-                } catch (error: CancellationException) {
-                    throw error
-                } catch (_: Exception) {
+                } catch (error: Exception) {
+                    error.rethrowWidgetRefreshStopSignal()
                     log.e { "Calendar widget instance refresh failed" }
                 }
             }
@@ -172,6 +173,8 @@ class CalendarWidget : GlanceAppWidget() {
                     instance.update(context, glanceId)
                 }
                 if (navigated == null) log.d { "Skipped calendar navigation without an active cache boundary" }
+            } catch (error: CancellationException) {
+                throw error
             } catch (e: Exception) {
                 log.e(e) { "Failed to navigate month for widget $appWidgetId" }
             }
@@ -180,8 +183,12 @@ class CalendarWidget : GlanceAppWidget() {
 
     override suspend fun provideGlance(context: Context, id: GlanceId) {
         val dateTimeFormatter = LocalizedDateTimeFormatter(context)
+        val sunday = startOfWeekLocalMillis(0L)
+        val dayHeaders = List(7) { day -> dateTimeFormatter.formatShortWeekday(sunday + day * MILLIS_PER_DAY) }
         val appWidgetId = try {
             GlanceAppWidgetManager(context).getAppWidgetId(id)
+        } catch (error: CancellationException) {
+            throw error
         } catch (e: Exception) {
             log.e(e) { "Failed to get widget ID" }
             0
@@ -238,6 +245,8 @@ class CalendarWidget : GlanceAppWidget() {
                                 boundary = boundary,
                             )
                         } ?: CalendarWidgetData.Loading
+                    } catch (error: CancellationException) {
+                        throw error
                     } catch (e: Exception) {
                         log.e(e) { "Calendar widget data fetch failed" }
                         CalendarWidgetData.Loading
@@ -254,6 +263,7 @@ class CalendarWidget : GlanceAppWidget() {
                         startOfDayLocalMillis(displayedYear, displayedMonth, 1)
                     )
                     CalendarWidgetContent(
+                        dayHeaders = dayHeaders,
                         year = displayedYear,
                         month = displayedMonth,
                         monthLabel = monthLabel,
@@ -267,6 +277,7 @@ class CalendarWidget : GlanceAppWidget() {
                 }
                 is CalendarWidgetData.Ready -> if (WidgetBoundaryMarker.matches(marker, d.boundary)) {
                     CalendarWidgetContent(
+                        dayHeaders = dayHeaders,
                         year = d.year,
                         month = d.month,
                         monthLabel = d.monthLabel,
@@ -287,6 +298,7 @@ class CalendarWidget : GlanceAppWidget() {
                         startOfDayLocalMillis(displayedYear, displayedMonth, 1)
                     )
                     CalendarWidgetContent(
+                        dayHeaders = dayHeaders,
                         year = displayedYear,
                         month = displayedMonth,
                         monthLabel = monthLabel,

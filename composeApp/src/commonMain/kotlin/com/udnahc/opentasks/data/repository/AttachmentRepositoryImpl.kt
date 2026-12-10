@@ -3,6 +3,7 @@ package com.udnahc.opentasks.data.repository
 import com.udnahc.opentasks.data.dao.AttachmentDao
 import com.udnahc.opentasks.data.extensions.localNow
 import com.udnahc.opentasks.data.extensions.localToUtc
+import com.udnahc.opentasks.data.extensions.utcNow
 import com.udnahc.opentasks.data.extensions.utcToLocal
 import com.udnahc.opentasks.data.model.Attachment
 import com.udnahc.opentasks.data.model.AttachmentSummary
@@ -71,26 +72,18 @@ class AttachmentRepositoryImpl(
         syncTrigger.triggerSync()
     }
 
-    override suspend fun delete(attachment: Attachment) {
-        val deleted = attachment.copy(
-            isDeleted = true,
-            updatedAt = localNow(),
-        ).withSyncState(AttachmentSyncState.LOCAL_ONLY)
-        update(deleted)
-    }
-
-    override suspend fun hardDelete(attachment: Attachment) = mutationGate.withExclusive {
-        require(attachment.pbId == null) { "Cannot hard-delete a remotely identified attachment" }
+    override suspend fun tombstone(id: String): Attachment? = mutationGate.withExclusive {
         withContext(ioDispatcher) {
-            dao.delete(attachment.withUtcTimestamps())
+            val stored = dao.findByIdAnyState(id) ?: return@withContext null
+            if (stored.isDeleted) return@withContext stored.withLocalTimestamps()
+            val deleted = stored.copy(
+                isDeleted = true,
+                updatedAt = maxOf(utcNow(), stored.updatedAt + 1),
+            ).withSyncState(AttachmentSyncState.LOCAL_ONLY)
+            dao.update(deleted)
+            syncTrigger.triggerSync()
+            deleted.withLocalTimestamps()
         }
-    }
-
-    override suspend fun tombstoneActiveForOwner(ownerType: String, ownerId: String) = mutationGate.withExclusive {
-        withContext(ioDispatcher) {
-            dao.tombstoneActiveForOwner(ownerType, ownerId, localToUtc(localNow()))
-        }
-        syncTrigger.triggerSync()
     }
 
     private fun Attachment.withDefaultTimestamps(): Attachment {

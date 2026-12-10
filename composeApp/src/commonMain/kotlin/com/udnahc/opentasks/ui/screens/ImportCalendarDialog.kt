@@ -24,6 +24,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
+import androidx.compose.ui.window.DialogProperties
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.input.KeyboardType
 import com.udnahc.opentasks.data.calendar.CalendarPermissionStatus
@@ -92,7 +93,11 @@ internal fun ImportCalendarDialogContent(
                     uiState.permissionStatus == CalendarPermissionStatus.NOT_DETERMINED)
 
     AlertDialog(
-        onDismissRequest = onDismiss,
+        onDismissRequest = { if (!uiState.isLoading) onDismiss() },
+        properties = DialogProperties(
+            dismissOnBackPress = !uiState.isLoading,
+            dismissOnClickOutside = !uiState.isLoading,
+        ),
         title = {
             Text(
                 text = stringResource(Res.string.import_from_calendar),

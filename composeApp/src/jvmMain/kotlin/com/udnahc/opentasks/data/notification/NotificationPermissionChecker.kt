@@ -10,8 +10,8 @@ actual class NotificationPermissionChecker {
     actual suspend fun isGranted(): Boolean = true
     actual suspend fun exactReminderStatus(): ExactReminderPermissionStatus =
         ExactReminderPermissionStatus.NOT_REQUIRED
-    actual fun openSettings(): ExternalLaunchResult = settingsLaunchFailure()
-    actual fun openExactReminderSettings(): ExternalLaunchResult = settingsLaunchFailure()
+    actual suspend fun openSettings(): ExternalLaunchResult = settingsLaunchFailure()
+    actual suspend fun openExactReminderSettings(): ExternalLaunchResult = settingsLaunchFailure()
 }
 
 private fun settingsLaunchFailure(): ExternalLaunchResult {

@@ -53,12 +53,18 @@ internal fun filterNoteLibrary(source: NoteLibrarySource, query: String, filter:
         .thenByDescending { it.note.updatedAt }.thenBy { it.note.id }).toList()
 }
 
+private val scriptOrStyle = Regex("<(script|style)\\b[^>]*>.*?</\\1>", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
+private val blockBoundary = Regex("<br\\s*/?>|</(?:p|div|li|h[1-6])\\s*>", RegexOption.IGNORE_CASE)
+private val htmlTag = Regex("<[^>]*>")
+private val htmlEntity = Regex("&(#x[0-9a-fA-F]+|#[0-9]+|amp|lt|gt|quot|apos|nbsp);")
+private val whitespace = Regex("\\s+")
+
 /** Readable search text is independent of the abbreviated, Markdown-style card preview. */
 internal fun noteSearchText(html: String): String = html
-    .replace(Regex("<(script|style)\\b[^>]*>.*?</\\1>", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL)), "")
-    .replace(Regex("<br\\s*/?>|</(?:p|div|li|h[1-6])\\s*>", RegexOption.IGNORE_CASE), " ")
-    .replace(Regex("<[^>]*>"), "")
-    .replace(Regex("&(#x[0-9a-fA-F]+|#[0-9]+|amp|lt|gt|quot|apos|nbsp);")) { match ->
+    .replace(scriptOrStyle, "")
+    .replace(blockBoundary, " ")
+    .replace(htmlTag, "")
+    .replace(htmlEntity) { match ->
         when (val entity = match.groupValues[1]) {
             "amp" -> "&"; "lt" -> "<"; "gt" -> ">"; "quot" -> "\""; "apos" -> "'"; "nbsp" -> " "
             else -> {
@@ -70,7 +76,7 @@ internal fun noteSearchText(html: String): String = html
                 }
             }
         }
-    }.replace(Regex("\\s+"), " ").trim()
+    }.replace(whitespace, " ").trim()
 
 data class NoteEditorContext(val noteId: String? = null, val organization: NoteOrganization = NoteOrganization())
 data class NoteReference(val id: String, val title: String, val note: Note?)

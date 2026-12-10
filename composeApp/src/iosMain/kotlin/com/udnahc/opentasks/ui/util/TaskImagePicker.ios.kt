@@ -1,6 +1,8 @@
 package com.udnahc.opentasks.ui.util
 
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
@@ -36,7 +38,6 @@ import platform.PhotosUI.PHPickerResult
 import platform.PhotosUI.PHPickerViewController
 import platform.PhotosUI.PHPickerViewControllerDelegateProtocol
 import platform.UniformTypeIdentifiers.UTTypeImage
-import platform.UIKit.UIApplication
 import platform.UIKit.UIImage
 import platform.UIKit.UIImageJPEGRepresentation
 import platform.UIKit.UIImagePickerController
@@ -124,19 +125,22 @@ actual fun LocalAttachmentImage(
     modifier: Modifier,
     contentMode: AttachmentImageContentMode,
 ) {
+    val decodedImage by produceState<UIImage?>(null, path) {
+        value = null
+        value = withContext(Dispatchers.Default) { UIImage.imageWithContentsOfFile(path) }
+    }
     UIKitView(
         factory = {
             UIImageView().apply {
                 this.contentMode = contentMode.toUIViewContentMode()
                 clipsToBounds = true
-                image = UIImage.imageWithContentsOfFile(path)
                 isAccessibilityElement = contentDescription != null
                 accessibilityLabel = contentDescription
             }
         },
         update = { imageView ->
             imageView.contentMode = contentMode.toUIViewContentMode()
-            imageView.image = UIImage.imageWithContentsOfFile(path)
+            if (imageView.image !== decodedImage) imageView.image = decodedImage
             imageView.isAccessibilityElement = contentDescription != null
             imageView.accessibilityLabel = contentDescription
         },
@@ -164,17 +168,17 @@ private fun presentCameraPicker(
         onUnavailable()
         return
     }
-    val rootController = UIApplication.sharedApplication.keyWindow?.rootViewController
-        ?: UIApplication.sharedApplication.windows.firstOrNull()?.let { it as? platform.UIKit.UIWindow }?.rootViewController
-        ?: run {
-            onUnavailable()
-            return
-        }
+    val presenter = activeViewController() ?: run {
+        onUnavailable()
+        return
+    }
     try {
         val picker = UIImagePickerController()
         picker.sourceType = sourceType
         picker.delegate = delegate
-        rootController.presentViewController(picker, animated = true, completion = null)
+        presenter.presentViewController(picker, animated = true, completion = null)
+    } catch (error: CancellationException) {
+        throw error
     } catch (_: Exception) {
         onUnavailable()
     }
@@ -184,12 +188,10 @@ private fun presentPhotoPicker(
     delegate: IosPhotoPickerDelegate,
     onUnavailable: () -> Unit,
 ) {
-    val rootController = UIApplication.sharedApplication.keyWindow?.rootViewController
-        ?: UIApplication.sharedApplication.windows.firstOrNull()?.let { it as? platform.UIKit.UIWindow }?.rootViewController
-        ?: run {
-            onUnavailable()
-            return
-        }
+    val presenter = activeViewController() ?: run {
+        onUnavailable()
+        return
+    }
     try {
         val configuration = PHPickerConfiguration().apply {
             selectionLimit = 1L
@@ -197,7 +199,9 @@ private fun presentPhotoPicker(
         }
         val picker = PHPickerViewController(configuration)
         picker.delegate = delegate
-        rootController.presentViewController(picker, animated = true, completion = null)
+        presenter.presentViewController(picker, animated = true, completion = null)
+    } catch (error: CancellationException) {
+        throw error
     } catch (_: Exception) {
         onUnavailable()
     }

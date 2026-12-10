@@ -1,33 +1,30 @@
 package com.udnahc.opentasks.ui.util
 
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.remember
 import com.udnahc.opentasks.ExternalLaunchResult
-import platform.Foundation.NSURL
-import platform.Foundation.NSString
-import platform.Foundation.NSCharacterSet
-import platform.Foundation.URLQueryAllowedCharacterSet
-import platform.Foundation.stringByAddingPercentEncodingWithAllowedCharacters
+import platform.Foundation.NSURLComponents
+import platform.Foundation.NSURLQueryItem
 import platform.UIKit.UIApplication
 import org.lighthousegames.logging.logging
 
 private val log = logging("OpenInMaps")
 
 @Composable
-actual fun rememberOpenInMapsAction(): (String) -> ExternalLaunchResult {
-    return { location ->
-        @Suppress("CAST_NEVER_SUCCEEDS")
-        val encoded = (location as NSString).stringByAddingPercentEncodingWithAllowedCharacters(
-            NSCharacterSet.URLQueryAllowedCharacterSet
-        )
-        val url = encoded?.let { NSURL.URLWithString("maps://?q=$it") }
-        if (url == null) {
-            mapsLaunchFailure()
-        } else {
-            @Suppress("DEPRECATION")
-            if (UIApplication.sharedApplication.openURL(url)) {
-                ExternalLaunchResult.SUCCESS
+actual fun rememberOpenInMapsAction(): (String, (ExternalLaunchResult) -> Unit) -> Unit {
+    return remember {
+        { location, onResult ->
+            val url = NSURLComponents().apply {
+                scheme = "maps"
+                host = ""
+                queryItems = listOf(NSURLQueryItem(name = "q", value = location))
+            }.URL
+            if (url == null) {
+                onResult(mapsLaunchFailure())
             } else {
-                mapsLaunchFailure()
+                UIApplication.sharedApplication.openURL(url, options = emptyMap<Any?, Any>()) { success ->
+                    onResult(if (success) ExternalLaunchResult.SUCCESS else mapsLaunchFailure())
+                }
             }
         }
     }

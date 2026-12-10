@@ -49,6 +49,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.text.font.FontWeight
 import com.udnahc.opentasks.data.extensions.computeLocalMillis
+import com.udnahc.opentasks.data.extensions.dayKey
 import com.udnahc.opentasks.data.extensions.extractDay
 import com.udnahc.opentasks.data.extensions.extractMonth
 import com.udnahc.opentasks.data.extensions.extractYear
@@ -178,6 +179,8 @@ internal fun countingModeLabelRes(mode: CountingMode): StringResource = when (mo
     CountingMode.COUNT_UP -> Res.string.countdown_counting_count_up
 }
 
+internal fun countdownPreviewDate(localMillis: Long): LocalDate = LocalDate.fromEpochDays(dayKey(localMillis))
+
 private const val PAGER_INITIAL_PAGE = 600
 private const val PAGER_MONTH_RANGE = 600
 
@@ -292,6 +295,14 @@ internal fun CreateCountdownContent(
     var showCountingModePicker by remember { mutableStateOf(false) }
     var showSmartListPicker by remember { mutableStateOf(false) }
 
+    val onTypeSelected: (CountdownType) -> Unit = { type ->
+        selectedType = type
+        if ((type == CountdownType.BIRTHDAY || type == CountdownType.ANNIVERSARY) &&
+            selectedRecurrence == RecurrenceType.NONE
+        ) {
+            selectedRecurrence = RecurrenceType.YEARLY
+        }
+    }
     val typeColor = countdownTypeColor(selectedType)
 
     fun saveCountdown() {
@@ -355,7 +366,7 @@ internal fun CreateCountdownContent(
 
             if (reimagined) Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = dimens.paddingXLarge), horizontalArrangement = Arrangement.spacedBy(dimens.paddingSmall)) {
                 CountdownType.entries.forEach { type ->
-                    FilterChip(selected = selectedType == type, onClick = { selectedType = type }, enabled = !isSaving, modifier = Modifier.heightIn(min = dimens.minimumInteractiveTargetSize), label = { Text(stringResource(countdownTypeLabelRes(type))) })
+                    FilterChip(selected = selectedType == type, onClick = { onTypeSelected(type) }, enabled = !isSaving, modifier = Modifier.heightIn(min = dimens.minimumInteractiveTargetSize), label = { Text(stringResource(countdownTypeLabelRes(type))) })
                 }
             }
 
@@ -395,8 +406,8 @@ internal fun CreateCountdownContent(
                     value = name,
                     onValueChange = { name = it; showNameError = false },
                     enabled = !isSaving,
-                    isError = reimagined && showNameError,
-                    supportingText = if (reimagined && showNameError) ({ Text(stringResource(Res.string.countdown_name_required)) }) else null,
+                    isError = showNameError,
+                    supportingText = if (showNameError) ({ Text(stringResource(Res.string.countdown_name_required)) }) else null,
                     label = { Text(stringResource(Res.string.name_label)) },
                     singleLine = true,
                     modifier = Modifier
@@ -542,15 +553,7 @@ internal fun CreateCountdownContent(
     if (showTypePicker && !isSaving) {
         CountdownTypePickerDialog(
             selected = selectedType,
-            onSelected = { type ->
-                selectedType = type
-                // Auto-set yearly recurrence for birthday/anniversary
-                if ((type == CountdownType.BIRTHDAY || type == CountdownType.ANNIVERSARY)
-                    && selectedRecurrence == RecurrenceType.NONE
-                ) {
-                    selectedRecurrence = RecurrenceType.YEARLY
-                }
-            },
+            onSelected = onTypeSelected,
             onDismiss = { showTypePicker = false },
         )
     }

@@ -102,6 +102,7 @@ fun WeekWidgetContent(
     days: List<WeekDay>,
     todayDayOfMonth: Int,
     todayMonth: Int,
+    todayYear: Int,
     prefs: CalendarWidgetPreferences,
     appWidgetId: Int,
     accountId: String? = null,
@@ -209,7 +210,7 @@ fun WeekWidgetContent(
             modifier = GlanceModifier.fillMaxWidth().defaultWeight(),
         ) {
             for (day in days) {
-                val isToday = day.dayOfMonth == todayDayOfMonth && day.month == todayMonth
+                val isToday = day.dayOfMonth == todayDayOfMonth && day.month == todayMonth && day.year == todayYear
 
                 Column(
                     modifier = GlanceModifier

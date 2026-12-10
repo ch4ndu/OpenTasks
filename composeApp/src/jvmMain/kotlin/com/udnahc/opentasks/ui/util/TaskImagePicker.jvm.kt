@@ -1,5 +1,8 @@
 package com.udnahc.opentasks.ui.util
 
+import org.jetbrains.compose.resources.stringResource
+import opentasks.composeapp.generated.resources.dialog_select_image
+import opentasks.composeapp.generated.resources.Res
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
@@ -38,7 +41,8 @@ actual fun rememberTaskImagePickerActions(
     val scope = rememberCoroutineScope()
     val currentOnImagePicked = rememberUpdatedState(onImagePicked)
     val currentOnError = rememberUpdatedState(onError)
-    return remember {
+    val dialogTitle = stringResource(Res.string.dialog_select_image)
+    return remember(dialogTitle) {
         TaskImagePickerActions(
             pickFromGallery = {
                 SwingUtilities.invokeLater {
@@ -46,7 +50,7 @@ actual fun rememberTaskImagePickerActions(
                     try {
                         val activeDialog = FileDialog(
                             null as java.awt.Frame?,
-                            "Select image",
+                            dialogTitle,
                             FileDialog.LOAD,
                         )
                         dialog = activeDialog
@@ -81,6 +85,8 @@ actual fun rememberTaskImagePickerActions(
                                 }
                             }
                         }
+                    } catch (error: CancellationException) {
+                        throw error
                     } catch (_: Exception) {
                         currentOnError.value("image_pick_failed")
                     } finally {

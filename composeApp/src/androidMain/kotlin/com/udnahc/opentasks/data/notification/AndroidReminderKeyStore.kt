@@ -34,13 +34,10 @@ internal class AndroidReminderKeyStore(context: Context) {
     suspend fun cleanupLegacyOnce(eventId: String, cleanup: () -> Unit) =
         processMutex.withLock { registry.legacyCleanupOnce(eventId, cleanup) }
 
-    suspend fun allRecords(): List<ReminderKeyRecord> {
-        val keys = processMutex.withLock {
-            preferences.all.keys
-                .filter { it.startsWith(KEY_ID_PREFIX) }
-                .map { it.removePrefix(KEY_ID_PREFIX) }
-        }
-        return keys.mapNotNull { registry.record(it) }
+    suspend fun allRecords(): List<ReminderKeyRecord> = processMutex.withLock {
+        preferences.all.keys
+            .filter { it.startsWith(KEY_ID_PREFIX) }
+            .mapNotNull { registry.record(it.removePrefix(KEY_ID_PREFIX)) }
     }
 
     private companion object {

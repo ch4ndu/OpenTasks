@@ -69,20 +69,6 @@ class AppViewModel(
     private var isEpochAlive = true
 
     /**
-     * Starts the shared ICS workflow only after synchronously capturing the
-     * foreground boundary. The result remains pending until the host consumes
-     * it. Claimed payloads are owned by this epoch, so they are never returned
-     * to the process-global handoff when this ViewModel is cleared.
-     */
-    fun importSharedIcs(payload: SharedTaskPayload): Boolean {
-        val pending = captureSharedIcs(payload) ?: return false
-        pendingSharedIcs += pending
-        startNextSharedIcsIfIdle()
-        refreshSharedIcsBusy()
-        return true
-    }
-
-    /**
      * Retires the process-global handoff into this account epoch but waits for
      * explicit user confirmation before parsing or importing its ICS content.
      */

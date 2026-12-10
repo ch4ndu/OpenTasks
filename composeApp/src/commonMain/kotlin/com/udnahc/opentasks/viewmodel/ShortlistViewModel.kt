@@ -1,5 +1,10 @@
 package com.udnahc.opentasks.viewmodel
 
+import com.udnahc.opentasks.domain.time.LocalDaySignal
+import kotlinx.coroutines.flow.shareIn
+import kotlinx.coroutines.flow.onEach
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.udnahc.opentasks.data.auth.AccountBoundaryExecutor
@@ -54,6 +59,7 @@ class ShortlistViewModel(
     observeTaskSortOption: ObserveTaskSortOptionUseCase,
     toggleTaskCompleteAction: ToggleTaskCompleteAction,
     private val setTaskShortlistedAction: SetTaskShortlistedAction,
+    localDaySignal: LocalDaySignal,
     private val taskDueTextProvider: TaskDueTextProvider = PlainTaskDueTextProvider,
     accountBoundaryExecutor: AccountBoundaryExecutor? = null,
 ) : ViewModel() {
@@ -84,13 +90,33 @@ class ShortlistViewModel(
     private val _pendingTaskIds = MutableStateFlow<Set<String>>(emptySet())
     val pendingTaskIds: StateFlow<Set<String>> = _pendingTaskIds
 
+    private data class CachedDueText(val deadline: Long?, val text: String)
+
+    private val cacheMutex = Mutex()
+    private val dueTexts = mutableMapOf<String, CachedDueText>()
+    private var currentSource: RowSources? = null
+
     private val sources = combine(
         observeShortlist(),
         observeAllCategories(),
         observeTaskSortOption(),
-    ) { snapshot, categories, sort ->
-        RowSources(snapshot, categories.associate { it.id to it.name }, sort)
+        localDaySignal.formattingContexts { taskDueTextProvider.formattingContextKey },
+    ) { snapshot, categories, sort, context ->
+        RowSources(snapshot, categories.associate { it.id to it.name }, sort, context)
     }
+        .onEach { source ->
+            cacheMutex.withLock {
+                if (currentSource?.formattingContext != source.formattingContext) {
+                    dueTexts.clear()
+                } else if (dueTexts.isNotEmpty() && currentSource?.snapshot !== source.snapshot) {
+                    val liveTasks = source.snapshot.shortlisted.asSequence() + source.snapshot.candidates.asSequence()
+                    dueTexts.keys.retainAll(liveTasks.map { it.id }.toSet())
+                }
+                currentSource = source
+            }
+        }
+        .flowOn(Dispatchers.Default)
+        .shareIn(viewModelScope, SharingStarted.WhileSubscribed(5000), replay = 1)
 
     val uiState: StateFlow<ShortlistUiState> = sources
         .map { source ->
@@ -114,22 +140,29 @@ class ShortlistViewModel(
         .flowOn(Dispatchers.Default)
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), ShortlistChooserState())
 
-    private inner class RowSources(
+    private class RowSources(
         val snapshot: ShortlistSnapshot,
-        private val categoryNames: Map<String, String>,
-        private val sort: TaskSortOption,
-    ) {
-        suspend fun rows(tasks: List<Task>): List<ShortlistRow> =
-            tasks.sortedBy { it.id }.sortedFor(sort).map { task ->
-                ShortlistRow(
-                    task = task,
-                    metaText = listOf(
-                        categoryNames[task.categoryId].orEmpty(),
-                        taskDueTextProvider.matrixDueText(task),
-                    ).filter { it.isNotEmpty() }.joinToString(" · "),
-                    isOverdue = task.id in snapshot.overdueIds,
-                )
-            }
+        val categoryNames: Map<String, String>,
+        val sort: TaskSortOption,
+        val formattingContext: String,
+    )
+
+    private suspend fun RowSources.rows(tasks: List<Task>): List<ShortlistRow> =
+        tasks.sortedBy { it.id }.sortedFor(sort).map { task ->
+            ShortlistRow(
+                task = task,
+                metaText = listOf(categoryNames[task.categoryId].orEmpty(), dueText(task))
+                    .filter { it.isNotEmpty() }.joinToString(" · "),
+                isOverdue = task.id in snapshot.overdueIds,
+            )
+        }
+
+    private suspend fun RowSources.dueText(task: Task): String = cacheMutex.withLock {
+        // A projection can finish after sources has published a newer snapshot.
+        if (this != currentSource) return@withLock taskDueTextProvider.matrixDueText(task)
+        val cached = dueTexts[task.id]
+        if (cached != null && cached.deadline == task.deadline) return@withLock cached.text
+        taskDueTextProvider.matrixDueText(task).also { dueTexts[task.id] = CachedDueText(task.deadline, it) }
     }
 
     fun toggleComplete(task: Task) = completionHandler.toggleComplete(

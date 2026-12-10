@@ -1200,7 +1200,7 @@ internal fun ViewPickerDropdown(
                     SelectedOptionRow(
                         label = stringResource(view.labelRes),
                         isSelected = view == currentView,
-                        onClick = { onViewSelected(view) },
+                        onClick = null,
                     )
                 },
                 onClick = { onViewSelected(view) },

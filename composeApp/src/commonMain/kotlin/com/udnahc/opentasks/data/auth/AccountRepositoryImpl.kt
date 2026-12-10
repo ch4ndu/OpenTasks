@@ -8,6 +8,8 @@ import com.udnahc.opentasks.data.sync.PocketBaseServerInventory
 import com.udnahc.opentasks.data.sync.SyncService
 import com.udnahc.opentasks.data.sync.canonicalUrl
 import com.udnahc.opentasks.data.notification.ReminderScheduler
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -21,6 +23,8 @@ private data class PreparedReplacement(
     val credential: AccountCredential,
     val preview: LocalServerReplacementPreview,
 )
+
+private class UncertainReplacementAttempt(val sourceBinding: CacheBinding, val pendingToken: String)
 
 internal class AccountRepositoryImpl(
     private val tokenStore: AuthTokenStore,
@@ -41,6 +45,7 @@ internal class AccountRepositoryImpl(
     override val sessionState: StateFlow<AccountSessionState> = _sessionState.asStateFlow()
 
     private var preparedReplacement: PreparedReplacement? = null
+    private var uncertainReplacement: UncertainReplacementAttempt? = null
 
     init {
         authenticationRejectionDispatcher?.register(this)
@@ -84,6 +89,7 @@ internal class AccountRepositoryImpl(
                 log.d { "Session restore reused the active-cache session published by an earlier caller" }
                 return@withExclusive live
             }
+            val previousTransition = _sessionState.value as? AccountSessionState.Transitioning
             publish(AccountSessionState.Restoring)
             try {
                 restoreWithinMutation()
@@ -107,9 +113,15 @@ internal class AccountRepositoryImpl(
                 )
             } catch (error: CancellationException) {
                 log.d { "Session restore was cancelled" }
+                if (_sessionState.value == AccountSessionState.Restoring && previousTransition != null) {
+                    publish(previousTransition)
+                }
                 throw error
             } catch (error: Throwable) {
                 log.e(error) { "Session restore failed" }
+                if (_sessionState.value == AccountSessionState.Restoring && previousTransition != null) {
+                    publish(previousTransition)
+                }
                 throw error
             }
         }
@@ -231,9 +243,28 @@ internal class AccountRepositoryImpl(
             try {
                 executor.persistConfirmedBoundary(destinationBinding, transition)
             } catch (error: Throwable) {
-                tokenStore.clearPendingToken()
+                withContext(NonCancellable) {
+                    val persisted = try {
+                        stateStore.readTransition()
+                    } catch (_: Throwable) {
+                        uncertainReplacement = UncertainReplacementAttempt(localBinding, prepared.credential.token)
+                        pbProvider.disconnect()
+                        publish(AccountSessionState.Transitioning(transition))
+                        return@withContext
+                    }
+                    uncertainReplacement = null
+                    if (persisted != null) publish(AccountSessionState.Transitioning(persisted))
+                    if (persisted?.copy(phase = transition.phase) != transition) {
+                        try {
+                            tokenStore.clearPendingToken()
+                        } catch (_: Throwable) {
+                            // Token cleanup must preserve the original persistence failure.
+                        }
+                    }
+                }
                 throw error
             }
+            uncertainReplacement = null
             preparedReplacement = null
             publish(AccountSessionState.Transitioning(transition))
             reminderScheduler.cancelAllAccountReminders()
@@ -556,6 +587,7 @@ internal class AccountRepositoryImpl(
     private suspend fun restoreWithinMutation(): AccountSessionState {
         val transition = stateStore.readTransition()
         if (transition != null) {
+            uncertainReplacement = null
             log.d { "Session restore found durable transition phase=${transition.phase}" }
             return recoverTransitionWithinMutation(transition)
         }
@@ -566,6 +598,18 @@ internal class AccountRepositoryImpl(
         log.d {
             "Session restore loaded persisted state; binding=${binding != null}, " +
                 "activeToken=${activeToken != null}, pendingToken=${pendingToken != null}"
+        }
+        val attempt = uncertainReplacement
+        if (attempt != null) {
+            if (binding != null && binding.mode == CacheMode.LOCAL_ONLY && binding == attempt.sourceBinding &&
+                activeToken == null && pendingToken == attempt.pendingToken
+            ) {
+                tokenStore.clearPendingToken()
+                uncertainReplacement = null
+                pbProvider.disconnect()
+                return publish(AccountSessionState.LocalOnly(binding))
+            }
+            uncertainReplacement = null
         }
         if (binding == null && activeToken == null) {
             log.d { "Session restore found no persisted account" }
@@ -866,6 +910,10 @@ internal class AccountRepositoryImpl(
                     canonicalEndpoint = binding.canonicalEndpoint,
                 )
             )
+        } catch (error: AccountConnectivityException) {
+            pbProvider.disconnect()
+            publish(AccountSessionState.Transitioning(transition))
+            throw error
         }
         if (!binding.matches(credential) ||
             credential.capability.authoritativeReplaceVersion != AUTHORITATIVE_REPLACE_VERSION
@@ -907,8 +955,14 @@ internal class AccountRepositoryImpl(
                 )
             )
         } catch (error: CancellationException) {
-            pbProvider.disconnect()
-            stateStore.readTransition()?.let { publish(AccountSessionState.Transitioning(it)) }
+            withContext(NonCancellable) {
+                pbProvider.disconnect()
+                try {
+                    stateStore.readTransition()?.let { publish(AccountSessionState.Transitioning(it)) }
+                } catch (_: Throwable) {
+                    // Marker recovery must not replace the cancellation.
+                }
+            }
             throw error
         } catch (error: Throwable) {
             pbProvider.disconnect()

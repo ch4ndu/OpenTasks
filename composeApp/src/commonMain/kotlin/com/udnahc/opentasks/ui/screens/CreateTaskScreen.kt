@@ -500,8 +500,8 @@ private fun CreateTaskContent(
             location = location,
             onLocationChange = { location = it },
             onOpenInMaps = {
-                if (openInMaps(location) == ExternalLaunchResult.FAILURE) {
-                    onExternalLaunchFailure()
+                openInMaps(location) { result ->
+                    if (result == ExternalLaunchResult.FAILURE) onExternalLaunchFailure()
                 }
             },
             taskUrl = taskUrl,
@@ -1082,39 +1082,7 @@ internal fun DateReminderRow(
                 .padding(vertical = dimens.paddingMedium),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            TaskSquareCompletionButton(
-                isChecked = isCompleted,
-                onClick = onToggleComplete,
-            ) {
-                Box(
-                    modifier = Modifier
-                        .size(dimens.priorityIndicatorSize)
-                        .then(
-                            if (isCompleted) {
-                                Modifier.background(
-                                    PriorityHigh,
-                                    RoundedCornerShape(dimens.cornerMedium)
-                                )
-                            } else {
-                                Modifier.border(
-                                    dimens.priorityIndicatorBorder,
-                                    PriorityHigh,
-                                    RoundedCornerShape(dimens.cornerMedium)
-                                )
-                            }
-                        ),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    if (isCompleted) {
-                        Icon(
-                            painter = painterResource(Res.drawable.ic_check),
-                            contentDescription = null,
-                            tint = Color.White,
-                            modifier = Modifier.size(dimens.iconSmall),
-                        )
-                    }
-                }
-            }
+            DateReminderCompletionButton(isCompleted, onToggleComplete)
             Spacer(Modifier.width(dimens.spacerXLarge))
             Text(
                 text = stringResource(Res.string.date_and_reminder),
@@ -1136,6 +1104,8 @@ internal fun DateReminderRow(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
+                DateReminderCompletionButton(isCompleted, onToggleComplete)
+                Spacer(Modifier.width(dimens.spacerXLarge))
                 // Build date string: e.g., "Next Fri, Mar 20, 1:00AM"
                 val fdow = dayOfWeekIndex(selectedYear, selectedMonth, 1)
                 val dowName = dayOfWeekName(fdow, selectedDay)
@@ -1219,6 +1189,44 @@ internal fun DateReminderRow(
                         modifier = Modifier.size(dimens.iconSmall),
                     )
                 }
+            }
+        }
+    }
+}
+
+@Composable
+private fun DateReminderCompletionButton(isCompleted: Boolean, onToggleComplete: () -> Unit) {
+    val dimens = OpenTasksTheme.dimens
+    TaskSquareCompletionButton(
+        isChecked = isCompleted,
+        onClick = onToggleComplete,
+    ) {
+        Box(
+            modifier = Modifier
+                .size(dimens.priorityIndicatorSize)
+                .then(
+                    if (isCompleted) {
+                        Modifier.background(
+                            PriorityHigh,
+                            RoundedCornerShape(dimens.cornerMedium)
+                        )
+                    } else {
+                        Modifier.border(
+                            dimens.priorityIndicatorBorder,
+                            PriorityHigh,
+                            RoundedCornerShape(dimens.cornerMedium)
+                        )
+                    }
+                ),
+            contentAlignment = Alignment.Center,
+        ) {
+            if (isCompleted) {
+                Icon(
+                    painter = painterResource(Res.drawable.ic_check),
+                    contentDescription = null,
+                    tint = Color.White,
+                    modifier = Modifier.size(dimens.iconSmall),
+                )
             }
         }
     }

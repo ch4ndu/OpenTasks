@@ -1,5 +1,6 @@
 package com.udnahc.opentasks.widget
 
+import com.udnahc.opentasks.data.model.Countdown
 import com.udnahc.opentasks.data.dao.CategoryDao
 import com.udnahc.opentasks.data.dao.CountdownDao
 import com.udnahc.opentasks.data.dao.TaskDao
@@ -187,24 +188,34 @@ class WidgetDataProvider : KoinComponent {
         val startUtc = localMillisToUtcMillis(weekStartLocalMillis)
         val endUtc = localMillisToUtcMillis(endLocalMillis)
         val tasks = taskDao.getTasksInDateRangeIncludingCompleted(startUtc, endUtc)
+        val countdowns = countdownDao.getAllCountdownsOnce().filter { !it.isDeleted }
+        return bucketWeekItems(tasks, countdowns, weekStartLocalMillis, endLocalMillis, todayLocal(), maxPerDay)
+    }
+
+    internal fun bucketWeekItems(
+        tasks: List<Task>,
+        countdowns: List<Countdown>,
+        weekStartLocalMillis: Long,
+        endLocalMillis: Long,
+        today: LocalDate,
+        maxPerDay: Int,
+    ): Map<Int, List<CalendarDayTask>> {
         val result = mutableMapOf<Int, MutableList<CalendarDayTask>>()
         for (task in tasks) {
             val deadline = task.deadline ?: continue
             val localMillis = utcMillisToLocalMillis(deadline)
-            // Key by day-of-week index (0=Sun..6=Sat) relative to week start
+            if (localMillis < weekStartLocalMillis || localMillis >= endLocalMillis) continue
             val dayIndex = ((localMillis - weekStartLocalMillis) / MILLIS_PER_DAY).toInt()
-            if (dayIndex !in 0..6) continue
             val list = result.getOrPut(dayIndex) { mutableListOf() }
             if (list.size < maxPerDay) {
                 list.add(CalendarDayTask(title = task.title, priority = task.priority))
             }
         }
         // Merge countdown items into the same map
-        val countdowns = countdownDao.getAllCountdownsOnce().filter { !it.isDeleted }
         for (countdown in countdowns) {
-            val localMillis = effectiveCountdownTargetLocalMillis(countdown, todayLocal())
+            val localMillis = effectiveCountdownTargetLocalMillis(countdown, today)
+            if (localMillis < weekStartLocalMillis || localMillis >= endLocalMillis) continue
             val dayIndex = ((localMillis - weekStartLocalMillis) / MILLIS_PER_DAY).toInt()
-            if (dayIndex !in 0..6) continue
             val list = result.getOrPut(dayIndex) { mutableListOf() }
             if (list.size < maxPerDay) {
                 list.add(CalendarDayTask(title = countdown.title, priority = countdownTypeToPriority(countdown.countdownType)))

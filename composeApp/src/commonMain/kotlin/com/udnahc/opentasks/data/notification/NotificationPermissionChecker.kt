@@ -17,6 +17,6 @@ expect class NotificationPermissionChecker {
     val capability: NotificationCapability
     suspend fun isGranted(): Boolean
     suspend fun exactReminderStatus(): ExactReminderPermissionStatus
-    fun openSettings(): ExternalLaunchResult
-    fun openExactReminderSettings(): ExternalLaunchResult
+    suspend fun openSettings(): ExternalLaunchResult
+    suspend fun openExactReminderSettings(): ExternalLaunchResult
 }

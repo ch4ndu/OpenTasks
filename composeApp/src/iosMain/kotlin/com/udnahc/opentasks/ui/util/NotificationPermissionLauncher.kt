@@ -26,6 +26,6 @@ private suspend fun requestNotificationPermission(): Boolean =
         val center = UNUserNotificationCenter.currentNotificationCenter()
         val options = UNAuthorizationOptionAlert or UNAuthorizationOptionSound or UNAuthorizationOptionBadge
         center.requestAuthorizationWithOptions(options) { granted, _ ->
-            cont.resume(granted)
+            if (cont.isActive) cont.resume(granted)
         }
     }

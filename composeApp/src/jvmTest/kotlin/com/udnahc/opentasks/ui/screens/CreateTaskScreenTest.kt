@@ -1,5 +1,19 @@
 package com.udnahc.opentasks.ui.screens
 
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.ui.ImageComposeScene
+import androidx.compose.ui.input.pointer.PointerEventType
+import androidx.compose.ui.input.pointer.PointerType
+import androidx.compose.ui.semantics.SemanticsNode
+import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.semantics.getOrNull
+import androidx.compose.ui.use
+import com.udnahc.opentasks.ui.theme.OpenTasksTheme
+import opentasks.composeapp.generated.resources.Res
+import opentasks.composeapp.generated.resources.clear_date
+import opentasks.composeapp.generated.resources.task_mark_complete
+import opentasks.composeapp.generated.resources.task_mark_incomplete
+import org.jetbrains.compose.resources.stringResource
 import com.udnahc.opentasks.data.extensions.MILLIS_PER_HOUR
 import com.udnahc.opentasks.data.extensions.MILLIS_PER_MINUTE
 import com.udnahc.opentasks.data.extensions.startOfDayLocalMillis
@@ -16,6 +30,55 @@ import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 class CreateTaskScreenTest {
+    @Test
+    fun datedRowDispatchesCompletionDateSheetAndClearIndependently() {
+        val completed = mutableStateOf(false)
+        val actions = mutableListOf<String>()
+        var completeLabel = ""
+        var incompleteLabel = ""
+        var clearLabel = ""
+        ImageComposeScene(width = 400, height = 200) {
+            OpenTasksTheme {
+                completeLabel = stringResource(Res.string.task_mark_complete)
+                incompleteLabel = stringResource(Res.string.task_mark_incomplete)
+                clearLabel = stringResource(Res.string.clear_date)
+                DateReminderRow(
+                    selectedDay = 16, selectedMonth = 3, selectedYear = 2026,
+                    selectedHour = -1, selectedMinute = 0,
+                    selectedReminders = emptySet(), selectedRecurrence = RecurrenceType.NONE,
+                    isCompleted = completed.value,
+                    onToggleComplete = {
+                        completed.value = !completed.value
+                        actions += "toggle"
+                    },
+                    onClearDate = { actions += "clear" },
+                    onClick = { actions += "open" },
+                )
+            }
+        }.use { scene ->
+            scene.render().close()
+            fun nodes() = scene.semanticsOwners.flatMap { it.rootSemanticsNode.descendants() }
+            fun labeled(label: String) = nodes().single {
+                label in it.config.getOrNull(SemanticsProperties.ContentDescription).orEmpty()
+            }
+            fun tap(node: SemanticsNode) {
+                val center = node.boundsInRoot.center
+                scene.sendPointerEvent(PointerEventType.Press, center, type = PointerType.Touch)
+                scene.sendPointerEvent(PointerEventType.Release, center, type = PointerType.Touch)
+                scene.render().close()
+            }
+            tap(labeled(completeLabel))
+            tap(labeled(incompleteLabel))
+            tap(nodes().single { node ->
+                node.config.getOrNull(SemanticsProperties.Text).orEmpty().any { "16" in it.text }
+            })
+            tap(labeled(clearLabel))
+            assertEquals(listOf("toggle", "toggle", "open", "clear"), actions)
+        }
+    }
+
+    private fun SemanticsNode.descendants(): List<SemanticsNode> = listOf(this) + children.flatMap { it.descendants() }
+
     @Test
     fun reopeningAnEditorSeedsEveryPersistedFormField() {
         val deadline = startOfDayLocalMillis(2026, 8, 12) + (9 * 60 * 60 * 1_000L)

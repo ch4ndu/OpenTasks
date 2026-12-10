@@ -44,8 +44,6 @@ private const val MAIN_ACTIVITY = "$PKG.MainActivity"
 private const val WEEKS_TO_DISPLAY = 6
 private const val DAYS_PER_WEEK = 7
 
-private val DAY_HEADERS = arrayOf("Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat")
-
 @SuppressLint("RestrictedApi")
 internal fun widgetResourceColor(colorRes: Int): ColorProvider = ColorProvider(colorRes)
 
@@ -90,6 +88,7 @@ fun CalendarWidgetContent(
     year: Int,
     month: Int,
     monthLabel: String,
+    dayHeaders: List<String>,
     daysInMonth: Int,
     firstDayOfWeekOffset: Int,
     tasksByDay: Map<Int, List<CalendarDayTask>>,
@@ -196,7 +195,7 @@ fun CalendarWidgetContent(
 
         // Day-of-week headers (Sun Mon Tue...)
         Row(modifier = GlanceModifier.fillMaxWidth()) {
-            for (header in DAY_HEADERS) {
+            for (header in dayHeaders) {
                 Text(
                     text = header,
                     style = TextStyle(

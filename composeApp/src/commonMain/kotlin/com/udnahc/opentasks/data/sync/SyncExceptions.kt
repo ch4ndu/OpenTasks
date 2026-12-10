@@ -48,12 +48,12 @@ class PocketBaseConnectionException(
 class PocketBaseOwnerMismatchException(message: String) : IllegalStateException(message)
 
 /** Preserves a confirmed authentication rejection through adapter/service wrappers. */
-internal fun Throwable.findSyncAuthenticationRejected(): SyncAuthenticationRejectedException? =
+fun Throwable.findSyncAuthenticationRejected(): SyncAuthenticationRejectedException? =
     generateSequence(this) { it.cause }
         .filterIsInstance<SyncAuthenticationRejectedException>()
         .firstOrNull()
 
-internal fun Throwable.rethrowSyncAuthenticationRejected() {
+fun Throwable.rethrowSyncAuthenticationRejected() {
     findSyncAuthenticationRejected()?.let { throw it }
 }
 

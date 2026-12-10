@@ -1,5 +1,6 @@
 package com.udnahc.opentasks.ui.screens.calendar
 
+import androidx.compose.foundation.ScrollState
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Box
@@ -88,7 +89,7 @@ internal fun DayViewContent(
     val dimens = OpenTasksTheme.dimens
     val timeColumnWidth = dimens.calendarTimeColumnWidth
     val hourHeight = dimens.calendarTimelineHeight
-    val timeColumnScrollState = rememberScrollState()
+    val timelineScrollState = rememberScrollState()
     val scope = rememberCoroutineScope()
 
     val stripListState = rememberLazyListState(
@@ -185,7 +186,7 @@ internal fun DayViewContent(
                     Column(
                         modifier = Modifier
                             .fillMaxSize()
-                            .verticalScroll(timeColumnScrollState),
+                            .verticalScroll(timelineScrollState),
                     ) {
                         timelineHourLabels.forEach { hourLabel ->
                             Box(
@@ -229,12 +230,9 @@ internal fun DayViewContent(
                     } else DayViewTimeline(
                         dayMillis = dayMillis,
                         todayMillis = todayMillis,
-                        dayTasks = calendarDaysByDay[dayKey(dayMillis)]
-                            ?: EMPTY_CALENDAR_DAY_PROJECTION,
+                        dayTasks = projection,
                         hourHeight = hourHeight,
-                        onTimelineScrolled = { scrollValue ->
-                            scope.launch { timeColumnScrollState.scrollTo(scrollValue) }
-                        },
+                        scrollState = timelineScrollState,
                         onTaskClick = onTaskClick,
                         onToggleComplete = onToggleComplete,
                     )
@@ -322,14 +320,10 @@ private fun DayViewTimeline(
     todayMillis: Long,
     dayTasks: CalendarDayProjection,
     hourHeight: Dp,
-    onTimelineScrolled: (Int) -> Unit,
+    scrollState: ScrollState,
     onTaskClick: (Task) -> Unit,
     onToggleComplete: (Task) -> Unit,
 ) {
-    val scrollState = rememberScrollState()
-    LaunchedEffect(scrollState) {
-        snapshotFlow { scrollState.value }.collect { onTimelineScrolled(it) }
-    }
     val dimens = OpenTasksTheme.dimens
     val allDayPreview = dayTasks.allDayPreview
     val timedRows = dayTasks.timedRows

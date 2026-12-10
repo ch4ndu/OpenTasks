@@ -59,7 +59,6 @@ import com.udnahc.opentasks.ui.theme.PriorityHigh
 import com.udnahc.opentasks.ui.theme.PriorityMedium
 import com.udnahc.opentasks.ui.theme.PriorityNone
 import com.udnahc.opentasks.viewmodel.CountdownViewModel
-import kotlinx.datetime.LocalDate
 import opentasks.composeapp.generated.resources.Res
 import opentasks.composeapp.generated.resources.countdown_days_ago
 import opentasks.composeapp.generated.resources.countdown_days_left
@@ -278,7 +277,7 @@ internal fun CountdownCard(
     val countdown = item.countdown
     val daysLeft = item.daysUntil
     val isCountUp = countdown.countingMode == CountingMode.COUNT_UP
-    val displayDays = if (isCountUp) abs(daysLeft) else daysLeft
+    val displayDays = abs(daysLeft)
     val subtitle = when {
         isCountUp && daysLeft < 0 -> stringResource(Res.string.countdown_days_since)
         isCountUp -> stringResource(Res.string.countdown_days_until)
@@ -355,50 +354,49 @@ internal fun CountdownCard(
 
 // -- Previews ------------------------------------------------------------------
 
+internal fun previewCountdownOccurrence(countdown: Countdown, daysUntil: Int) = CountdownOccurrence(
+    countdown = countdown,
+    effectiveTargetDate = countdown.targetDate,
+    effectiveDate = countdownPreviewDate(countdown.targetDate),
+    daysUntil = daysUntil,
+)
+
 internal val previewCountdowns = listOf(
-    CountdownOccurrence(
+    previewCountdownOccurrence(
         countdown = Countdown(
             id = "preview-1",
             title = "Christmas",
             targetDate = 1766620800000L,
             countdownType = CountdownType.HOLIDAY,
         ),
-        effectiveTargetDate = 1766620800000L,
-        effectiveDate = LocalDate(2025, 12, 25),
         daysUntil = -7,
     ),
-    CountdownOccurrence(
+    previewCountdownOccurrence(
         countdown = Countdown(
             id = "preview-2",
             title = "Mom's Birthday",
             targetDate = 1773619200000L,
             countdownType = CountdownType.BIRTHDAY,
         ),
-        effectiveTargetDate = 1773619200000L,
-        effectiveDate = LocalDate(2026, 3, 16),
         daysUntil = 74,
     ),
-    CountdownOccurrence(
+    previewCountdownOccurrence(
         countdown = Countdown(
             id = "preview-3",
             title = "Wedding Anniversary",
             targetDate = 1758240000000L,
             countdownType = CountdownType.ANNIVERSARY,
         ),
-        effectiveTargetDate = 1758240000000L,
-        effectiveDate = LocalDate(2025, 9, 19),
         daysUntil = -104,
     ),
-    CountdownOccurrence(
+    previewCountdownOccurrence(
         countdown = Countdown(
             id = "preview-4",
             title = "Project Launch",
-            targetDate = 1775088000000L,
+            targetDate = 1775001600000L,
             countdownType = CountdownType.COUNTDOWN,
             countingMode = CountingMode.COUNTDOWN,
         ),
-        effectiveTargetDate = 1775088000000L,
-        effectiveDate = LocalDate(2026, 4, 1),
         daysUntil = 90,
     ),
 )

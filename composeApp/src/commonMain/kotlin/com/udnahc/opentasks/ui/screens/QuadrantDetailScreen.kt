@@ -12,6 +12,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.layout.width
@@ -29,6 +30,7 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
@@ -40,7 +42,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.unit.dp
+import com.udnahc.opentasks.data.model.AttachmentSummary
 import com.udnahc.opentasks.data.model.RecurrenceType
 import com.udnahc.opentasks.data.model.Task
 import com.udnahc.opentasks.data.model.TaskCategory
@@ -89,39 +91,24 @@ fun QuadrantDetailScreen(
     val taskPendingSeriesChoice by viewModel.taskPendingSeriesChoice.collectAsState()
     ModalBusyEffect(taskPendingSeriesChoice != null, onModalBusyChanged)
 
-    val density = LocalDensity.current
-    val statusBarHeight = with(density) {
-        WindowInsets.statusBars.getTop(this).toDp()
-    }
-    val dimens = OpenTasksTheme.dimens
-    val topBarHeight = dimens.topBarHeight + statusBarHeight
-
     if (isReimagined) {
         val loadState by viewModel.loadState.collectAsState()
         val groups by viewModel.tasksByPriority.collectAsState()
         val dueText by viewModel.selectedPriorityTaskDueTextById.collectAsState()
         val images by viewModel.taskImageSummaries.collectAsState()
-        val tasks = groups[priority].orEmpty()
-        Column(Modifier.fillMaxSize()) {
-            OpenTasksTopBar(
-                title = title,
-                navigationIcon = { OpenTasksBackButton(onBack) },
-                actions = { ReimaginedAddButton(onClick = { onCreateTask(priority) }) },
-            )
-            if (loadState != MatrixLoadState.READY) {
-                ReimaginedReadStatus(
-                    loading = loadState == MatrixLoadState.LOADING,
-                    onRetry = viewModel::retryLoad,
-                    modifier = Modifier.weight(1f).navigationBarsPadding(),
-                )
-            } else LazyColumn(Modifier.weight(1f).navigationBarsPadding(), contentPadding = PaddingValues(dimens.paddingXLarge)) {
-                items(tasks, key = { it.id }) { task ->
-                    QuadrantTaskRow(task = task, imageSummary = images[task.id], dueText = dueText[task.id].orEmpty(), color = priorityColor(priority), onToggleComplete = { viewModel.toggleComplete(task) }, onClick = { onTaskClick(task) })
-                    Spacer(Modifier.padding(bottom = dimens.paddingLarge))
-                }
-                if (tasks.isEmpty()) item { androidx.compose.material3.TextButton(onClick = { onCreateTask(priority) }) { Text(stringResource(Res.string.add_task)) } }
-            }
-        }
+        ReimaginedQuadrantDetailContent(
+            title = title,
+            priority = priority,
+            tasks = groups[priority].orEmpty(),
+            dueText = dueText,
+            images = images,
+            loadState = loadState,
+            onBack = onBack,
+            onCreateTask = { onCreateTask(priority) },
+            onTaskClick = onTaskClick,
+            onToggleComplete = { viewModel.toggleComplete(it) },
+            onRetry = viewModel::retryLoad,
+        )
     } else {
         val viewMode by viewModel.viewMode.collectAsState()
         when (viewMode) {
@@ -155,65 +142,19 @@ fun QuadrantDetailScreen(
                 val loadState by viewModel.loadState.collectAsState()
                 val tasksByStatus by viewModel.tasksByStatus.collectAsState()
                 val taskDueTextById by viewModel.selectedPriorityTaskDueTextById.collectAsState()
-                Box(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .background(MaterialTheme.colorScheme.background),
-                ) {
-                    if (loadState != MatrixLoadState.READY) {
-                        ReimaginedReadStatus(
-                            loading = loadState == MatrixLoadState.LOADING,
-                            onRetry = viewModel::retryLoad,
-                            modifier = Modifier.padding(top = topBarHeight, bottom = dimens.fabAreaBottom),
-                        )
-                    } else KanbanBoardContent(
-                        tasksByStatus = tasksByStatus,
-                        taskDueTextById = taskDueTextById,
-                        onTaskClick = onTaskClick,
-                        onStatusChange = { task, newStatus ->
-                            viewModel.moveTaskToStatus(
-                                task,
-                                newStatus
-                            )
-                        },
-                        onToggleStar = { viewModel.toggleStar(it) },
-                        topBarHeight = topBarHeight,
-                        navBarHeight = 0.dp,
-                    )
-
-                    OpenTasksTopBar(
-                        title = title,
-                        containerStyle = OpenTasksTopBarContainerStyle.Translucent,
-                        navigationIcon = {
-                            OpenTasksBackButton(onClick = onBack)
-                        },
-                        actions = {
-                            IconButton(onClick = { viewModel.setViewMode(TaskListViewMode.LIST) }) {
-                                Icon(
-                                    painter = painterResource(Res.drawable.ic_list),
-                                    contentDescription = stringResource(Res.string.toggle_view_mode),
-                                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                                )
-                            }
-                        },
-                    )
-
-                    FloatingActionButton(
-                        onClick = { onCreateTask(priority) },
-                        shape = CircleShape,
-                        containerColor = PrimaryBlue,
-                        contentColor = Color.White,
-                        modifier = Modifier
-                            .align(Alignment.BottomEnd)
-                            .padding(dimens.paddingXLarge),
-                    ) {
-                        Icon(
-                            painter = painterResource(Res.drawable.ic_add),
-                            contentDescription = stringResource(Res.string.add_task),
-                            tint = Color.White,
-                        )
-                    }
-                }
+                QuadrantDetailBoardContent(
+                    title = title,
+                    tasksByStatus = tasksByStatus,
+                    taskDueTextById = taskDueTextById,
+                    loadState = loadState,
+                    onBack = onBack,
+                    onTaskClick = onTaskClick,
+                    onStatusChange = { task, status -> viewModel.moveTaskToStatus(task, status) },
+                    onToggleStar = viewModel::toggleStar,
+                    onViewModeToggle = { viewModel.setViewMode(TaskListViewMode.LIST) },
+                    onCreateTask = { onCreateTask(priority) },
+                    onRetry = viewModel::retryLoad,
+                )
             }
         }
     }
@@ -231,6 +172,130 @@ fun QuadrantDetailScreen(
         consume = viewModel::consumeTaskMutationFailureEvent,
         onFailure = onTaskMutationFailure,
     )
+}
+
+@Composable
+private fun ReimaginedQuadrantDetailContent(
+    title: String,
+    priority: TaskPriority,
+    tasks: List<Task>,
+    dueText: Map<String, String>,
+    images: Map<String, AttachmentSummary>,
+    loadState: MatrixLoadState,
+    onBack: () -> Unit,
+    onCreateTask: () -> Unit,
+    onTaskClick: (Task) -> Unit,
+    onToggleComplete: (Task) -> Unit,
+    onRetry: () -> Unit,
+) {
+    val dimens = OpenTasksTheme.dimens
+    Column(Modifier.fillMaxSize()) {
+        OpenTasksTopBar(
+            title = title,
+            navigationIcon = { OpenTasksBackButton(onBack) },
+            actions = { ReimaginedAddButton(onClick = onCreateTask) },
+        )
+        if (loadState != MatrixLoadState.READY) {
+            ReimaginedReadStatus(
+                loading = loadState == MatrixLoadState.LOADING,
+                onRetry = onRetry,
+                modifier = Modifier.weight(1f).navigationBarsPadding(),
+            )
+        } else LazyColumn(
+            modifier = Modifier.weight(1f).navigationBarsPadding(),
+            contentPadding = PaddingValues(dimens.paddingXLarge),
+        ) {
+            items(tasks, key = { it.id }) { task ->
+                QuadrantTaskRow(
+                    task = task,
+                    imageSummary = images[task.id],
+                    dueText = dueText[task.id].orEmpty(),
+                    color = priorityColor(priority),
+                    onToggleComplete = { onToggleComplete(task) },
+                    onClick = { onTaskClick(task) },
+                )
+                Spacer(Modifier.padding(bottom = dimens.paddingLarge))
+            }
+            if (tasks.isEmpty()) item {
+                TextButton(onClick = onCreateTask) { Text(stringResource(Res.string.add_task)) }
+            }
+        }
+    }
+}
+
+@Composable
+private fun QuadrantDetailBoardContent(
+    title: String,
+    tasksByStatus: Map<TaskStatus, List<Task>>,
+    taskDueTextById: Map<String, String>,
+    loadState: MatrixLoadState,
+    onBack: () -> Unit,
+    onTaskClick: (Task) -> Unit,
+    onStatusChange: (Task, TaskStatus) -> Unit,
+    onToggleStar: (Task) -> Unit,
+    onViewModeToggle: () -> Unit,
+    onCreateTask: () -> Unit,
+    onRetry: () -> Unit,
+) {
+    val dimens = OpenTasksTheme.dimens
+    val density = LocalDensity.current
+    val topBarHeight = dimens.topBarHeight + with(density) { WindowInsets.statusBars.getTop(this).toDp() }
+    val navBarHeight = with(density) { WindowInsets.navigationBars.getBottom(this).toDp() }
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(MaterialTheme.colorScheme.background),
+    ) {
+        if (loadState != MatrixLoadState.READY) {
+            ReimaginedReadStatus(
+                loading = loadState == MatrixLoadState.LOADING,
+                onRetry = onRetry,
+                modifier = Modifier.padding(top = topBarHeight, bottom = dimens.fabAreaBottom),
+            )
+        } else KanbanBoardContent(
+            tasksByStatus = tasksByStatus,
+            taskDueTextById = taskDueTextById,
+            onTaskClick = onTaskClick,
+            onStatusChange = onStatusChange,
+            onToggleStar = onToggleStar,
+            topBarHeight = topBarHeight,
+            navBarHeight = navBarHeight,
+        )
+
+        OpenTasksTopBar(
+            title = title,
+            containerStyle = OpenTasksTopBarContainerStyle.Translucent,
+            navigationIcon = {
+                OpenTasksBackButton(onClick = onBack)
+            },
+            actions = {
+                IconButton(onClick = onViewModeToggle) {
+                    Icon(
+                        painter = painterResource(Res.drawable.ic_list),
+                        contentDescription = stringResource(Res.string.toggle_view_mode),
+                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+            },
+        )
+
+        FloatingActionButton(
+            onClick = onCreateTask,
+            shape = CircleShape,
+            containerColor = PrimaryBlue,
+            contentColor = Color.White,
+            modifier = Modifier
+                .align(Alignment.BottomEnd)
+                .navigationBarsPadding()
+                .padding(dimens.paddingXLarge),
+        ) {
+            Icon(
+                painter = painterResource(Res.drawable.ic_add),
+                contentDescription = stringResource(Res.string.add_task),
+                tint = Color.White,
+            )
+        }
+    }
 }
 
 @OptIn(ExperimentalMaterial3Api::class)

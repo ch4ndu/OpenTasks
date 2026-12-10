@@ -1,5 +1,6 @@
 package com.udnahc.opentasks.data.notification
 
+import android.content.ActivityNotFoundException
 import android.app.AlarmManager
 import android.content.Context
 import android.content.Intent
@@ -32,7 +33,7 @@ actual class NotificationPermissionChecker(private val context: Context) {
         }
     }
 
-    actual fun openSettings(): ExternalLaunchResult {
+    actual suspend fun openSettings(): ExternalLaunchResult {
         val intent = Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).apply {
             putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName)
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
@@ -40,7 +41,7 @@ actual class NotificationPermissionChecker(private val context: Context) {
         return launchSettingsIntent(intent)
     }
 
-    actual fun openExactReminderSettings(): ExternalLaunchResult {
+    actual suspend fun openExactReminderSettings(): ExternalLaunchResult {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) {
             return ExternalLaunchResult.SUCCESS
         }
@@ -54,15 +55,16 @@ actual class NotificationPermissionChecker(private val context: Context) {
     }
 
     private fun launchSettingsIntent(intent: Intent): ExternalLaunchResult = try {
-        if (intent.resolveActivity(context.packageManager) == null) {
-            log.e { "Settings launch failed" }
-            ExternalLaunchResult.FAILURE
-        } else {
-            context.startActivity(intent)
-            ExternalLaunchResult.SUCCESS
-        }
-    } catch (_: Exception) {
+        context.startActivity(intent)
+        ExternalLaunchResult.SUCCESS
+    } catch (_: ActivityNotFoundException) {
+        settingsLaunchFailure()
+    } catch (_: SecurityException) {
+        settingsLaunchFailure()
+    }
+
+    private fun settingsLaunchFailure(): ExternalLaunchResult {
         log.e { "Settings launch failed" }
-        ExternalLaunchResult.FAILURE
+        return ExternalLaunchResult.FAILURE
     }
 }

@@ -3,7 +3,7 @@ package com.udnahc.opentasks.data.notification
 import com.udnahc.opentasks.data.repository.CommittedMutation
 import com.udnahc.opentasks.data.repository.PostCommitWarningPhase
 import com.udnahc.opentasks.domain.action.task.TaskWriteResult
-import kotlinx.coroutines.CancellationException
+import com.udnahc.opentasks.widget.rethrowWidgetRefreshStopSignal
 import org.lighthousegames.logging.logging
 
 private val log = logging("NotificationOutcomeEffects")
@@ -51,9 +51,8 @@ internal fun notificationEffectPlan(
 }
 
 /**
- * Refreshes each widget family independently. A widget provider failure is
- * best-effort maintenance and must not change the already-committed task
- * outcome or suppress the other families.
+ * After an ordinary provider failure, refresh continues with the next widget family.
+ * Cancellation, account-boundary rejection, and sync authentication rejection stop the remaining effects.
  */
 internal suspend fun refreshNotificationWidgetsIndependently(
     refreshTaskWidget: suspend () -> Unit,
@@ -71,9 +70,8 @@ private suspend fun runWidgetRefresh(
 ) {
     try {
         refresh()
-    } catch (error: CancellationException) {
-        throw error
-    } catch (_: Exception) {
+    } catch (error: Exception) {
+        error.rethrowWidgetRefreshStopSignal()
         log.e { "Notification-driven $name widget refresh failed" }
     }
 }

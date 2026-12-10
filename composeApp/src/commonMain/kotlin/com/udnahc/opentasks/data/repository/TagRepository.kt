@@ -10,7 +10,6 @@ interface TagRepository {
     suspend fun getTagByName(name: String): Tag?
     fun getTagsForTask(taskId: String): Flow<List<Tag>>
     suspend fun insertTag(tag: Tag): Long
-    suspend fun deleteTag(tag: Tag)
     suspend fun insertTaskTag(taskTag: TaskTag)
     suspend fun deleteTaskTag(taskTag: TaskTag)
 }

@@ -57,8 +57,9 @@ class AppViewModelTest : MainDispatcherRule() {
         val viewModel = fixture.viewModel
         val payload = SharedTaskPayload(id = 7L, icsContent = validIcs())
 
-        viewModel.importSharedIcs(payload)
-        viewModel.importSharedIcs(payload)
+        assertTrue(viewModel.requestSharedIcsImport(payload))
+        assertFalse(viewModel.requestSharedIcsImport(payload))
+        assertTrue(viewModel.confirmSharedIcsImport(payload.id))
 
         val result = assertIs<SharedIcsImportResult.Success>(viewModel.sharedIcsImportResult.first { it != null })
         assertEquals(7L, result.payloadId)
@@ -74,7 +75,8 @@ class AppViewModelTest : MainDispatcherRule() {
         val viewModel = fixture(FakeTaskRepository()).viewModel
         val payload = SharedTaskPayload(id = 8L, icsContent = "not an ics document")
 
-        viewModel.importSharedIcs(payload)
+        viewModel.requestSharedIcsImport(payload)
+        assertTrue(viewModel.confirmSharedIcsImport(payload.id))
         advanceUntilIdle()
 
         val result = assertIs<SharedIcsImportResult.Failed>(viewModel.sharedIcsImportResult.value)
@@ -103,7 +105,8 @@ class AppViewModelTest : MainDispatcherRule() {
             ioDispatcher = dispatcher,
         )
 
-        viewModel.importSharedIcs(SharedTaskPayload(id = 9L, icsContent = validIcs()))
+        viewModel.requestSharedIcsImport(SharedTaskPayload(id = 9L, icsContent = validIcs()))
+        assertTrue(viewModel.confirmSharedIcsImport(9L))
 
         val result = assertIs<SharedIcsImportResult.Failed>(viewModel.sharedIcsImportResult.value)
         assertEquals(9L, result.payloadId)
@@ -114,8 +117,10 @@ class AppViewModelTest : MainDispatcherRule() {
         val taskRepository = FakeTaskRepository()
         val viewModel = fixture(taskRepository).viewModel
 
-        viewModel.importSharedIcs(SharedTaskPayload(id = 10L, icsContent = validIcs("first")))
-        viewModel.importSharedIcs(SharedTaskPayload(id = 11L, icsContent = validIcs("second")))
+        viewModel.requestSharedIcsImport(SharedTaskPayload(id = 10L, icsContent = validIcs("first")))
+        assertTrue(viewModel.confirmSharedIcsImport(10L))
+        viewModel.requestSharedIcsImport(SharedTaskPayload(id = 11L, icsContent = validIcs("second")))
+        assertTrue(viewModel.confirmSharedIcsImport(11L))
 
         val first = assertIs<SharedIcsImportResult.Success>(viewModel.sharedIcsImportResult.first { it != null })
         assertEquals(10L, first.payloadId)
@@ -203,7 +208,8 @@ class AppViewModelTest : MainDispatcherRule() {
         }
         val viewModel = fixture(taskRepository).viewModel
         try {
-            assertTrue(viewModel.importSharedIcs(claimIcsForReview(payloadId, "cancel-review")))
+            assertTrue(viewModel.requestSharedIcsImport(claimIcsForReview(payloadId, "cancel-review")))
+            assertTrue(viewModel.confirmSharedIcsImport(payloadId))
             viewModel.isSharedIcsIntakeBusy.first { !it }
 
             assertNull(viewModel.sharedIcsImportResult.value)
@@ -222,12 +228,14 @@ class AppViewModelTest : MainDispatcherRule() {
         val fixture = fixture(taskRepository)
         taskRepository.insertError = CancellationException("cancel this import")
 
-        fixture.viewModel.importSharedIcs(SharedTaskPayload(id = 12L, icsContent = validIcs("cancelled")))
+        fixture.viewModel.requestSharedIcsImport(SharedTaskPayload(id = 12L, icsContent = validIcs("cancelled")))
+        assertTrue(fixture.viewModel.confirmSharedIcsImport(12L))
         fixture.viewModel.isSharedIcsIntakeBusy.first { !it }
         assertNull(fixture.viewModel.sharedIcsImportResult.value)
 
         taskRepository.insertError = null
-        fixture.viewModel.importSharedIcs(SharedTaskPayload(id = 13L, icsContent = validIcs("retry")))
+        fixture.viewModel.requestSharedIcsImport(SharedTaskPayload(id = 13L, icsContent = validIcs("retry")))
+        assertTrue(fixture.viewModel.confirmSharedIcsImport(13L))
         val result = assertIs<SharedIcsImportResult.Success>(fixture.viewModel.sharedIcsImportResult.first { it != null })
         assertEquals(13L, result.payloadId)
     }
@@ -253,7 +261,8 @@ class AppViewModelTest : MainDispatcherRule() {
 
             val taskRepository = FakeTaskRepository()
             val fixture = fixture(taskRepository, mutationGate = gate)
-            fixture.viewModel.importSharedIcs(claimed)
+            fixture.viewModel.requestSharedIcsImport(claimed)
+            assertTrue(fixture.viewModel.confirmSharedIcsImport(claimed.id))
             runCurrent()
 
             store = ViewModelStore().also { it.put("shared-ics-in-flight", fixture.viewModel) }
@@ -292,7 +301,8 @@ class AppViewModelTest : MainDispatcherRule() {
 
             val taskRepository = FakeTaskRepository()
             val fixture = fixture(taskRepository)
-            fixture.viewModel.importSharedIcs(claimed)
+            fixture.viewModel.requestSharedIcsImport(claimed)
+            assertTrue(fixture.viewModel.confirmSharedIcsImport(claimed.id))
             assertIs<SharedIcsImportResult.Success>(fixture.viewModel.sharedIcsImportResult.first { it != null })
 
             store = ViewModelStore().also { it.put("shared-ics-pending-result", fixture.viewModel) }

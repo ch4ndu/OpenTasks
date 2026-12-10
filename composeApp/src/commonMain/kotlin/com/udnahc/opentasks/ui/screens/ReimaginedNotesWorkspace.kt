@@ -194,13 +194,7 @@ internal fun ReimaginedNotesWorkspace(
             .padding(start = if (wide && !focus) d.reimaginedRailWidth else 0.dp, bottom = if (!wide && !focus) d.fabAreaBottom else 0.dp)
             .statusBarsPadding().navigationBarsPadding().imePadding()) {
             if (OpenTasksTheme.windowSizeCategory == WindowSizeCategory.EXPANDED && !focus) {
-                val libraryItems by library.collectAsState()
-                LazyColumn(Modifier.width(d.libraryColumnWidth).fillMaxHeight().background(MaterialTheme.colorScheme.background), contentPadding = PaddingValues(d.paddingMedium)) {
-                    item { Text(stringResource(Res.string.notes), style = MaterialTheme.typography.titleLarge, modifier = Modifier.padding(d.paddingLarge)) }
-                    items(libraryItems, key = { it.note.id }) { item ->
-                        NoteCard(item) { if (item.note.id != note?.id) requestLeave { onSelectNote(item.note) } }
-                    }
-                }
+                WorkspaceLibrary(library, note?.id) { target -> requestLeave { onSelectNote(target) } }
             }
             Column(Modifier.weight(1f).fillMaxHeight().padding(horizontal = if (focus && wide) d.paddingXXLarge else d.paddingMedium)) {
                 OpenTasksTopBar(
@@ -244,18 +238,11 @@ internal fun ReimaginedNotesWorkspace(
                 )
                 FormattingToolbar(richTextState = rich, enabled = !isBusy, modifier = Modifier.fillMaxWidth())
                 if (!focus && onSaveAndOpenTasks != null && !isMissing) {
-                    val linkedTaskCount = linkedTasks.collectAsState().value.size
-                    val linkedPreview by linkedTaskPreview.collectAsState()
-                    HorizontalDivider()
-                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                        Text(stringResource(Res.string.note_linked_count, linkedTaskCount), style = MaterialTheme.typography.labelLarge, modifier = Modifier.weight(1f))
-                        TextButton(onClick = { pendingTitle = title; pendingHtml = rich.toHtml(); pendingOrganization = organization; onSaveAndOpenTasks(title, pendingHtml, organization) }, enabled = !isBusy) { Text(stringResource(Res.string.note_save_open_tasks)) }
-                    }
-                    linkedPreview.forEach { task ->
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Checkbox(checked = task.status == TaskStatus.DONE, onCheckedChange = { onLinkedTaskComplete(task) }, enabled = !isBusy)
-                            Text(task.title, style = MaterialTheme.typography.bodyMedium, maxLines = 2)
-                        }
+                    LinkedTasksFooter(linkedTasks, linkedTaskPreview, isBusy, onLinkedTaskComplete) {
+                        pendingTitle = title
+                        pendingHtml = rich.toHtml()
+                        pendingOrganization = organization
+                        onSaveAndOpenTasks(title, pendingHtml, organization)
                     }
                 }
             }
@@ -275,4 +262,43 @@ internal fun ReimaginedNotesWorkspace(
         confirmButton = { TextButton(onClick = { confirmDelete = false; onDelete() }, enabled = !isBusy) { Text(stringResource(Res.string.delete)) } },
         dismissButton = { TextButton(onClick = { confirmDelete = false }) { Text(stringResource(Res.string.cancel)) } },
     )
+}
+
+@Composable
+private fun WorkspaceLibrary(
+    library: StateFlow<List<NoteListItem>>,
+    selectedNoteId: String?,
+    onSelectNote: (Note) -> Unit,
+) {
+    val d = OpenTasksTheme.dimens
+    val libraryItems by library.collectAsState()
+    LazyColumn(Modifier.width(d.libraryColumnWidth).fillMaxHeight().background(MaterialTheme.colorScheme.background), contentPadding = PaddingValues(d.paddingMedium)) {
+        item { Text(stringResource(Res.string.notes), style = MaterialTheme.typography.titleLarge, modifier = Modifier.padding(d.paddingLarge)) }
+        items(libraryItems, key = { it.note.id }) { item ->
+            NoteCard(item) { if (item.note.id != selectedNoteId) onSelectNote(item.note) }
+        }
+    }
+}
+
+@Composable
+private fun LinkedTasksFooter(
+    linkedTasks: StateFlow<List<Task>>,
+    linkedTaskPreview: StateFlow<List<Task>>,
+    isBusy: Boolean,
+    onLinkedTaskComplete: (Task) -> Unit,
+    onSaveAndOpenTasks: () -> Unit,
+) {
+    val linkedTaskCount = linkedTasks.collectAsState().value.size
+    val linkedPreview by linkedTaskPreview.collectAsState()
+    HorizontalDivider()
+    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+        Text(stringResource(Res.string.note_linked_count, linkedTaskCount), style = MaterialTheme.typography.labelLarge, modifier = Modifier.weight(1f))
+        TextButton(onClick = onSaveAndOpenTasks, enabled = !isBusy) { Text(stringResource(Res.string.note_save_open_tasks)) }
+    }
+    linkedPreview.forEach { task ->
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Checkbox(checked = task.status == TaskStatus.DONE, onCheckedChange = { onLinkedTaskComplete(task) }, enabled = !isBusy)
+            Text(task.title, style = MaterialTheme.typography.bodyMedium, maxLines = 2)
+        }
+    }
 }

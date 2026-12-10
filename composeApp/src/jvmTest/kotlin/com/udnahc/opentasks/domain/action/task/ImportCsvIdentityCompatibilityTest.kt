@@ -4,6 +4,8 @@ import com.udnahc.opentasks.data.calendar.CsvGenerator
 import com.udnahc.opentasks.data.calendar.CsvParser
 import com.udnahc.opentasks.data.calendar.CsvTask
 import com.udnahc.opentasks.data.extensions.computeDeadlineUtcMillis
+import com.udnahc.opentasks.data.repository.TaskRepository
+import com.udnahc.opentasks.data.model.Task
 import com.udnahc.opentasks.data.model.RecurrenceType
 import com.udnahc.opentasks.data.notification.NotificationScheduler
 import com.udnahc.opentasks.testutil.FakeCategoryRepository
@@ -15,6 +17,23 @@ import kotlin.test.assertEquals
 import kotlin.test.assertTrue
 
 class ImportCsvIdentityCompatibilityTest {
+    @Test
+    fun committedImportReturnsCountWhenReminderReadFails() = runTest {
+        val stored = FakeTaskRepository()
+        val reminderReads = mutableListOf<String>()
+        val repository = object : TaskRepository by stored {
+            override suspend fun getTaskByIdUtc(id: String): Task? {
+                reminderReads += id
+                if (reminderReads.size == 1) error("first reminder read failed")
+                return stored.getTaskByIdUtc(id)
+            }
+        }
+        val count = action(repository)(rows(RecurrenceType.DAILY, RecurrenceType.WEEKLY))
+        assertEquals(2, count)
+        assertEquals(2, stored.inserted.size)
+        assertEquals(stored.inserted.map { it.id }, reminderReads)
+    }
+
     @Test
     fun parserImprovementsRetainHistoricalIdentityForEachRecurrenceSpelling() = runTest {
         val cases = listOf(
@@ -153,7 +172,7 @@ class ImportCsvIdentityCompatibilityTest {
         }, emptyList()),
     )
 
-    private fun action(repository: FakeTaskRepository) = ImportCsvTasksAction(
+    private fun action(repository: TaskRepository) = ImportCsvTasksAction(
         repository,
         FakeCategoryRepository(),
         ScheduleTaskRemindersAction(NotificationScheduler(), repository),

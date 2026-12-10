@@ -1,5 +1,8 @@
 package com.udnahc.opentasks.data.calendar
 
+import kotlin.test.assertTrue
+import kotlin.time.measureTimedValue
+import kotlin.time.Duration.Companion.seconds
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.delay
@@ -45,6 +48,19 @@ class JvmProcessRunnerTest {
         )
 
         assertIs<JvmProcessResult.TimedOut>(result)
+    }
+
+    @Test
+    fun forciblyTerminatesChildIgnoringTermWithOpenStdout(): Unit = runBlocking {
+        val (result, elapsed) = measureTimedValue {
+            JvmProcessRunner().run(
+                command = listOf("sh", "-c", "trap '' TERM; exec sleep 12"),
+                timeoutMillis = 500L,
+            )
+        }
+
+        assertIs<JvmProcessResult.TimedOut>(result)
+        assertTrue(elapsed < 5.seconds, "Blocked on the child's stdout for $elapsed")
     }
 
     @Test

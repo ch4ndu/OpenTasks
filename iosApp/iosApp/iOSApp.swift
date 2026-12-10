@@ -63,6 +63,8 @@ private final class BackgroundSyncExecution {
 
 class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCenterDelegate {
 
+    private var isActive = false
+
     static let syncTaskIdentifier = "com.udnahc.opentasks.sync"
     private static let notificationEventIdKey = "notification_event_id"
     private static let notificationOccurrenceDeadlineUtcKey = "notification_occurrence_deadline_utc"
@@ -90,6 +92,12 @@ class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCenterDele
     }
 
     func applicationDidBecomeActive(_ application: UIApplication) {
+        handleDidBecomeActive()
+    }
+
+    func handleDidBecomeActive() {
+        guard isActive != true else { return }
+        isActive = true
         SharedTaskPayloadKt.updateSharedTaskIntakeAppActive(isActive: true)
         SharedHandoffReceiver.enqueueScan()
         NotificationBoundaryHelper.shared.currentBoundary { [weak self] accountId, boundaryEpochText in
@@ -106,6 +114,12 @@ class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCenterDele
     }
 
     func applicationWillResignActive(_ application: UIApplication) {
+        handleWillResignActive()
+    }
+
+    func handleWillResignActive() {
+        guard isActive != false else { return }
+        isActive = false
         SharedTaskPayloadKt.updateSharedTaskIntakeAppActive(isActive: false)
     }
 
@@ -300,6 +314,7 @@ private struct DeliveredReminderOwnership: Hashable {
 
 @main
 struct iOSApp: App {
+    @Environment(\.scenePhase) private var scenePhase
     @UIApplicationDelegateAdaptor(AppDelegate.self) var delegate
 
     var body: some Scene {
@@ -308,6 +323,16 @@ struct iOSApp: App {
                 .onOpenURL { url in
                     handleOpenTasksURL(url)
                 }
+        }
+        .onChange(of: scenePhase, initial: true) { _, phase in
+            switch phase {
+            case .active:
+                delegate.handleDidBecomeActive()
+            case .inactive, .background:
+                delegate.handleWillResignActive()
+            @unknown default:
+                break
+            }
         }
     }
 }

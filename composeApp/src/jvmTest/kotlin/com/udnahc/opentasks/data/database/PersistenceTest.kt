@@ -305,6 +305,35 @@ class PersistenceTest {
     }
 
     @Test
+    fun titleEditAndRecurringCompletionPreserveSecondOccurrenceOfRepeatedHour() = runTest {
+        val zone = java.util.TimeZone.getDefault()
+        try {
+            java.util.TimeZone.setDefault(java.util.TimeZone.getTimeZone("America/New_York"))
+            val second = java.time.Instant.parse("2026-11-01T06:30:00Z").toEpochMilli()
+            val stored = testTask(id = "overlap", deadline = second, createdAt = second, updatedAt = 4_102_444_800_000L,
+                recurrenceType = com.udnahc.opentasks.data.model.RecurrenceType.DAILY)
+                .copy(pbId = "remote", endDeadline = second + 1, completedAt = second + 2)
+            val dao = database.taskDao()
+            dao.insert(stored)
+            val repository = TaskRepositoryImpl(
+                taskDao = dao, syncTrigger = NoOpSyncTrigger, database = database, mutationGate = mutationGate,
+            )
+            repository.mutateExisting(stored.id) { it.copy(title = "edited") }
+            val edited = assertNotNull(dao.getTaskById(stored.id))
+            assertTrue(edited.updatedAt > stored.updatedAt)
+            assertEquals(stored.copy(title = "edited", updatedAt = edited.updatedAt, isSynced = false), edited)
+
+            val coordinator = com.udnahc.opentasks.domain.action.task.TaskWriteCoordinator(repository)
+            coordinator.write(stored.id, com.udnahc.opentasks.domain.action.task.TaskWriteIntent.CompleteOccurrence(utcToLocal(second)))
+            val completion = database.taskCompletionDao().getAllTaskCompletionsOnce().single()
+            assertEquals(second, completion.occurrenceAt)
+            assertEquals("${stored.id}:$second", completion.id)
+        } finally {
+            java.util.TimeZone.setDefault(zone)
+        }
+    }
+
+    @Test
     fun taskRepositoryConvertsLocalTimestampsAndSoftDeletes() = runTest {
         val repository = TaskRepositoryImpl(
             taskDao = database.taskDao(),
@@ -395,7 +424,7 @@ class PersistenceTest {
     }
 
     @Test
-    fun noteAndCategoryRepositoriesAdvanceStaleTimestampsAndPreserveFutureTombstonesInUtc() = runTest {
+    fun noteWritesAndCategoryDaoTombstonesPreserveFutureUtcTimestamps() = runTest {
         val noteRepository = NoteRepositoryImpl(
             noteDao = database.noteDao(),
             syncTrigger = NoOpSyncTrigger,
@@ -413,7 +442,7 @@ class PersistenceTest {
         categoryRepository.insert(category)
         val updateStartedAt = localNow()
         noteRepository.update(note)
-        categoryRepository.update(category)
+        database.categoryDao().update(category.copy(isSynced = false, updatedAt = localToUtc(updateStartedAt)))
 
         val updatedNote = assertNotNull(database.noteDao().findNoteByIdAnyState(note.id))
         val updatedCategory = assertNotNull(database.categoryDao().findCategoryByIdAnyState(category.id))
@@ -425,7 +454,7 @@ class PersistenceTest {
         val noteFuture = localNow() + MILLIS_PER_DAY
         val categoryFuture = noteFuture + MILLIS_PER_DAY
         noteRepository.delete(note.copy(updatedAt = noteFuture, isSynced = true))
-        categoryRepository.delete(category.copy(updatedAt = categoryFuture, isSynced = true))
+        database.categoryDao().update(updatedCategory.copy(isDeleted = true, updatedAt = localToUtc(categoryFuture)))
 
         val deletedNote = assertNotNull(database.noteDao().findNoteByIdAnyState(note.id))
         val deletedCategory = assertNotNull(database.categoryDao().findCategoryByIdAnyState(category.id))
@@ -471,6 +500,25 @@ class PersistenceTest {
         assertEquals(deleted.value, deletedRaw.toLocalTimestamps())
         assertNull(database.countdownDao().getCountdownById(countdown.id))
         assertTrue(repository.getAllCountdownsForReminderReconciliationUtc().any { it.id == countdown.id && it.isDeleted })
+    }
+
+    @Test
+    fun staleCountdownDeleteUsesStoredRowAndTriggersSyncOnlyOnce() = runTest {
+        var syncCalls = 0
+        val dao = database.countdownDao()
+        val repository = CountdownRepositoryImpl(dao, object : SyncTrigger {
+            override suspend fun triggerSync() { syncCalls++ }
+        }, mutationGate = mutationGate)
+        val stale = testCountdown()
+        val stored = stale.copy(pbId = "remote", targetDate = 7_000L, createdAt = 4_000L, updatedAt = 4_102_444_800_000L)
+        dao.insert(stored)
+        repository.delete(stale)
+        val expected = stored.copy(isDeleted = true, isSynced = false, updatedAt = stored.updatedAt + 1)
+        assertEquals(expected, dao.getCountdownByIdUtc(stored.id))
+        assertEquals(expected.toLocalTimestamps(), repository.delete(stale).value)
+        assertEquals(expected, dao.getCountdownByIdUtc(stored.id))
+        assertFailsWith<IllegalStateException> { repository.delete(stale.copy(id = "missing")) }
+        assertEquals(1, syncCalls)
     }
 
     @Test
@@ -699,7 +747,7 @@ class PersistenceTest {
         database.taskDao().insert(task)
         database.tagDao().insertTag(tag)
         database.tagDao().insertTaskTag(
-            testTaskTag(taskId = task.id, tagId = tag.id, createdAt = 100L, updatedAt = 100L),
+            testTaskTag(taskId = task.id, tagId = tag.id, createdAt = 100L, updatedAt = 4_102_444_800_000L),
         )
         val repository = TagRepositoryImpl(database.tagDao(), NoOpSyncTrigger, mutationGate = mutationGate)
 
@@ -707,10 +755,13 @@ class PersistenceTest {
             testTaskTag(taskId = task.id, tagId = tag.id, createdAt = 500L, updatedAt = 500L),
         )
 
-        assertEquals(
-            100L,
-            database.tagDao().findTaskTagByIdAnyState(task.id, tag.id)?.createdAt,
-        )
+        val restored = assertNotNull(database.tagDao().findTaskTagByIdAnyState(task.id, tag.id))
+        assertEquals(100L, restored.createdAt)
+        assertEquals(4_102_444_800_001L, restored.updatedAt)
+        repository.deleteTaskTag(testTaskTag(taskId = task.id, tagId = tag.id))
+        val deleted = assertNotNull(database.tagDao().findTaskTagByIdAnyState(task.id, tag.id))
+        assertEquals(restored.createdAt, deleted.createdAt)
+        assertEquals(restored.updatedAt + 1, deleted.updatedAt)
     }
 
     @Test
@@ -788,7 +839,7 @@ class PersistenceTest {
     }
 
     @Test
-    fun categoryRepositoryOrdersAndSoftDeletesCategories() = runTest {
+    fun categoryRepositoryOrdersActiveCategoriesAndHidesDaoTombstones() = runTest {
         val repository = CategoryRepositoryImpl(
             categoryDao = database.categoryDao(),
             syncTrigger = NoOpSyncTrigger,
@@ -807,9 +858,29 @@ class PersistenceTest {
             cancelAndIgnoreRemainingEvents()
         }
 
-        repository.delete(second)
+        val stored = assertNotNull(database.categoryDao().findCategoryByIdAnyState(second.id))
+        database.categoryDao().update(stored.copy(isDeleted = true))
         assertEquals(null, repository.getCategoryById("second"))
         assertTrue(database.categoryDao().findCategoryByIdAnyState("second")?.isDeleted == true)
+    }
+
+    @Test
+    fun attachmentTombstonePreservesStoredIdentityAndRetainsAcknowledgedTombstone() = runTest {
+        val dao = database.attachmentDao()
+        val repository = AttachmentRepositoryImpl(dao, NoOpSyncTrigger, mutationGate = mutationGate)
+        val stored = testAttachment(pbId = "remote", createdAt = 3_000L, updatedAt = 4_102_444_800_000L,
+            syncState = AttachmentSyncState.SYNCED, isSynced = true)
+        dao.insert(stored)
+        val committed = assertNotNull(repository.tombstone(stored.id))
+        val expected = stored.copy(isDeleted = true, updatedAt = stored.updatedAt + 1,
+            isSynced = false, syncState = AttachmentSyncState.LOCAL_ONLY)
+        assertEquals(expected, dao.findByIdAnyState(stored.id))
+        assertEquals(utcToLocal(expected.updatedAt), committed.updatedAt)
+        val acknowledged = expected.copy(isSynced = true, syncState = AttachmentSyncState.SYNCED)
+        dao.update(acknowledged)
+        assertEquals(AttachmentSyncState.SYNCED, repository.tombstone(stored.id)?.syncState)
+        assertEquals(acknowledged, dao.findByIdAnyState(stored.id))
+        assertNull(repository.tombstone("missing"))
     }
 
     @Test
@@ -866,6 +937,17 @@ class PersistenceTest {
             assertEquals(AttachmentSyncState.FAILED, summary.worstSyncState)
             cancelAndIgnoreRemainingEvents()
         }
+    }
+
+    @Test
+    fun equalTimestampDownloadRetryCannotRestoreDeletedAttachment() = runTest {
+        val dao = database.attachmentDao()
+        val local = testAttachment(isDeleted = true, syncState = AttachmentSyncState.FAILED,
+            lastSyncError = "download_failed", updatedAt = 200L)
+        dao.insert(local)
+        val remote = local.copy(isDeleted = false, syncState = AttachmentSyncState.SYNCED)
+        assertEquals(AttachmentDownloadInstallResult.KeptLocal, dao.installDownloadedRemoteIfNewer(remote))
+        assertEquals(local, dao.findByIdAnyState(local.id))
     }
 
     @Test

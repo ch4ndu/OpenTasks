@@ -12,6 +12,10 @@ import com.udnahc.opentasks.data.sync.PocketBaseServerInventory
 import com.udnahc.opentasks.data.sync.PocketBaseServerInventoryReader
 import com.udnahc.opentasks.data.sync.canonicalUrl
 import io.github.agrevster.pocketbaseKotlin.PocketbaseClient
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
@@ -919,6 +923,134 @@ class AccountRepositoryImplTest {
         assertEquals(listOf("first-start", "first-end", "second"), events)
     }
 
+    @Test
+    fun offlineReplacementRecoveryRetainsRetryableMarkerAndThrows() = runTest {
+        val binding = bindingFor("account-a", boundaryEpoch = 9)
+        val transition = authoritativeTransition(binding, AccountTransitionPhase.EXACT_SEED_PENDING)
+        val offline = connectivityFailure()
+        val failures = mutableMapOf<String, Throwable>("pending" to offline)
+        val fixture = fixture(
+            binding = binding,
+            transition = transition,
+            pendingToken = "pending",
+            refreshFailures = failures,
+            refreshResponses = mapOf("pending" to credential("account-a", "renewed", authoritativeReplaceVersion = 1)),
+        )
+
+        val thrown = assertFailsWith<AccountConnectivityException> { fixture.repository.restoreSession() }
+        assertEquals(offline.message, thrown.message)
+        assertEquals(AccountSessionState.Transitioning(transition), fixture.repository.sessionState.value)
+        assertEquals("pending", fixture.tokens.pending)
+        assertNull(fixture.provider.client)
+
+        failures.clear()
+        assertTrue(fixture.repository.restoreSession() is AccountSessionState.Authenticated)
+        assertNull(fixture.state.transition)
+        assertEquals("renewed", fixture.tokens.active)
+    }
+
+    @Test
+    fun replacementCancellationKeepsPendingTokenOnlyAfterMarkerCommit() = runTest {
+        for (committed in listOf(false, true)) {
+            val cancellation = CancellationException("marker write interrupted")
+            val executor = FakeAuthoritativeReplaceExecutor(mutableListOf()).apply {
+                onPersist = { markerWritten ->
+                    if (markerWritten == committed) {
+                        currentCoroutineContext().cancel(cancellation)
+                        currentCoroutineContext().ensureActive()
+                    }
+                }
+            }
+            val fixture = preparedReplacementFixture(executor)
+
+            val confirmation = async { fixture.repository.confirmLocalServerReplacement() }
+            assertFailsWith<CancellationException> { confirmation.await() }
+            assertEquals(if (committed) "pending" else null, fixture.tokens.pending)
+            if (committed) {
+                val marker = assertNotNull(fixture.state.transition)
+                assertEquals(AccountSessionState.Transitioning(marker), fixture.repository.sessionState.value)
+            } else {
+                assertNull(fixture.state.transition)
+            }
+        }
+    }
+
+    @Test
+    fun retryAfterUnreadableMarkerRecoversAccordingToWhetherReplacementCommitted() = runTest {
+        for (committed in listOf(false, true)) {
+            val failure = IllegalStateException("marker write failed")
+            val executor = FakeAuthoritativeReplaceExecutor(mutableListOf())
+            val fixture = preparedReplacementFixture(executor)
+            val source = assertNotNull(fixture.state.binding)
+            executor.onPersist = { markerWritten ->
+                if (markerWritten == committed) {
+                    fixture.state.transitionReadFailure = IllegalStateException("marker unavailable")
+                    throw failure
+                }
+            }
+            val thrown = assertFailsWith<IllegalStateException> { fixture.repository.confirmLocalServerReplacement() }
+            assertEquals(failure.message, thrown.message)
+            val pendingTransition = fixture.repository.sessionState.value
+            assertTrue(pendingTransition is AccountSessionState.Transitioning)
+            assertEquals(committed, fixture.state.transition != null)
+            assertEquals("pending", fixture.tokens.pending)
+            assertNull(fixture.provider.client)
+
+            val retryFailure = assertFailsWith<IllegalStateException> { fixture.repository.restoreSession() }
+            assertEquals("marker unavailable", retryFailure.message)
+            assertEquals(pendingTransition, fixture.repository.sessionState.value)
+            assertEquals("pending", fixture.tokens.pending)
+
+            fixture.state.transitionReadFailure = null
+            val restored = fixture.repository.restoreSession()
+            if (committed) {
+                assertTrue(restored is AccountSessionState.Authenticated)
+                assertEquals("renewed", fixture.tokens.active)
+            } else {
+                assertEquals(AccountSessionState.LocalOnly(source), restored)
+                assertNull(fixture.tokens.active)
+                assertNull(fixture.provider.client)
+            }
+            assertNull(fixture.tokens.pending)
+            assertNull(fixture.state.transition)
+        }
+    }
+
+    @Test
+    fun failedMarkerRereadPreservesReplacementCancellation() = runTest {
+        val cancellation = CancellationException("replacement cancelled")
+        val executor = FakeAuthoritativeReplaceExecutor(mutableListOf())
+        val fixture = preparedReplacementFixture(executor)
+        executor.beforeResume = { fixture.state.transitionReadFailure = IllegalStateException("marker unavailable") }
+        executor.resumeFailure = cancellation
+
+        val thrown = assertFailsWith<CancellationException> { fixture.repository.confirmLocalServerReplacement() }
+        assertEquals(cancellation.message, thrown.message)
+        fun assertMarkerFailureAbsent(error: Throwable) {
+            assertFalse(error is IllegalStateException && error !is CancellationException)
+            assertFalse(error.message.orEmpty().contains("marker unavailable"))
+            error.cause?.let(::assertMarkerFailureAbsent)
+            error.suppressedExceptions.forEach(::assertMarkerFailureAbsent)
+        }
+        assertMarkerFailureAbsent(thrown)
+        assertEquals("pending", fixture.tokens.pending)
+        assertNull(fixture.provider.client)
+    }
+
+    private suspend fun preparedReplacementFixture(executor: FakeAuthoritativeReplaceExecutor): Fixture {
+        val inventory = replacementInventory(tasks = listOf(replacementRow("task", false)))
+        val fixture = fixture(
+            binding = localBinding(),
+            loginCredential = credential("account-a", "pending", authoritativeReplaceVersion = 1, inventory = inventory),
+            refreshResponses = mapOf("pending" to credential("account-a", "renewed", authoritativeReplaceVersion = 1)),
+            replacementExecutor = executor,
+            inventoryResponses = mutableListOf(inventory),
+        )
+        fixture.repository.restoreSession()
+        fixture.repository.prepareLocalServerReplacement("https://tasks.example.com", "a@example.com", "password")
+        return fixture
+    }
+
     private fun fixture(
         events: MutableList<String> = mutableListOf(),
         binding: CacheBinding? = null,
@@ -1121,7 +1253,12 @@ private class InMemoryAccountStateStore(
         binding = null
     }
 
-    override suspend fun readTransition(): AccountTransition? = transition
+    var transitionReadFailure: Throwable? = null
+    override suspend fun readTransition(): AccountTransition? {
+        currentCoroutineContext().ensureActive()
+        transitionReadFailure?.let { throw it }
+        return transition
+    }
 
     override suspend fun writeTransition(transition: AccountTransition) {
         events += "write-transition-${transition.phase}"
@@ -1216,6 +1353,8 @@ private class FakeAuthoritativeReplaceExecutor(
     var resumeCalls: Int = 0
     var validationCalls: Int = 0
     var validationFailure: Throwable? = null
+    var onPersist: suspend (markerWritten: Boolean) -> Unit = {}
+    var beforeResume: () -> Unit = {}
     var resumeFailure: Throwable? = null
     var lastClient: PocketbaseClient? = null
     private var stateStore: InMemoryAccountStateStore? = null
@@ -1227,8 +1366,10 @@ private class FakeAuthoritativeReplaceExecutor(
     override suspend fun persistConfirmedBoundary(binding: CacheBinding, transition: AccountTransition) {
         persistCalls += 1
         events += "replacement-persist"
+        onPersist(false)
         stateStore?.persistBindingAndTransition(binding, transition)
             ?: error("Fake replacement executor has no state store")
+        onPersist(true)
     }
 
     override suspend fun localInventoryFingerprint(): String = localFingerprint
@@ -1246,6 +1387,7 @@ private class FakeAuthoritativeReplaceExecutor(
         resumeCalls += 1
         events += "replacement-resume"
         lastClient = client
+        beforeResume()
         resumeFailure?.let { throw it }
         val needsActivation = initialTransition.copy(phase = AccountTransitionPhase.NEEDS_ACTIVATION)
         stateStore?.persistBindingAndTransition(binding, needsActivation)

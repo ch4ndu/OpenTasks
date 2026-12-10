@@ -1,5 +1,9 @@
 package com.udnahc.opentasks.viewmodel
 
+import com.udnahc.opentasks.domain.action.task.ToggleTaskCompleteAction
+import com.udnahc.opentasks.domain.action.task.ScheduleTaskRemindersAction
+import com.udnahc.opentasks.data.notification.NotificationScheduler
+import com.udnahc.opentasks.testutil.FakeTaskRepository
 import app.cash.turbine.ReceiveTurbine
 import app.cash.turbine.test
 import com.udnahc.opentasks.domain.action.note.AddNoteAction
@@ -123,7 +127,9 @@ class NoteListProjectionTest : MainDispatcherRule() {
         val repository = FakeNoteRepository(listOf(first, second))
         val formatter = CountingFormatter()
         val signal = LocalDaySignal(currentDate = { LocalDate(2026, 10, 30) })
+        val tasks = FakeTaskRepository()
         val viewModel = NoteViewModel(
+            toggleTaskCompleteAction = ToggleTaskCompleteAction(tasks, ScheduleTaskRemindersAction(NotificationScheduler(), tasks)),
             observeAllNotes = ObserveAllNotesUseCase(repository),
             observeNoteById = ObserveNoteByIdUseCase(repository),
             addNoteAction = AddNoteAction(repository),

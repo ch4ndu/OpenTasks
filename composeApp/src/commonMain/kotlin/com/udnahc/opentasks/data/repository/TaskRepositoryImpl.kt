@@ -10,6 +10,7 @@ import com.udnahc.opentasks.data.extensions.localToUtc
 import com.udnahc.opentasks.data.extensions.utcNow
 import com.udnahc.opentasks.data.extensions.utcToLocal
 import com.udnahc.opentasks.data.extensions.uuid4
+import com.udnahc.opentasks.data.model.RecurrenceType
 import com.udnahc.opentasks.data.model.TaskStatus
 import com.udnahc.opentasks.data.model.TaskCompletion
 import com.udnahc.opentasks.data.model.Task
@@ -96,11 +97,33 @@ class TaskRepositoryImpl(
                         ?: return@immediateTransaction TaskMutationStorageResult.Missing
                     val previous = stored.withLocalTimestamps()
                     val next = transform(previous)
-                    val nextStored = next?.withUtcTimestamps()?.copy(isSynced = false)
+                    val nextStored = next?.let { edited ->
+                        edited.copy(
+                            deadline = if (edited.deadline == previous.deadline) stored.deadline
+                                else edited.deadline?.let(::localToUtc),
+                            endDeadline = if (edited.endDeadline == previous.endDeadline) stored.endDeadline
+                                else edited.endDeadline?.let(::localToUtc),
+                            completedAt = if (edited.completedAt == previous.completedAt) stored.completedAt
+                                else edited.completedAt?.let(::localToUtc),
+                            createdAt = stored.createdAt,
+                            pbId = stored.pbId,
+                            updatedAt = maxOf(localToUtc(edited.updatedAt), utcNow(), stored.updatedAt + 1),
+                            isSynced = false,
+                        )
+                    }
                     if (next != null && nextStored != null) {
                         require(next.id == id)
                         taskDao.update(nextStored)
-                        completion?.invoke(previous, next)?.let { recordCompletion(it) }
+                        completion?.invoke(previous, next)?.let { event ->
+                            val occurrenceUtc = event.occurrenceAt?.let { occurrence ->
+                                if (occurrence == previous.deadline && stored.deadline != null) stored.deadline
+                                else localToUtc(occurrence)
+                            }
+                            val identified = if (occurrenceUtc != null && previous.recurrenceType != RecurrenceType.NONE) {
+                                event.copy(id = "${stored.id}:$occurrenceUtc")
+                            } else event
+                            recordCompletion(identified, occurrenceUtc)
+                        }
                     }
                     TaskMutationStorageResult.Existing(stored, nextStored)
                 }
@@ -186,10 +209,8 @@ class TaskRepositoryImpl(
         }
 
     /** Called only inside the task writer transaction. */
-    private suspend fun recordCompletion(event: TaskCompletion) {
-        val occurrenceUtc = event.occurrenceAt?.let(::localToUtc)
+    private suspend fun recordCompletion(event: TaskCompletion, occurrenceUtc: Long? = null) {
         val stored = event.copy(
-            id = occurrenceUtc?.let { "${event.taskId}:$it" } ?: event.id,
             categoryName = database.categoryDao().getCategoryById(event.categoryId)?.name.orEmpty(),
             completedAt = localToUtc(event.completedAt), occurrenceAt = occurrenceUtc,
             createdAt = localToUtc(event.createdAt), updatedAt = localToUtc(event.updatedAt),

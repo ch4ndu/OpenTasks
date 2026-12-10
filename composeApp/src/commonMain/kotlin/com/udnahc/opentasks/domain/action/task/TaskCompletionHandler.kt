@@ -140,7 +140,10 @@ class TaskCompletionHandler(
             TaskWriteResult.Missing,
             TaskWriteResult.NoOp,
             TaskWriteResult.StaleOccurrence,
-            -> onMutationRejected()
+            -> {
+                if (completedChoice != null) _taskPendingSeriesChoice.compareAndSet(completedChoice, null)
+                onMutationRejected()
+            }
         }
     }
 

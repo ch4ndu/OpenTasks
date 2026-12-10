@@ -1,5 +1,7 @@
 package com.udnahc.opentasks.viewmodel
 
+import com.udnahc.opentasks.domain.action.task.ToggleTaskCompleteAction
+import com.udnahc.opentasks.domain.action.task.TaskCompletionHandler
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.udnahc.opentasks.data.auth.AccountBoundaryExecutor
@@ -30,6 +32,7 @@ import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.emitAll
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOf
@@ -109,6 +112,7 @@ class NoteViewModel(
     private val addNoteAction: AddNoteAction,
     private val updateNoteAction: UpdateNoteAction,
     private val deleteNoteAction: DeleteNoteAction,
+    toggleTaskCompleteAction: ToggleTaskCompleteAction,
     private val accountBoundaryExecutor: AccountBoundaryExecutor? = null,
     observeAllTasks: ObserveAllTasksUseCase? = null,
     private val dateTimeFormatter: DateTimeTextFormatter = EnglishDateTimeFormatter,
@@ -116,6 +120,42 @@ class NoteViewModel(
     observeAllTags: ObserveAllTagsUseCase? = null,
     private val getOrCreateTag: GetOrCreateNoteTagAction? = null,
 ) : ViewModel() {
+
+    private val mutationLauncher = ForegroundMutationLauncher(
+        accountBoundaryExecutor,
+        viewModelScope,
+    )
+    private val taskMutationFailureEvents = TaskMutationFailureEventStore()
+    val taskMutationFailureEvent = taskMutationFailureEvents.event
+    private val completionHandler = TaskCompletionHandler(
+        toggleTaskCompleteAction,
+        viewModelScope,
+        accountBoundaryExecutor,
+        mutationLauncher::launch,
+        onMutationBoundaryRejected = {
+            taskMutationFailureEvents.publish(TaskMutationFailureReason.BOUNDARY_CHANGED)
+        },
+        onMutationFailure = {
+            taskMutationFailureEvents.publish(TaskMutationFailureReason.OPERATION_FAILED)
+        },
+        onMutationRejected = {
+            taskMutationFailureEvents.publish(TaskMutationFailureReason.OPERATION_FAILED)
+        },
+    )
+    val taskPendingSeriesChoice = completionHandler.taskPendingSeriesChoice
+
+    fun toggleLinkedTaskComplete(task: Task) = completionHandler.toggleComplete(
+        task.id,
+        task.status,
+        task.recurrenceType,
+        task.deadline,
+    )
+    fun completeLinkedTaskOccurrence() = completionHandler.completeOccurrence()
+    fun completeLinkedTaskSeries() = completionHandler.completeSeries()
+    fun dismissLinkedTaskSeriesChoice() = completionHandler.dismissSeriesChoice()
+
+    fun consumeTaskMutationFailureEvent(event: TaskMutationFailureEvent): Boolean =
+        taskMutationFailureEvents.consume(event)
 
     private val _selectedNoteId = MutableStateFlow<String?>(null)
     private val _mutationState = MutableStateFlow<NoteMutationState>(NoteMutationState.Idle)
@@ -140,9 +180,15 @@ class NoteViewModel(
     val tags = (observeAllTags?.invoke() ?: flowOf(emptyList()))
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
     val libraryFilter = MutableStateFlow(NoteLibraryFilter())
-    val selectedTagName = combine(tags, libraryFilter) { tags, filter ->
-        tags.firstOrNull { it.id == filter.tagId }?.name
-    }.flowOn(Dispatchers.Default).stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), null)
+    @OptIn(ExperimentalCoroutinesApi::class)
+    val selectedTagName = libraryFilter.map { it.tagId }
+        .distinctUntilChanged()
+        .flatMapLatest { tagId ->
+            if (tagId == null) flowOf(null)
+            else tags.map { list -> list.firstOrNull { it.id == tagId }?.name }
+        }
+        .flowOn(Dispatchers.Default)
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), null)
     private val editorContext = MutableStateFlow(NoteEditorContext())
 
     private val librarySource = combine(noteListItems, allTasks, tags) { items, tasks, tags ->
@@ -334,23 +380,39 @@ internal class NoteListProjectionCache(
 private fun noteContentPreview(content: String): String =
     content.toMarkdownPreview().take(160)
 
+private val lineBreak = Regex("<br\\s*/?>", RegexOption.IGNORE_CASE)
+private val paragraphEnd = Regex("</p\\s*>", RegexOption.IGNORE_CASE)
+private val listItemStart = Regex("<li\\b[^>]*>", RegexOption.IGNORE_CASE)
+private val listItemEnd = Regex("</li\\s*>", RegexOption.IGNORE_CASE)
+private val boldStart = Regex("<strong\\b[^>]*>|<b\\b[^>]*>", RegexOption.IGNORE_CASE)
+private val boldEnd = Regex("</strong\\s*>|</b\\s*>", RegexOption.IGNORE_CASE)
+private val italicStart = Regex("<em\\b[^>]*>|<i\\b[^>]*>", RegexOption.IGNORE_CASE)
+private val italicEnd = Regex("</em\\s*>|</i\\s*>", RegexOption.IGNORE_CASE)
+private val codeStart = Regex("<code\\b[^>]*>", RegexOption.IGNORE_CASE)
+private val codeEnd = Regex("</code\\s*>", RegexOption.IGNORE_CASE)
+private val strikeStart = Regex("<s\\b[^>]*>|<strike\\b[^>]*>|<del\\b[^>]*>", RegexOption.IGNORE_CASE)
+private val strikeEnd = Regex("</s\\s*>|</strike\\s*>|</del\\s*>", RegexOption.IGNORE_CASE)
+private val underlineStart = Regex("<u\\b[^>]*>", RegexOption.IGNORE_CASE)
+private val underlineEnd = Regex("</u\\s*>", RegexOption.IGNORE_CASE)
+private val htmlTag = Regex("<[^>]*>")
+
 private fun String.toMarkdownPreview(): String =
     this
-        .replace(Regex("<br\\s*/?>", RegexOption.IGNORE_CASE), "\n")
-        .replace(Regex("</p\\s*>", RegexOption.IGNORE_CASE), "\n")
-        .replace(Regex("<li\\b[^>]*>", RegexOption.IGNORE_CASE), "- ")
-        .replace(Regex("</li\\s*>", RegexOption.IGNORE_CASE), "\n")
-        .replace(Regex("<strong\\b[^>]*>|<b\\b[^>]*>", RegexOption.IGNORE_CASE), "**")
-        .replace(Regex("</strong\\s*>|</b\\s*>", RegexOption.IGNORE_CASE), "**")
-        .replace(Regex("<em\\b[^>]*>|<i\\b[^>]*>", RegexOption.IGNORE_CASE), "_")
-        .replace(Regex("</em\\s*>|</i\\s*>", RegexOption.IGNORE_CASE), "_")
-        .replace(Regex("<code\\b[^>]*>", RegexOption.IGNORE_CASE), "`")
-        .replace(Regex("</code\\s*>", RegexOption.IGNORE_CASE), "`")
-        .replace(Regex("<s\\b[^>]*>|<strike\\b[^>]*>|<del\\b[^>]*>", RegexOption.IGNORE_CASE), "~~")
-        .replace(Regex("</s\\s*>|</strike\\s*>|</del\\s*>", RegexOption.IGNORE_CASE), "~~")
-        .replace(Regex("<u\\b[^>]*>", RegexOption.IGNORE_CASE), "__")
-        .replace(Regex("</u\\s*>", RegexOption.IGNORE_CASE), "__")
-        .replace(Regex("<[^>]*>"), "")
+        .replace(lineBreak, "\n")
+        .replace(paragraphEnd, "\n")
+        .replace(listItemStart, "- ")
+        .replace(listItemEnd, "\n")
+        .replace(boldStart, "**")
+        .replace(boldEnd, "**")
+        .replace(italicStart, "_")
+        .replace(italicEnd, "_")
+        .replace(codeStart, "`")
+        .replace(codeEnd, "`")
+        .replace(strikeStart, "~~")
+        .replace(strikeEnd, "~~")
+        .replace(underlineStart, "__")
+        .replace(underlineEnd, "__")
+        .replace(htmlTag, "")
         .decodeHtmlEntities()
         .lineSequence()
         .map { it.trim() }

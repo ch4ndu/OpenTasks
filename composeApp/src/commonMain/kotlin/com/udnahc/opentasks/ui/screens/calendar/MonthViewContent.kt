@@ -27,6 +27,8 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.derivedStateOf
+import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -330,15 +332,15 @@ private fun MonthSelectedTaskList(
     onToggleComplete: (Task) -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    val progress = collapseProgress.value
-    if (progress > 0f && selectedDay != null) {
+    val isVisible by remember(collapseProgress) { derivedStateOf { collapseProgress.value > 0f } }
+    if (isVisible && selectedDay != null) {
         val dimens = OpenTasksTheme.dimens
         val defaultCategoryName = stringResource(Res.string.inbox)
 
         LazyColumn(
             modifier = modifier
                 .fillMaxSize()
-                .alpha(progress),
+                .graphicsLayer { alpha = collapseProgress.value },
             contentPadding = PaddingValues(
                 bottom = navBarHeight + dimens.fabAreaBottom + dimens.paddingXLarge
             ),

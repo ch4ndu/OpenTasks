@@ -115,7 +115,7 @@ interface AttachmentDao {
     ): AttachmentDownloadInstallResult {
         val local = findByIdAnyState(remote.id)
         val isEqualTimestampDownloadRetry = local?.let {
-            it.updatedAt == remote.updatedAt &&
+            !it.isDeleted && it.updatedAt == remote.updatedAt &&
                 it.syncState == com.udnahc.opentasks.data.model.AttachmentSyncState.FAILED &&
                 (it.lastSyncError == "download_failed" || it.lastSyncError?.startsWith("download_http_") == true)
         } == true

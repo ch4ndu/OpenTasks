@@ -155,7 +155,6 @@ internal fun NoteLinksDialog(
 @Composable
 internal fun NoteLibraryControls(model: NoteViewModel, showSearch: Boolean = false) {
     val filter by model.libraryFilter.collectAsState()
-    val tags by model.tags.collectAsState()
     val selectedTagName by model.selectedTagName.collectAsState()
     var viewMenu by remember { mutableStateOf(false) }
     var tagMenu by remember { mutableStateOf(false) }
@@ -178,14 +177,17 @@ internal fun NoteLibraryControls(model: NoteViewModel, showSearch: Boolean = fal
             }
             Box {
                 TextButton(onClick = { tagMenu = true }) { Text(selectedTagName ?: stringResource(if (filter.tagId == null) Res.string.note_all_tags else Res.string.note_tag_filter), maxLines = 1, overflow = TextOverflow.Ellipsis) }
-                DropdownMenu(expanded = tagMenu, onDismissRequest = { tagMenu = false }) {
-                    DropdownMenuItem(text = { Text(stringResource(Res.string.note_all_tags)) }, onClick = {
-                        model.libraryFilter.value = filter.copy(tagId = null); tagMenu = false
-                    })
-                    tags.forEach { tag ->
-                        DropdownMenuItem(text = { Text(tag.name) }, onClick = {
-                            model.libraryFilter.value = filter.copy(tagId = tag.id); tagMenu = false
+                if (tagMenu) {
+                    val tags by model.tags.collectAsState()
+                    DropdownMenu(expanded = true, onDismissRequest = { tagMenu = false }) {
+                        DropdownMenuItem(text = { Text(stringResource(Res.string.note_all_tags)) }, onClick = {
+                            model.libraryFilter.value = filter.copy(tagId = null); tagMenu = false
                         })
+                        tags.forEach { tag ->
+                            DropdownMenuItem(text = { Text(tag.name) }, onClick = {
+                                model.libraryFilter.value = filter.copy(tagId = tag.id); tagMenu = false
+                            })
+                        }
                     }
                 }
             }

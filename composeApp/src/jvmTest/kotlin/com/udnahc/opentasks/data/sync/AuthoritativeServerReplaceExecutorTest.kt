@@ -198,6 +198,25 @@ class AuthoritativeServerReplaceExecutorTest {
         )
     }
 
+    @Test
+    fun authenticationRejectionAbortsOwnerDeletesImmediately() = runTest {
+        val transition = transition(AccountTransitionPhase.REMOTE_DELETE_PENDING)
+        persistPending(transition)
+        var deletes = 0
+        val executor = executor(
+            adapter = ReplacementAdapter("categories"),
+            replacementInventory = { populatedInventory() },
+            delete = { _, _, _ ->
+                deletes++
+                throw SyncAdapterException("delete failed", SyncAuthenticationRejectedException())
+            },
+            seedInventory = { error("Seed must wait for owner deletion") },
+        )
+        assertFailsWith<SyncAuthenticationRejectedException> { executor.resume(client(), binding, transition) }
+        assertEquals(1, deletes)
+        assertEquals(transition, stateStore.readTransition())
+    }
+
     private fun executor(
         adapter: ReplacementAdapter,
         replacementInventory: suspend (PocketbaseClient) -> PocketBaseServerInventory,

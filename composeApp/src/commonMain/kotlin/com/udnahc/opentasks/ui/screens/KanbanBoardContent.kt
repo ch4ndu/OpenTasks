@@ -284,13 +284,13 @@ private fun KanbanDragOverlay(
     val dimens = OpenTasksTheme.dimens
     val density = LocalDensity.current
     val currentDraggedTask = draggedTask.value ?: return
-    val currentDragOffset = dragOffset.value
-    val overlayX = (cardStartPosition.x + currentDragOffset.x - containerPosition.x).roundToInt()
-    val overlayY = (cardStartPosition.y + currentDragOffset.y - containerPosition.y).roundToInt()
     val overlayWidthDp = with(density) { draggedCardWidth.toDp() }
     Box(
         modifier = Modifier
-            .offset { IntOffset(overlayX, overlayY) }
+            .offset {
+                val position = cardStartPosition + dragOffset.value - containerPosition
+                IntOffset(position.x.roundToInt(), position.y.roundToInt())
+            }
             .width(overlayWidthDp)
             .shadow(dimens.paddingMedium, RoundedCornerShape(dimens.cornerLarge)),
     ) {

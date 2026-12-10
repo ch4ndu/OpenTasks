@@ -1,5 +1,6 @@
 package com.udnahc.opentasks.domain.time
 
+import com.udnahc.opentasks.data.extensions.MILLIS_PER_HOUR
 import java.time.Instant
 import java.time.ZoneOffset
 import java.time.chrono.IsoChronology
@@ -29,7 +30,7 @@ actual class LocalizedDateTimeFormatter actual constructor() : DateTimeTextForma
 
     override fun formatHour(hour: Int): String {
         val normalized = ((hour % 24) + 24) % 24
-        return localDateTime(normalized * 60L * 60L * 1000L)
+        return localDateTime(normalized * MILLIS_PER_HOUR)
             .format(DateTimeFormatter.ofLocalizedTime(FormatStyle.SHORT).withLocale(locale))
     }
 

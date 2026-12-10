@@ -1,5 +1,6 @@
 package com.udnahc.opentasks.di
 
+import com.udnahc.opentasks.domain.usecase.auth.ObserveTokenStorageWarningUseCase
 import androidx.room.RoomDatabase
 import androidx.sqlite.SQLiteConnection
 import androidx.sqlite.driver.bundled.BundledSQLiteDriver
@@ -118,7 +119,6 @@ import com.udnahc.opentasks.domain.action.settings.SaveTextSizePreferenceAction
 import com.udnahc.opentasks.domain.action.settings.SaveThemePreferenceAction
 import com.udnahc.opentasks.domain.action.settings.TriggerSyncAction
 import com.udnahc.opentasks.domain.action.tag.AddTagAction
-import com.udnahc.opentasks.domain.action.tag.TagTaskAction
 import com.udnahc.opentasks.domain.action.task.AddTaskAction
 import com.udnahc.opentasks.domain.action.task.DeleteTaskAction
 import com.udnahc.opentasks.domain.action.task.ImportCalendarEventsAction
@@ -150,7 +150,6 @@ import com.udnahc.opentasks.domain.usecase.settings.ObserveTaskListViewModeUseCa
 import com.udnahc.opentasks.domain.usecase.settings.ObserveTaskSortOptionUseCase
 import com.udnahc.opentasks.domain.usecase.settings.ObserveTextSizePreferenceUseCase
 import com.udnahc.opentasks.domain.usecase.settings.ObserveThemePreferenceUseCase
-import com.udnahc.opentasks.domain.usecase.tag.ObserveTagsForTaskUseCase
 import com.udnahc.opentasks.domain.usecase.task.FetchCalendarEventsUseCase
 import com.udnahc.opentasks.domain.usecase.task.GenerateCsvExportUseCase
 import com.udnahc.opentasks.domain.usecase.task.GenerateIcsExportUseCase
@@ -294,8 +293,8 @@ val sharedModule = module {
     single { ObserveAllNotesUseCase(get()) }
     factory { ObserveNoteByIdUseCase(get()) }
     single { ObserveAllCountdownsUseCase(get()) }
+    factory { ObserveTokenStorageWarningUseCase(get()) }
     factory { ObserveCountdownByIdUseCase(get()) }
-    factory { ObserveTagsForTaskUseCase(get()) }
     factory { ObserveTaskByIdUseCase(get()) }
     single { ObservePocketBaseUrlUseCase(get()) }
     single { ObserveAccountSessionUseCase(get()) }
@@ -348,7 +347,6 @@ val sharedModule = module {
     single { AddTagAction(get()) }
     single { com.udnahc.opentasks.domain.usecase.tag.ObserveAllTagsUseCase(get()) }
     single { com.udnahc.opentasks.domain.action.note.GetOrCreateNoteTagAction(get(), get()) }
-    single { TagTaskAction(get()) }
     single {
         ImportCalendarEventsAction(
             get(), get(), get(), get(), get(), get(), get<AccountBoundaryExecutor>(), get(),
@@ -462,7 +460,7 @@ val sharedModule = module {
             logoutAccountAction = get(),
             startLocalOnlyAction = get(),
             clearLocalDataAction = get(),
-            tokenStore = get(),
+            observeTokenStorageWarning = get(),
             prepareLocalServerReplacementAction = get(),
             confirmLocalServerReplacementAction = get(),
             cancelLocalServerReplacementPreparationAction = get(),
@@ -479,6 +477,7 @@ val sharedModule = module {
         QuickAddTaskViewModel(
             context = context,
             parser = get(),
+            observeAllCategories = get(),
             addTaskAction = get(),
             accountBoundaryExecutor = get(),
         )
@@ -515,6 +514,7 @@ val sharedModule = module {
     }
     viewModel {
         ShortlistViewModel(
+            localDaySignal = get(),
             observeShortlist = get(),
             observeAllCategories = get(),
             observeTaskSortOption = get(),
@@ -549,7 +549,16 @@ val sharedModule = module {
     }
     viewModel {
         NoteViewModel(
-            get(), get(), get(), get(), get(), observeAllTags = get(), getOrCreateTag = get(), observeAllTasks = get(), accountBoundaryExecutor = get<AccountBoundaryExecutor>(),
+            observeAllNotes = get(),
+            observeNoteById = get(),
+            addNoteAction = get(),
+            updateNoteAction = get(),
+            deleteNoteAction = get(),
+            toggleTaskCompleteAction = get(),
+            observeAllTags = get(),
+            getOrCreateTag = get(),
+            observeAllTasks = get(),
+            accountBoundaryExecutor = get<AccountBoundaryExecutor>(),
             dateTimeFormatter = get(),
             localDaySignal = get(),
         )
@@ -598,7 +607,6 @@ val sharedModule = module {
             saveUiExperienceAction = get(),
             saveThemePreferenceAction = get(),
             saveTextSizePreferenceAction = get(),
-            clearLocalDataAction = get(),
             checkNotificationPermission = get(),
             checkCalendarPermission = get(),
             generateCsvExport = get(),

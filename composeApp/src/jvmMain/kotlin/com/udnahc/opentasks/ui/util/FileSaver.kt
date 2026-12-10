@@ -1,5 +1,8 @@
 package com.udnahc.opentasks.ui.util
 
+import org.jetbrains.compose.resources.stringResource
+import opentasks.composeapp.generated.resources.dialog_save_export_file
+import opentasks.composeapp.generated.resources.Res
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
@@ -26,6 +29,7 @@ actual fun rememberFileExportLauncher(
     val currentOnResult = rememberUpdatedState(onResult)
     val currentOnAbandoned = rememberUpdatedState(onAbandoned)
     val scope = rememberCoroutineScope()
+    val dialogTitle by rememberUpdatedState(stringResource(Res.string.dialog_save_export_file))
     val launcher = remember {
         object : FileExportLauncher {
             override var isBusy by mutableStateOf(false)
@@ -47,7 +51,7 @@ actual fun rememberFileExportLauncher(
                     try {
                         val picker = FileDialog(
                             null as java.awt.Frame?,
-                            "Save export file",
+                            dialogTitle,
                             FileDialog.SAVE,
                         )
                         dialog = picker
@@ -76,6 +80,8 @@ actual fun rememberFileExportLauncher(
                                 }
                             }
                         }
+                    } catch (error: CancellationException) {
+                        throw error
                     } catch (_: Exception) {
                         finish(request, FileExportResult.Error())
                     } finally {

@@ -69,6 +69,7 @@ interface TagDao {
                 isDeleted = false,
                 isSynced = false,
                 createdAt = createdAt,
+                updatedAt = maxOf(taskTag.updatedAt, (existing?.updatedAt ?: Long.MIN_VALUE) + 1),
             )
         )
     }
@@ -86,6 +87,7 @@ interface TagDao {
                 isDeleted = true,
                 isSynced = false,
                 createdAt = createdAt,
+                updatedAt = maxOf(taskTag.updatedAt, (existing?.updatedAt ?: Long.MIN_VALUE) + 1),
             )
         )
     }

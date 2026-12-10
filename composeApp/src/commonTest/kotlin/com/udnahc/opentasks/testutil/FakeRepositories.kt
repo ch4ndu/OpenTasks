@@ -45,6 +45,7 @@ class FakeTaskRepository(initialTasks: List<Task> = emptyList()) : TaskRepositor
     var deleteGraphPostCommitWarning: Throwable? = null
     var allTasksSubscriptionCount = 0
     var getTaskByIdCalls = 0
+    var getTaskByIdUtcError: Throwable? = null
     var getTaskByIdUtcCalls = 0
     var getTaskByExternalIdCalls = 0
     var mutateExistingCalls = 0
@@ -122,6 +123,7 @@ class FakeTaskRepository(initialTasks: List<Task> = emptyList()) : TaskRepositor
 
     override suspend fun getTaskByIdUtc(id: String): Task? {
         getTaskByIdUtcCalls++
+        getTaskByIdUtcError?.let { throw it }
         return tasksFlow.value.firstOrNull { it.id == id && !it.isDeleted }
     }
 
@@ -136,7 +138,6 @@ class FakeAttachmentRepository(initialAttachments: List<Attachment> = emptyList(
     private val attachmentsFlow = MutableStateFlow(initialAttachments)
     val inserted = mutableListOf<Attachment>()
     val updated = mutableListOf<Attachment>()
-    val hardDeleted = mutableListOf<Attachment>()
     var insertError: Throwable? = null
 
     override fun observeForOwner(ownerType: String, ownerId: String, kind: String): Flow<List<Attachment>> =
@@ -180,27 +181,17 @@ class FakeAttachmentRepository(initialAttachments: List<Attachment> = emptyList(
         attachmentsFlow.update { attachments -> attachments.filterNot { it.id == attachment.id } + attachment }
     }
 
-    override suspend fun delete(attachment: Attachment) {
-        update(attachment.copy(isDeleted = true))
-    }
-
-    override suspend fun hardDelete(attachment: Attachment) {
-        hardDeleted.add(attachment)
-        attachmentsFlow.update { attachments -> attachments.filterNot { it.id == attachment.id } }
-    }
-
-    override suspend fun tombstoneActiveForOwner(ownerType: String, ownerId: String) {
-        attachmentsFlow.update { attachments ->
-            attachments.map {
-                if (it.ownerType == ownerType && it.ownerId == ownerId && !it.isDeleted) {
-                    val deleted = it.copy(isDeleted = true)
-                    updated.add(deleted)
-                    deleted
-                } else {
-                    it
-                }
-            }
-        }
+    override suspend fun tombstone(id: String): Attachment? {
+        val stored = getByIdAnyState(id) ?: return null
+        if (stored.isDeleted) return stored
+        val deleted = stored.copy(
+            isDeleted = true,
+            isSynced = false,
+            syncState = AttachmentSyncState.LOCAL_ONLY,
+            updatedAt = maxOf(localNow(), stored.updatedAt + 1),
+        )
+        update(deleted)
+        return deleted
     }
 
     private fun List<Attachment>.worstSyncState(): AttachmentSyncState? {
@@ -219,8 +210,6 @@ class FakeAttachmentRepository(initialAttachments: List<Attachment> = emptyList(
 class FakeCategoryRepository(initialCategories: List<Category> = emptyList()) : CategoryRepository {
     private val categoriesFlow = MutableStateFlow(initialCategories)
     val inserted = mutableListOf<Category>()
-    val updated = mutableListOf<Category>()
-    val deleted = mutableListOf<Category>()
 
     val categories: List<Category>
         get() = categoriesFlow.value
@@ -237,16 +226,6 @@ class FakeCategoryRepository(initialCategories: List<Category> = emptyList()) : 
         inserted.add(category)
         categoriesFlow.update { categories -> categories.filterNot { it.id == category.id } + category }
         return inserted.size.toLong()
-    }
-
-    override suspend fun update(category: Category) {
-        updated.add(category)
-        categoriesFlow.update { categories -> categories.filterNot { it.id == category.id } + category }
-    }
-
-    override suspend fun delete(category: Category) {
-        deleted.add(category)
-        categoriesFlow.update { categories -> categories.filterNot { it.id == category.id } }
     }
 }
 
@@ -293,7 +272,6 @@ class FakeTagRepository(initialTags: List<Tag> = emptyList()) : TagRepository {
     private val taskTagsFlow = MutableStateFlow<List<TaskTag>>(emptyList())
     val insertedTags = mutableListOf<Tag>()
     val insertedTaskTags = mutableListOf<TaskTag>()
-    val deletedTags = mutableListOf<Tag>()
     val deletedTaskTags = mutableListOf<TaskTag>()
 
     val taskTags: List<TaskTag>
@@ -317,11 +295,6 @@ class FakeTagRepository(initialTags: List<Tag> = emptyList()) : TagRepository {
         insertedTags.add(tag)
         tagsFlow.update { tags -> tags.filterNot { it.id == tag.id } + tag }
         return insertedTags.size.toLong()
-    }
-
-    override suspend fun deleteTag(tag: Tag) {
-        deletedTags.add(tag)
-        tagsFlow.update { tags -> tags.filterNot { it.id == tag.id } }
     }
 
     override suspend fun insertTaskTag(taskTag: TaskTag) {

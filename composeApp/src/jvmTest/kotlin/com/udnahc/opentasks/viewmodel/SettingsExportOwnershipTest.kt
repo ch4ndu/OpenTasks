@@ -1,7 +1,7 @@
 package com.udnahc.opentasks.viewmodel
 
-import com.udnahc.opentasks.data.auth.AccountSessionState
-import com.udnahc.opentasks.data.auth.FakeAccountRepository
+import com.udnahc.opentasks.data.notification.NotificationCapability
+import com.udnahc.opentasks.ExternalLaunchResult
 import com.udnahc.opentasks.data.auth.MutexAccountMutationGate
 import com.udnahc.opentasks.data.calendar.CalendarPermissionStatus
 import com.udnahc.opentasks.data.calendar.CalendarProvider
@@ -11,7 +11,6 @@ import com.udnahc.opentasks.data.notification.NotificationPermissionChecker
 import com.udnahc.opentasks.data.repository.TaskRepository
 import com.udnahc.opentasks.data.sync.PocketBaseClientProvider
 import com.udnahc.opentasks.data.sync.SyncService
-import com.udnahc.opentasks.domain.action.settings.ClearLocalDataAction
 import com.udnahc.opentasks.domain.action.settings.SaveTextSizePreferenceAction
 import com.udnahc.opentasks.domain.action.settings.SaveThemePreferenceAction
 import com.udnahc.opentasks.domain.action.settings.SaveUiExperienceAction
@@ -196,7 +195,36 @@ class SettingsExportOwnershipTest : MainDispatcherRule() {
         assertEquals(ExportResult.Idle, viewModel.exportResult.value)
     }
 
-    private fun viewModel(tasks: TaskRepository): SettingsViewModel {
+    @Test
+    fun deniedNotificationPermissionPublishesFailureWhenSettingsLauncherReturnsFailure() = runTest(dispatcher) {
+        val entered = CompletableDeferred<Unit>()
+        val result = CompletableDeferred<ExternalLaunchResult>()
+        val checker = CheckNotificationPermissionUseCase(
+            NotificationPermissionChecker(),
+            capability = NotificationCapability.SUPPORTED,
+            isGranted = { false },
+            openSettings = {
+                entered.complete(Unit)
+                result.await()
+            },
+        )
+        val viewModel = viewModel(FakeTaskRepository(), checker)
+        viewModel.recheckPermissions()
+        runCurrent()
+        assertFalse(viewModel.notificationGranted.value)
+        viewModel.openNotificationSettings()
+        runCurrent()
+        assertTrue(entered.isCompleted)
+        assertEquals(null, viewModel.settingsLaunchFailure.value)
+        result.complete(ExternalLaunchResult.FAILURE)
+        runCurrent()
+        assertEquals(SettingsLaunchTarget.NOTIFICATION_SETTINGS, viewModel.settingsLaunchFailure.value?.target)
+    }
+
+    private fun viewModel(
+        tasks: TaskRepository,
+        checker: CheckNotificationPermissionUseCase = CheckNotificationPermissionUseCase(NotificationPermissionChecker()),
+    ): SettingsViewModel {
         val settings = FakeAppSettingsRepository()
         val provider = PocketBaseClientProvider()
         val mutationGate = MutexAccountMutationGate()
@@ -212,8 +240,7 @@ class SettingsExportOwnershipTest : MainDispatcherRule() {
             saveUiExperienceAction = SaveUiExperienceAction(settings),
             saveThemePreferenceAction = SaveThemePreferenceAction(settings),
             saveTextSizePreferenceAction = SaveTextSizePreferenceAction(settings),
-            clearLocalDataAction = ClearLocalDataAction(FakeAccountRepository(AccountSessionState.SignedOut, mutationGate)),
-            checkNotificationPermission = CheckNotificationPermissionUseCase(NotificationPermissionChecker()),
+            checkNotificationPermission = checker,
             checkCalendarPermission = CheckCalendarPermissionUseCase(object : CalendarProvider {
                 override fun isAvailable() = false
                 override suspend fun checkPermission() = CalendarPermissionStatus.NOT_AVAILABLE

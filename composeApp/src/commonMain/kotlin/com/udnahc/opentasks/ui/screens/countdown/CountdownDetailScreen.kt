@@ -57,7 +57,6 @@ import opentasks.composeapp.generated.resources.countdown_today_is
 import opentasks.composeapp.generated.resources.delete
 import opentasks.composeapp.generated.resources.edit
 import opentasks.composeapp.generated.resources.loading
-import kotlinx.datetime.LocalDate
 import org.jetbrains.compose.resources.stringResource
 import kotlin.math.abs
 
@@ -254,15 +253,13 @@ internal fun CountdownDetailContent(
 private val previewCountdownSource = com.udnahc.opentasks.data.model.Countdown(
     id = "preview-detail",
     title = "Project Launch",
-    targetDate = 1775088000000L,
+    targetDate = 1775001600000L,
     countdownType = CountdownType.COUNTDOWN,
     countingMode = CountingMode.COUNTDOWN,
 )
 
-internal val previewCountdown = CountdownOccurrence(
+internal val previewCountdown = previewCountdownOccurrence(
     countdown = previewCountdownSource,
-    effectiveTargetDate = 1775088000000L,
-    effectiveDate = LocalDate(2026, 4, 1),
     daysUntil = 90,
 )
 

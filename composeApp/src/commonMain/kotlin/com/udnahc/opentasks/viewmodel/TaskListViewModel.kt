@@ -1,5 +1,6 @@
 package com.udnahc.opentasks.viewmodel
 
+import org.lighthousegames.logging.logging
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.udnahc.opentasks.data.auth.AccountBoundaryExecutor
@@ -47,6 +48,8 @@ import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import kotlinx.datetime.LocalDate
+
+private val log = logging("TaskListViewModel")
 
 enum class TaskListLoadState { LOADING, READY, ERROR }
 
@@ -210,26 +213,6 @@ class TaskListViewModel(
         .flowOn(Dispatchers.Default)
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyMap())
 
-    val activeTasksForSelectedCategory: StateFlow<List<Task>> =
-        combine(tasksForSelectedCategory, sortOption) { tasks, sort ->
-            val active = tasks.filter { it.status != TaskStatus.DONE }
-            active.sortedFor(sort)
-        }
-            .flowOn(Dispatchers.Default)
-            .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
-
-    val completedTasksForSelectedCategory: StateFlow<List<Task>> = tasksForSelectedCategory
-        .map { tasks -> tasks.filter { it.status == TaskStatus.DONE } }
-        .flowOn(Dispatchers.Default)
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
-
-    val groupedActiveTasks: StateFlow<List<SectionGroup>> =
-        combine(activeTasksForSelectedCategory, localDaySignal.dates) { tasks, today ->
-            groupActiveTasks(tasks, today)
-        }
-            .flowOn(Dispatchers.Default)
-            .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
-
     @OptIn(ExperimentalCoroutinesApi::class)
     val listProjection: StateFlow<ListProjection> = viewMode
         .flatMapLatest { mode ->
@@ -286,7 +269,15 @@ class TaskListViewModel(
     }
 
     fun setSortOption(option: TaskSortOption) {
-        viewModelScope.launch(Dispatchers.IO) { saveTaskSortOptionAction(option) }
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                saveTaskSortOptionAction(option)
+            } catch (error: CancellationException) {
+                throw error
+            } catch (error: Exception) {
+                log.e(error) { "Saving task sort option failed" }
+            }
+        }
     }
 
     val tasksByStatus: StateFlow<Map<TaskStatus, List<Task>>> =
@@ -299,7 +290,15 @@ class TaskListViewModel(
             .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyMap())
 
     fun setViewMode(mode: TaskListViewMode) {
-        viewModelScope.launch(Dispatchers.IO) { saveTaskListViewModeAction(mode) }
+        viewModelScope.launch(Dispatchers.IO) {
+            try {
+                saveTaskListViewModeAction(mode)
+            } catch (error: CancellationException) {
+                throw error
+            } catch (error: Exception) {
+                log.e(error) { "Saving task list view mode failed" }
+            }
+        }
     }
 
     fun moveTaskToStatus(

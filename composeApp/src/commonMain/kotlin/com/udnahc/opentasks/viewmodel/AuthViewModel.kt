@@ -1,5 +1,8 @@
 package com.udnahc.opentasks.viewmodel
 
+import kotlinx.coroutines.IO
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.CoroutineDispatcher
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.udnahc.opentasks.data.auth.AccountAuthenticationRejectedException
@@ -7,7 +10,7 @@ import com.udnahc.opentasks.data.auth.AccountCapabilityRejectedException
 import com.udnahc.opentasks.data.auth.AccountConnectivityException
 import com.udnahc.opentasks.data.auth.AccountSessionState
 import com.udnahc.opentasks.data.auth.AccountTransitionBlockedException
-import com.udnahc.opentasks.data.auth.AuthTokenStore
+import com.udnahc.opentasks.domain.usecase.auth.ObserveTokenStorageWarningUseCase
 import com.udnahc.opentasks.data.auth.LegacyCacheOwnershipException
 import com.udnahc.opentasks.data.auth.LocalServerReplacementConfirmation
 import com.udnahc.opentasks.data.auth.LocalServerReplacementPreview
@@ -77,10 +80,11 @@ class AuthViewModel(
     private val logoutAccountAction: LogoutAccountAction,
     private val startLocalOnlyAction: StartLocalOnlyAction,
     private val clearLocalDataAction: ClearLocalDataAction,
-    tokenStore: AuthTokenStore,
+    observeTokenStorageWarning: ObserveTokenStorageWarningUseCase,
     private val prepareLocalServerReplacementAction: PrepareLocalServerReplacementAction? = null,
     private val confirmLocalServerReplacementAction: ConfirmLocalServerReplacementAction? = null,
     private val cancelLocalServerReplacementPreparationAction: CancelLocalServerReplacementPreparationAction? = null,
+    private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
 ) : ViewModel() {
     private val observedSessionState = observeAccountSession()
     private val _sessionState = MutableStateFlow(observedSessionState.value)
@@ -95,7 +99,7 @@ class AuthViewModel(
     private val _error = MutableStateFlow<AccountUiError?>(null)
     val error: StateFlow<AccountUiError?> = _error.asStateFlow()
 
-    val storageWarning: String? = tokenStore.storageWarning
+    val storageWarning: String? = observeTokenStorageWarning()
 
     private val _replacementPreview = MutableStateFlow<LocalServerReplacementPreview?>(null)
     val replacementPreview: StateFlow<LocalServerReplacementPreview?> = _replacementPreview.asStateFlow()
@@ -122,7 +126,7 @@ class AuthViewModel(
         runOperation(
             operation = AccountOperation.RESTORING,
             mapError = { error ->
-                val transition = (_sessionState.value as? AccountSessionState.Transitioning)?.transition
+                val transition = (observedSessionState.value as? AccountSessionState.Transitioning)?.transition
                 if (transition?.purpose == com.udnahc.opentasks.data.auth.AccountTransitionPurpose.LOCAL_AUTHORITATIVE_REPLACEMENT) {
                     error.toAccountUiError()
                 } else {
@@ -221,7 +225,7 @@ class AuthViewModel(
         _error.value = null
         _operation.value = operation
         log.d { "Account operation started: $operation; state=${_sessionState.value.diagnosticName()}" }
-        viewModelScope.launch {
+        viewModelScope.launch(ioDispatcher) {
             try {
                 block()
                 log.d { "Account operation succeeded: $operation; state=${_sessionState.value.diagnosticName()}" }

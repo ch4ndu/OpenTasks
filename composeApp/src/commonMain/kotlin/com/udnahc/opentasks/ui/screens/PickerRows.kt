@@ -1,5 +1,7 @@
 package com.udnahc.opentasks.ui.screens
 
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.ui.semantics.Role
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -29,7 +31,7 @@ import org.jetbrains.compose.resources.painterResource
 internal fun SelectedOptionRow(
     label: String,
     isSelected: Boolean,
-    onClick: () -> Unit,
+    onClick: (() -> Unit)?,
     modifier: Modifier = Modifier,
     leadingContent: (@Composable () -> Unit)? = null,
 ) {
@@ -37,7 +39,7 @@ internal fun SelectedOptionRow(
     Row(
         modifier = modifier
             .fillMaxWidth()
-            .clickable(onClick = onClick)
+            .then(if (onClick == null) Modifier else Modifier.clickable(onClick = onClick))
             .minimumInteractiveTargetSize()
             .padding(vertical = dimens.listRowCompletedVerticalPadding),
         verticalAlignment = Alignment.CenterVertically,
@@ -74,12 +76,13 @@ internal fun RadioOptionRow(
         verticalAlignment = Alignment.CenterVertically,
         modifier = Modifier
             .fillMaxWidth()
-            .clickable(onClick = onClick)
+            .selectable(selected = isSelected, role = Role.RadioButton, onClick = onClick)
+            .minimumInteractiveTargetSize()
             .padding(vertical = dimens.paddingSmall),
     ) {
         RadioButton(
             selected = isSelected,
-            onClick = onClick,
+            onClick = null,
         )
         Spacer(Modifier.width(dimens.spacerLarge))
         Text(

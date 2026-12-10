@@ -75,6 +75,7 @@ class BaseSyncAdapterTest {
             }
 
             assertFailsWith<SyncAdapterException> { adapter.pushAll(client) }
+            assertFailsWith<SyncAdapterException> { adapter.seedAll(client) }
             assertEquals(local, adapter.local.single())
             assertFalse(adapter.local.single().synced)
         }

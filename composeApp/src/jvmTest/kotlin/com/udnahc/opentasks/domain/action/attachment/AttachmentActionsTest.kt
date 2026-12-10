@@ -86,7 +86,12 @@ class AttachmentActionsTest {
         }
         val action = RemoveTaskImageAction(repository, storage, MutexAccountMutationGate())
 
-        action(attachment)
+        val stale = attachment.copy(localPath = "/tmp/previous-image", thumbnailPath = "/tmp/previous-thumb")
+        storage.addFile(stale.localPath)
+        storage.addFile(stale.thumbnailPath)
+        action(stale)
+        assertTrue(storage.exists(stale.localPath))
+        assertTrue(storage.exists(stale.thumbnailPath))
 
         val tombstone = repository.updated.single()
         assertEquals(attachment.id, tombstone.id)

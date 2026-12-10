@@ -1,5 +1,7 @@
 package com.udnahc.opentasks
 
+import opentasks.composeapp.generated.resources.countdown_new
+import opentasks.composeapp.generated.resources.note_new
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -174,6 +176,7 @@ import com.udnahc.opentasks.viewmodel.matchesEditor
 import com.udnahc.opentasks.ui.screens.noteForOpenEditor
 import com.udnahc.opentasks.ui.screens.LoadingNoteBottomSheet
 import com.udnahc.opentasks.viewmodel.QuickAddTaskSaveEvent
+import com.udnahc.opentasks.viewmodel.QuickAddCategoryLookup
 import com.udnahc.opentasks.viewmodel.QuickAddTaskViewModel
 import com.udnahc.opentasks.viewmodel.TaskFormSaveEvent
 import com.udnahc.opentasks.viewmodel.TaskFormDestinationState
@@ -274,9 +277,6 @@ fun App(
     val themeMode by appearanceViewModel.themePreference.collectAsState()
     val textSizePreference by appearanceViewModel.textSizePreference.collectAsState()
     val sessionState by authViewModel.sessionState.collectAsState()
-    val accountOperation by authViewModel.operation.collectAsState()
-    val accountError by authViewModel.error.collectAsState()
-    val savedEndpoint by authViewModel.savedEndpoint.collectAsState()
     LaunchedEffect(authViewModel) { authViewModel.restoreSession() }
     LaunchedEffect(sessionState) {
         onAccountBoundaryChanged(sessionState.activeBindingOrNull())
@@ -293,8 +293,9 @@ fun App(
         }
         when (accountSessionRoute(sessionState)) {
             AccountSessionRoute.RESTORING -> AccountSessionStatusScreen(
-                operation = accountOperation,
-                error = accountError,
+                hasPendingTransition = false,
+                operation = authViewModel.operation.collectAsState().value,
+                error = authViewModel.error.collectAsState().value,
                 onRetry = authViewModel::restoreSession,
                 onClearError = authViewModel::clearError,
             )
@@ -304,9 +305,9 @@ fun App(
                 AccountSessionScreen(
                     mode = AccountSessionEntryMode.SIGN_IN,
                     account = reauthenticationState?.account,
-                    endpoint = reauthenticationState?.canonicalEndpoint ?: savedEndpoint,
-                    operation = accountOperation,
-                    error = accountError,
+                    endpoint = reauthenticationState?.canonicalEndpoint ?: authViewModel.savedEndpoint.collectAsState().value,
+                    operation = authViewModel.operation.collectAsState().value,
+                    error = authViewModel.error.collectAsState().value,
                     storageWarning = authViewModel.storageWarning,
                     reauthenticationReason = reauthenticationState?.reason,
                     allowLocalOnly = sessionState == AccountSessionState.SignedOut,
@@ -323,9 +324,9 @@ fun App(
                 AccountSessionScreen(
                     mode = AccountSessionEntryMode.REAUTHENTICATE,
                     account = reauthenticationState.account,
-                    endpoint = reauthenticationState.canonicalEndpoint ?: savedEndpoint,
-                    operation = accountOperation,
-                    error = accountError,
+                    endpoint = reauthenticationState.canonicalEndpoint ?: authViewModel.savedEndpoint.collectAsState().value,
+                    operation = authViewModel.operation.collectAsState().value,
+                    error = authViewModel.error.collectAsState().value,
                     storageWarning = authViewModel.storageWarning,
                     reauthenticationReason = reauthenticationState.reason,
                     allowLocalOnly = false,
@@ -340,8 +341,9 @@ fun App(
                 val transitioningState = sessionState as AccountSessionState.Transitioning
                 AccountTransitionScreen(
                     transition = transitioningState.transition,
-                    operation = accountOperation,
-                    error = accountError,
+                    hasPendingTransition = true,
+                    operation = authViewModel.operation.collectAsState().value,
+                    error = authViewModel.error.collectAsState().value,
                     onRetry = authViewModel::restoreSession,
                     onClearError = authViewModel::clearError,
                 )
@@ -652,7 +654,6 @@ private fun MainScreen(
     val appViewModel: AppViewModel = koinViewModel()
     val noteMutationState by noteViewModel.mutationState.collectAsState()
     val accountOperation by authViewModel.operation.collectAsState()
-    val accountError by authViewModel.error.collectAsState()
     val replacementPreview by authViewModel.replacementPreview.collectAsState()
     val isRefreshing by appViewModel.isRefreshing.collectAsState()
     val sharedIcsImportConfirmationId by appViewModel.sharedIcsImportConfirmation.collectAsState()
@@ -1296,7 +1297,7 @@ private fun MainScreen(
                         currentEndpoint = binding.canonicalEndpoint.takeIf { isRemoteSyncEnabled },
                         isLocalOnly = !isRemoteSyncEnabled,
                         accountOperation = accountOperation,
-                        accountError = accountError,
+                        accountError = authViewModel.error.collectAsState().value,
                         onSwitchAccount = { email, password ->
                             authViewModel.switchAccount(email, password)
                         },
@@ -1340,8 +1341,11 @@ private fun MainScreen(
                         parameters = { parametersOf(screen.creationContext()) },
                     )
                     val state by quickAddViewModel.uiState.collectAsState()
-                    val creationListNames = if (reimagined) matrixViewModel.categoryNames.collectAsState().value else emptyMap()
-                    val creationListReadFailed = if (reimagined) matrixViewModel.categoryNamesReadFailed.collectAsState().value else false
+                    val creationListName = if (reimagined) {
+                        val lookup by quickAddViewModel.categoryLookup.collectAsState()
+                        (lookup as? QuickAddCategoryLookup.Ready)?.name
+                            ?: stringResource(quickAddCategoryFallback(lookup, screen.categoryId))
+                    } else ""
                     LaunchedEffect(quickAddViewModel, screen) {
                         quickAddViewModel.saveEvent.collect { event ->
                             val saveEvent = event ?: return@collect
@@ -1360,7 +1364,7 @@ private fun MainScreen(
                     }
                     QuickAddTaskScreen(
                         state = state,
-                        creationListName = creationListNames[screen.categoryId] ?: stringResource(when { screen.categoryId == AppConstants.DEFAULT_INBOX_ID -> Res.string.inbox; creationListReadFailed -> Res.string.task_list_unavailable; else -> Res.string.loading }),
+                        creationListName = creationListName,
                         creationPriority = screen.creationContext().priority,
                         onInputChanged = quickAddViewModel::onInputChanged,
                         onDismissToken = quickAddViewModel::dismissToken,
@@ -1579,15 +1583,6 @@ private fun MainScreen(
                     }
                     LaunchedEffect(screen.taskId) { taskFormViewModel.setTaskId(screen.taskId) }
                     val destinationState by taskFormViewModel.destinationState.collectAsState()
-                    val editTaskImages by taskFormViewModel.editTaskImages.collectAsState()
-                    val pendingImages by taskFormViewModel.pendingImages.collectAsState()
-                    val categories by taskFormViewModel.categories.collectAsState()
-                    val filteredCategories by taskFormViewModel.filteredCategories.collectAsState()
-                    val categorySearchQuery by taskFormViewModel.categorySearchQuery.collectAsState()
-                    val isSaving by taskFormViewModel.isSaving.collectAsState()
-                    val pendingFormCompletion by taskFormViewModel.pendingFormCompletion.collectAsState()
-                    val retainedFormDraft by taskFormViewModel.retainedFormDraft.collectAsState()
-                    val isShortlistPending by taskFormViewModel.isShortlistPending.collectAsState()
                     TaskMutationFailureEffect(
                         eventFlow = taskFormViewModel.taskMutationFailureEvent,
                         consume = taskFormViewModel::consumeTaskMutationFailureEvent,
@@ -1600,6 +1595,15 @@ private fun MainScreen(
                             onBack = { popBackStackWithWorkspaceReturn() },
                         )
                         is TaskFormDestinationState.Ready -> {
+                            val editTaskImages by taskFormViewModel.editTaskImages.collectAsState()
+                            val pendingImages by taskFormViewModel.pendingImages.collectAsState()
+                            val categories by taskFormViewModel.categories.collectAsState()
+                            val filteredCategories by taskFormViewModel.filteredCategories.collectAsState()
+                            val categorySearchQuery by taskFormViewModel.categorySearchQuery.collectAsState()
+                            val isSaving by taskFormViewModel.isSaving.collectAsState()
+                            val pendingFormCompletion by taskFormViewModel.pendingFormCompletion.collectAsState()
+                            val retainedFormDraft by taskFormViewModel.retainedFormDraft.collectAsState()
+                            val isShortlistPending by taskFormViewModel.isShortlistPending.collectAsState()
                             CreateTaskScreen(
                                 onBack = { popBackStackWithWorkspaceReturn() },
                                 editTask = state.task,
@@ -1858,7 +1862,10 @@ private fun MainScreen(
         }
         SnackbarHost(
             hostState = snackbarHostState,
-            modifier = Modifier.align(Alignment.BottomCenter).then(if (reimagined) Modifier.navigationBarsPadding().imePadding() else Modifier).padding(bottom = if (reimagined && showBottomNav && !useRail) OpenTasksTheme.dimens.fabAreaBottom else 0.dp),
+            modifier = Modifier.align(Alignment.BottomCenter)
+                .navigationBarsPadding()
+                .imePadding()
+                .padding(bottom = if (showBottomNav && !useRail) OpenTasksTheme.dimens.fabAreaBottom else 0.dp),
         )
 
         if (useRail) ReimaginedNavigation(
@@ -1876,6 +1883,11 @@ private fun MainScreen(
         ) {
             CreateTaskFab(
                 isLabeled = selectedTab == 1,
+                contentDescription = stringResource(when (selectedTab) {
+                    3 -> Res.string.note_new
+                    4 -> Res.string.countdown_new
+                    else -> Res.string.add_task
+                }),
                 onClick = {
                     if (selectedTab == 4) {
                         navController.navigate(Screen.CreateCountdown())
@@ -2091,7 +2103,7 @@ private fun MainScreen(
             onDelete = workspaceNote?.takeUnless { editNoteMissing }?.let { note ->
                 { pendingCreatedNoteTasks = false; pendingNoteTasksId = null; noteViewModel.deleteNote(noteSheetRequestToken, note) }
             },
-            onLinkedTaskComplete = matrixViewModel::toggleComplete,
+            onLinkedTaskComplete = noteViewModel::toggleLinkedTaskComplete,
             onBackHandler = noteWorkspaceBackHandlerRegistry::register,
             navigation = { guardedLeave ->
                 val onWorkspaceTab: (Int) -> Unit = { index ->
@@ -2116,15 +2128,15 @@ private fun MainScreen(
     }
     if (workspaceActive) {
         com.udnahc.opentasks.ui.screens.TaskMutationFailureEffect(
-            eventFlow = matrixViewModel.taskMutationFailureEvent,
-            consume = matrixViewModel::consumeTaskMutationFailureEvent,
+            eventFlow = noteViewModel.taskMutationFailureEvent,
+            consume = noteViewModel::consumeTaskMutationFailureEvent,
             onFailure = { noteEditorError = taskUpdateFailed },
         )
-        val pendingSeries by matrixViewModel.taskPendingSeriesChoice.collectAsState()
+        val pendingSeries by noteViewModel.taskPendingSeriesChoice.collectAsState()
         if (pendingSeries != null) com.udnahc.opentasks.ui.screens.CompleteSeriesDialog(
-            onCompleteOccurrence = matrixViewModel::completeOccurrence,
-            onCompleteSeries = matrixViewModel::completeSeries,
-            onDismiss = matrixViewModel::dismissSeriesChoice,
+            onCompleteOccurrence = noteViewModel::completeLinkedTaskOccurrence,
+            onCompleteSeries = noteViewModel::completeLinkedTaskSeries,
+            onDismiss = noteViewModel::dismissLinkedTaskSeriesChoice,
         )
     }
 
@@ -2352,9 +2364,16 @@ private fun CalendarTabIcon(
     }
 }
 
+internal fun quickAddCategoryFallback(lookup: QuickAddCategoryLookup, categoryId: String) = when {
+    categoryId == AppConstants.DEFAULT_INBOX_ID -> Res.string.inbox
+    lookup == QuickAddCategoryLookup.Loading -> Res.string.loading
+    else -> Res.string.task_list_unavailable
+}
+
 @Composable
 private fun CreateTaskFab(
     isLabeled: Boolean,
+    contentDescription: String,
     onClick: () -> Unit,
 ) {
     val modifier = Modifier
@@ -2377,7 +2396,7 @@ private fun CreateTaskFab(
                     tint = Color.White,
                 )
             },
-            text = { Text(text = stringResource(Res.string.add_task)) },
+            text = { Text(text = contentDescription) },
         )
     } else {
         FloatingActionButton(
@@ -2389,7 +2408,7 @@ private fun CreateTaskFab(
         ) {
             Icon(
                 painter = painterResource(Res.drawable.ic_add),
-                contentDescription = stringResource(Res.string.add_task),
+                contentDescription = contentDescription,
                 tint = Color.White,
             )
         }

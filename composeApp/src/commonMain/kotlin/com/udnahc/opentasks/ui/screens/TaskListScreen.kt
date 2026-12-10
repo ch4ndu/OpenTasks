@@ -524,10 +524,7 @@ private fun SortOptionDropdown(
                     SelectedOptionRow(
                         label = sortOptionLabel(option),
                         isSelected = option == currentOption,
-                        onClick = {
-                            onOptionSelected(option)
-                            onDismiss()
-                        },
+                        onClick = null,
                     )
                 },
                 onClick = {

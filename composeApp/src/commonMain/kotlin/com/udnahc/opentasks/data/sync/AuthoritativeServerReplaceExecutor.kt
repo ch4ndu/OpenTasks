@@ -122,6 +122,7 @@ class AuthoritativeServerReplaceExecutor(
                 } catch (error: CancellationException) {
                     throw error
                 } catch (error: Throwable) {
+                    error.rethrowSyncAuthenticationRejected()
                     failures += error
                 }
             }

@@ -1,7 +1,7 @@
 package com.udnahc.opentasks.data.sync
 
 import io.ktor.client.HttpClient
-import io.ktor.client.request.post
+import io.ktor.client.request.preparePost
 import io.ktor.http.HttpStatusCode
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.jsonObject
@@ -27,8 +27,7 @@ internal class PocketBaseFileTokenProvider(
         return currentToken()
     }
 
-    private suspend fun fetchToken(): String {
-        val response = client.post("$baseUrl/api/files/token")
+    private suspend fun fetchToken(): String = client.preparePost("$baseUrl/api/files/token").execute { response ->
         if (response.status == HttpStatusCode.Unauthorized) {
             throw SyncAuthenticationRejectedException()
         }
@@ -55,6 +54,6 @@ internal class PocketBaseFileTokenProvider(
             null
         }?.takeIf { it.isNotBlank() }
             ?: throw PocketBaseConnectionException("PocketBase protected-file token response was invalid")
-        return token
+        token
     }
 }

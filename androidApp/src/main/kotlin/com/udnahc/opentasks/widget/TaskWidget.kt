@@ -1,5 +1,7 @@
 package com.udnahc.opentasks.widget
 
+import com.udnahc.opentasks.data.sync.rethrowSyncAuthenticationRejected
+import com.udnahc.opentasks.data.auth.AccountBoundaryRejectedException
 import android.content.Context
 import androidx.compose.runtime.produceState
 import androidx.datastore.preferences.core.Preferences
@@ -26,6 +28,11 @@ import org.koin.core.component.KoinComponent
 import org.koin.core.component.inject
 import org.lighthousegames.logging.logging
 import kotlin.coroutines.cancellation.CancellationException
+
+internal fun Exception.rethrowWidgetRefreshStopSignal() {
+    if (this is CancellationException || this is AccountBoundaryRejectedException) throw this
+    rethrowSyncAuthenticationRejected()
+}
 
 private val log = logging("TaskWidget")
 
@@ -67,8 +74,9 @@ class TaskWidget : GlanceAppWidget() {
                     refreshWidgetWithinBoundary(context, appWidgetId, boundary)
                 }
                 if (refreshed == null) log.d { "Skipped task widget refresh without an active cache boundary" }
-            } catch (e: Exception) {
-                log.e(e) { "Failed to refresh widget $appWidgetId" }
+            } catch (error: Exception) {
+                error.rethrowWidgetRefreshStopSignal()
+                log.e(error) { "Failed to refresh widget $appWidgetId" }
             }
         }
 
@@ -98,9 +106,8 @@ class TaskWidget : GlanceAppWidget() {
                     refreshAllWidgetsWithinBoundary(context, boundary)
                 }
                 if (refreshed == null) log.d { "Skipped task widget refresh without an active cache boundary" }
-            } catch (error: CancellationException) {
-                throw error
-            } catch (_: Exception) {
+            } catch (error: Exception) {
+                error.rethrowWidgetRefreshStopSignal()
                 log.e { "Task widget family refresh failed" }
             }
         }
@@ -122,9 +129,8 @@ class TaskWidget : GlanceAppWidget() {
                         }
                     }
                     instance.update(context, glanceId)
-                } catch (error: CancellationException) {
-                    throw error
-                } catch (_: Exception) {
+                } catch (error: Exception) {
+                    error.rethrowWidgetRefreshStopSignal()
                     log.e { "Task widget instance refresh failed" }
                 }
             }
@@ -157,6 +163,8 @@ class TaskWidget : GlanceAppWidget() {
         val dateTimeFormatter = LocalizedDateTimeFormatter(context)
         val appWidgetId = try {
             GlanceAppWidgetManager(context).getAppWidgetId(id)
+        } catch (error: CancellationException) {
+            throw error
         } catch (e: Exception) {
             log.e(e) { "Failed to get widget ID" }
             0
@@ -195,6 +203,8 @@ class TaskWidget : GlanceAppWidget() {
                                 boundary,
                             )
                         } ?: WidgetData.Loading
+                    } catch (error: CancellationException) {
+                        throw error
                     } catch (e: Exception) {
                         log.e(e) { "Widget data fetch failed" }
                         WidgetData.Loading

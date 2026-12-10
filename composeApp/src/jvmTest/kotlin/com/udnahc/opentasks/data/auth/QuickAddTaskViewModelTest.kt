@@ -1,5 +1,18 @@
 package com.udnahc.opentasks.data.auth
 
+import com.udnahc.opentasks.quickAddCategoryFallback
+import com.udnahc.opentasks.data.model.AppConstants
+import com.udnahc.opentasks.viewmodel.QuickAddCategoryLookup
+import opentasks.composeapp.generated.resources.Res
+import opentasks.composeapp.generated.resources.inbox
+import opentasks.composeapp.generated.resources.loading
+import opentasks.composeapp.generated.resources.task_list_unavailable
+import kotlinx.coroutines.flow.flow
+import com.udnahc.opentasks.testutil.testCategory
+import app.cash.turbine.test
+import com.udnahc.opentasks.data.repository.CategoryRepository
+import com.udnahc.opentasks.testutil.FakeCategoryRepository
+import com.udnahc.opentasks.domain.usecase.category.ObserveAllCategoriesUseCase
 import com.udnahc.opentasks.data.extensions.localMillisToLocalDateTime
 import com.udnahc.opentasks.data.model.TaskPriority
 import com.udnahc.opentasks.data.model.NotifyBeforeUnit
@@ -215,7 +228,47 @@ class QuickAddTaskViewModelTest {
         assertTrue(fixture.taskRepository.inserted.isEmpty())
     }
 
+    @Test
+    fun categoryLookupDistinguishesLoadingRemovalAndReadFailure() = runTest(dispatcher) {
+        val found = CompletableDeferred<Unit>()
+        val removed = CompletableDeferred<Unit>()
+        val failed = CompletableDeferred<Unit>()
+        val categories = object : CategoryRepository by FakeCategoryRepository() {
+            override fun getAllCategories() = flow {
+                found.await()
+                emit(listOf(testCategory(id = "other", name = "Other"), testCategory(id = "work", name = "Work")))
+                removed.await()
+                emit(emptyList())
+                failed.await()
+                error("category read failed")
+            }
+        }
+        val viewModel = fixture(categories, QuickTaskCreationContext(categoryId = "work")).viewModel
+        viewModel.categoryLookup.test {
+            val loading = awaitItem()
+            assertEquals(QuickAddCategoryLookup.Loading, loading)
+            assertEquals(Res.string.loading, quickAddCategoryFallback(loading, "work"))
+            assertEquals(Res.string.inbox, quickAddCategoryFallback(loading, AppConstants.DEFAULT_INBOX_ID))
+
+            found.complete(Unit)
+            assertEquals(QuickAddCategoryLookup.Ready("Work"), awaitItem())
+            removed.complete(Unit)
+            val missing = awaitItem()
+            assertEquals(QuickAddCategoryLookup.Ready(null), missing)
+            assertEquals(Res.string.task_list_unavailable, quickAddCategoryFallback(missing, "work"))
+            assertEquals(Res.string.inbox, quickAddCategoryFallback(missing, AppConstants.DEFAULT_INBOX_ID))
+
+            failed.complete(Unit)
+            val failure = awaitItem()
+            assertEquals(QuickAddCategoryLookup.Failed, failure)
+            assertEquals(Res.string.task_list_unavailable, quickAddCategoryFallback(failure, "work"))
+            assertEquals(Res.string.inbox, quickAddCategoryFallback(failure, AppConstants.DEFAULT_INBOX_ID))
+            cancelAndIgnoreRemainingEvents()
+        }
+    }
+
     private fun fixture(
+        categories: CategoryRepository = FakeCategoryRepository(),
         context: QuickTaskCreationContext = QuickTaskCreationContext(),
     ): Fixture {
         val binding = CacheBinding(
@@ -246,6 +299,7 @@ class QuickAddTaskViewModelTest {
         val viewModel = QuickAddTaskViewModel(
             context = context,
             parser = ParseQuickTaskInputUseCase(),
+            observeAllCategories = ObserveAllCategoriesUseCase(categories),
             addTaskAction = addTaskAction,
             accountBoundaryExecutor = executor,
             ioDispatcher = dispatcher,

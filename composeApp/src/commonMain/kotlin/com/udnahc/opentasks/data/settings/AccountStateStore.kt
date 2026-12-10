@@ -156,10 +156,10 @@ class RoomAccountStateStore(
         val value = database.appSettingsDao().getValue(key) ?: return@withContext null
         try {
             json.decodeFromString<T>(value)
-        } catch (error: SerializationException) {
-            throw SecureTokenStoreException("Stored account boundary state is invalid", error)
-        } catch (error: IllegalArgumentException) {
-            throw SecureTokenStoreException("Stored account boundary state is invalid", error)
+        } catch (_: SerializationException) {
+            throw SecureTokenStoreException("Stored account boundary state is invalid")
+        } catch (_: IllegalArgumentException) {
+            throw SecureTokenStoreException("Stored account boundary state is invalid")
         }
     }
 

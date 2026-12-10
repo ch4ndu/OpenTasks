@@ -390,12 +390,14 @@ internal fun AccountSessionStatusScreen(
     error: AccountUiError?,
     onRetry: () -> Unit,
     onClearError: () -> Unit,
+    hasPendingTransition: Boolean = false,
 ) {
     AccountStatusPanel(
         title = stringResource(Res.string.account_restore),
         message = stringResource(Res.string.account_restoring),
         operation = operation,
         error = error,
+        hasPendingTransition = hasPendingTransition,
         onRetry = onRetry,
         onClearError = onClearError,
     )
@@ -408,6 +410,7 @@ internal fun AccountTransitionScreen(
     error: AccountUiError?,
     onRetry: () -> Unit,
     onClearError: () -> Unit,
+    hasPendingTransition: Boolean = false,
 ) {
     val phase = when (transition.phase) {
         AccountTransitionPhase.PREPARED -> stringResource(Res.string.account_session_transition_prepared)
@@ -428,6 +431,7 @@ internal fun AccountTransitionScreen(
         message = phase,
         operation = operation,
         error = error,
+        hasPendingTransition = hasPendingTransition,
         onRetry = onRetry,
         onClearError = onClearError,
     )
@@ -439,6 +443,7 @@ private fun AccountStatusPanel(
     message: String,
     operation: AccountOperation?,
     error: AccountUiError?,
+    hasPendingTransition: Boolean,
     onRetry: () -> Unit,
     onClearError: () -> Unit,
 ) {
@@ -457,7 +462,8 @@ private fun AccountStatusPanel(
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.spacedBy(dimens.spacerXLarge),
         ) {
-            if (error == null) {
+            val showRetry = shouldShowAccountRetry(operation, error, hasPendingTransition)
+            if (!showRetry) {
                 CircularProgressIndicator()
             }
             Text(
@@ -475,7 +481,7 @@ private fun AccountStatusPanel(
             if (error != null) {
                 AccountErrorMessage(error = error, onClear = onClearError)
             }
-            if (shouldShowAccountRetry(operation, error)) {
+            if (showRetry) {
                 TextButton(onClick = onRetry) {
                     Text(stringResource(Res.string.account_retry))
                 }
@@ -487,7 +493,8 @@ private fun AccountStatusPanel(
 internal fun shouldShowAccountRetry(
     operation: AccountOperation?,
     error: AccountUiError?,
-): Boolean = operation == null && error != null
+    hasPendingTransition: Boolean = false,
+): Boolean = operation == null && (error != null || hasPendingTransition)
 
 @Composable
 internal fun AccountErrorMessage(

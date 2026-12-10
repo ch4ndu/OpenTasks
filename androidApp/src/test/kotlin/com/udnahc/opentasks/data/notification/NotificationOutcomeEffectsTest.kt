@@ -1,5 +1,8 @@
 package com.udnahc.opentasks.data.notification
 
+import kotlin.test.assertSame
+import com.udnahc.opentasks.data.sync.SyncAuthenticationRejectedException
+import com.udnahc.opentasks.data.auth.AccountBoundaryRejectedException
 import com.udnahc.opentasks.data.model.Task
 import com.udnahc.opentasks.data.repository.CommittedMutation
 import com.udnahc.opentasks.data.repository.PostCommitWarning
@@ -80,6 +83,34 @@ class NotificationOutcomeEffectsTest {
         )
 
         assertEquals(listOf("task", "calendar", "week"), refreshed)
+    }
+
+    @Test
+    fun wrappedAuthenticationRejectionStopsRemainingFamilies() = runTest {
+        val rejection = SyncAuthenticationRejectedException()
+        val refreshed = mutableListOf<String>()
+        val thrown = assertFailsWith<SyncAuthenticationRejectedException> {
+            refreshNotificationWidgetsIndependently(
+                refreshTaskWidget = { throw IllegalStateException("refresh failed", rejection) },
+                refreshCalendarWidget = { refreshed += "calendar" },
+                refreshWeekWidget = { refreshed += "week" },
+            )
+        }
+        assertSame(rejection, thrown)
+        assertTrue(refreshed.isEmpty())
+    }
+
+    @Test
+    fun boundaryRejectionStopsRemainingFamilies() = runTest {
+        val refreshed = mutableListOf<String>()
+        assertFailsWith<AccountBoundaryRejectedException> {
+            refreshNotificationWidgetsIndependently(
+                refreshTaskWidget = { refreshed += "task" },
+                refreshCalendarWidget = { throw AccountBoundaryRejectedException() },
+                refreshWeekWidget = { refreshed += "week" },
+            )
+        }
+        assertEquals(listOf("task"), refreshed)
     }
 
     @Test

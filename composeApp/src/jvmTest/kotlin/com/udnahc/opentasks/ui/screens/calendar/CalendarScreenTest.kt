@@ -1,5 +1,20 @@
 package com.udnahc.opentasks.ui.screens.calendar
 
+import androidx.compose.foundation.pager.PagerState
+import androidx.compose.foundation.pager.rememberPagerState
+import androidx.compose.ui.ImageComposeScene
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.semantics.SemanticsActions
+import androidx.compose.ui.semantics.SemanticsNode
+import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.use
+import com.udnahc.opentasks.data.model.UiExperience
+import com.udnahc.opentasks.domain.usecase.task.CalendarDayProjection
+import com.udnahc.opentasks.domain.usecase.task.CalendarTaskRowProjection
+import com.udnahc.opentasks.testutil.testTask
+import com.udnahc.opentasks.ui.theme.OpenTasksTheme
+import kotlin.test.assertTrue
 import com.udnahc.opentasks.WidgetCalendarDate
 import com.udnahc.opentasks.data.extensions.MILLIS_PER_DAY
 import com.udnahc.opentasks.data.extensions.dayKey
@@ -14,6 +29,65 @@ import kotlin.test.assertEquals
 import kotlin.test.assertNotNull
 
 class CalendarScreenTest {
+    @Test
+    fun dayTimelineAndHourLabelsRetainScrollAcrossAnEmptyPage() {
+        val today = startOfDayLocalMillis(2026, 3, 16)
+        val row = CalendarTaskRowProjection(
+            task = testTask(deadline = today), isAllDay = false, startMinutes = 0,
+            timelineTimeText = null, cardDateText = "", cardTimeText = "",
+        )
+        val days = mapOf(dayKey(today) to CalendarDayProjection(rows = listOf(row), timedRows = listOf(row)))
+        val centre = 4
+        for (experience in listOf(UiExperience.CLASSIC, UiExperience.REIMAGINED)) {
+            lateinit var pager: PagerState
+            ImageComposeScene(width = 400, height = 600) {
+                OpenTasksTheme(uiExperience = experience) {
+                    pager = rememberPagerState(initialPage = centre) { 9 }
+                    DayViewContent(
+                        todayMillis = today, todayYear = 2026, todayMonth = 3, todayDay = 16,
+                        pagerState = pager, pagerCentre = centre, calendarDaysByDay = days,
+                        topBarHeight = 0.dp, navBarHeight = 0.dp, onTaskClick = {}, onToggleComplete = {},
+                        timelineHourLabels = List(24) { it.toString() },
+                    )
+                }
+            }.use { scene ->
+                var frameTime = 0L
+                fun frame() {
+                    frameTime += 16_000_000L
+                    scene.render(frameTime).close()
+                }
+                fun scrollerAt(x: Float) = scene.semanticsOwners.flatMap { it.rootSemanticsNode.descendants() }.single {
+                    it.config.contains(SemanticsProperties.VerticalScrollAxisRange) &&
+                        it.boundsInRoot.contains(Offset(x, 300f))
+                }
+                fun positionAt(x: Float) = scrollerAt(x).config[SemanticsProperties.VerticalScrollAxisRange].value()
+                frame()
+                val timelineX = 250f
+                val labelsX = 10f
+                val scrollBy = scrollerAt(timelineX).config[SemanticsActions.ScrollBy].action
+                assertTrue(scrollBy?.invoke(0f, 180f) == true)
+                repeat(60) { frame() }
+                val expected = positionAt(timelineX)
+                assertTrue(expected > 0f)
+                assertEquals(expected, positionAt(labelsX))
+
+                pager.requestScrollToPage(centre + 1)
+                frame()
+                assertEquals(centre + 1, pager.currentPage)
+                assertEquals(expected, positionAt(labelsX))
+                if (experience == UiExperience.CLASSIC) assertEquals(expected, positionAt(timelineX))
+
+                pager.requestScrollToPage(centre)
+                frame()
+                assertEquals(centre, pager.currentPage)
+                assertEquals(expected, positionAt(timelineX))
+                assertEquals(expected, positionAt(labelsX))
+            }
+        }
+    }
+
+    private fun SemanticsNode.descendants(): List<SemanticsNode> = listOf(this) + children.flatMap { it.descendants() }
+
     @Test
     fun navigationParserRejectsMalformedAndImpossibleDatesWithoutClampingRange() {
         val min = LocalDate(2028, 2, 1)

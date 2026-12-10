@@ -1,5 +1,7 @@
 package com.udnahc.opentasks.viewmodel
 
+import kotlinx.coroutines.flow.filter
+import kotlinx.coroutines.flow.map
 import app.cash.turbine.test
 import app.cash.turbine.ReceiveTurbine
 import app.cash.turbine.expectNoEvents
@@ -171,14 +173,17 @@ class SharedViewModelTest : MainDispatcherRule() {
             projectionDispatcher = dispatcher,
         )
 
-        viewModel.tasksByDay.test {
-            val byDay = awaitMatching { it.containsKey(dayKey(dayStart)) }
-            assertEquals(listOf("all-day", "countdown_birthday", "timed"), byDay.getValue(dayKey(dayStart)).map { it.id })
+        viewModel.calendarRenderState.test {
+            val rows = awaitMatching { state ->
+                state.calendarDaysByDay[dayKey(dayStart)]?.rows?.size == 3
+            }.calendarDaysByDay.getValue(dayKey(dayStart)).rows
+            assertEquals(listOf("all-day", "countdown_birthday", "timed"), rows.map { it.task.id })
             cancelAndIgnoreRemainingEvents()
         }
 
+        viewModel.saveCalendarViewPreference(CalendarViewPreference.LIST).await()
         viewModel.selectListDay(dayStart)
-        viewModel.selectedListDayTasks.test {
+        viewModel.calendarRenderState.map { state -> state.selectedDayProjection.rows.map { it.task } }.test {
             assertEquals(
                 listOf("all-day", "countdown_birthday", "timed"),
                 awaitMatching { it.isNotEmpty() }.map { it.id },
@@ -195,7 +200,7 @@ class SharedViewModelTest : MainDispatcherRule() {
     }
 
     @Test
-    fun calendarViewModelRetainsTheIdentityOfUnchangedDayLists() = runTest(dispatcher) {
+    fun calendarViewModelRetainsUnchangedDayProjectionIdentity() = runTest(dispatcher) {
         val unchanged = testTask(id = "unchanged", deadline = dayStart)
         val changed = testTask(id = "changed", deadline = dayStart + 24 * MILLIS_PER_HOUR)
         val taskRepository = FakeTaskRepository(listOf(unchanged, changed))
@@ -222,18 +227,7 @@ class SharedViewModelTest : MainDispatcherRule() {
         val unchangedKey = dayKey(unchanged.deadline ?: dayStart)
         val changedKey = dayKey(changed.deadline ?: dayStart)
 
-        viewModel.tasksByDay.test {
-            val initial = awaitMatching { it.containsKey(unchangedKey) && it.containsKey(changedKey) }
-            val unchangedList = initial.getValue(unchangedKey)
-
-            taskRepository.replaceTasks(listOf(unchanged, changed.copy(title = "Updated")))
-
-            val updated = awaitMatching { it[changedKey]?.singleOrNull()?.title == "Updated" }
-            assertTrue(unchangedList === updated.getValue(unchangedKey))
-            cancelAndIgnoreRemainingEvents()
-        }
-
-        viewModel.calendarDaysByDay.test {
+        viewModel.calendarRenderState.map { it.calendarDaysByDay }.test {
             val initial = awaitMatching { it.containsKey(unchangedKey) && it.containsKey(changedKey) }
             val unchangedProjection = initial.getValue(unchangedKey)
 
@@ -276,7 +270,8 @@ class SharedViewModelTest : MainDispatcherRule() {
         )
         val firstKeys = setOf(dayKey(firstDay), dayKey(secondDay))
 
-        viewModel.taskDayKeys.test {
+        viewModel.saveCalendarViewPreference(CalendarViewPreference.YEAR).await()
+        viewModel.calendarRenderState.filter { it.viewPreference == CalendarViewPreference.YEAR }.map { it.taskDayKeys }.test {
             assertEquals(firstKeys, awaitMatching { it == firstKeys })
 
             taskRepository.replaceTasks(listOf(first.copy(title = "Edited"), second))
@@ -347,7 +342,7 @@ class SharedViewModelTest : MainDispatcherRule() {
             cancelAndIgnoreRemainingEvents()
         }
 
-        viewModel.activeTasksForSelectedCategory.test {
+        viewModel.listProjection.map { it.groupedActiveTasks.flatMap { group -> group.tasks } }.test {
             assertEquals(
                 listOf("todo", "starred"),
                 awaitMatching { tasks -> tasks.map { it.id } == listOf("todo", "starred") }.map { it.id },
@@ -355,7 +350,7 @@ class SharedViewModelTest : MainDispatcherRule() {
             cancelAndIgnoreRemainingEvents()
         }
 
-        viewModel.completedTasksForSelectedCategory.test {
+        viewModel.listProjection.map { it.completedTasks }.test {
             assertEquals(listOf("done"), awaitMatching { it.isNotEmpty() }.map { it.id })
             cancelAndIgnoreRemainingEvents()
         }
@@ -626,7 +621,9 @@ class SharedViewModelTest : MainDispatcherRule() {
     @Test
     fun noteViewModelTracksListSelectionAndRepositoryWrites() = runTest(dispatcher) {
         val noteRepository = FakeNoteRepository(listOf(testNote(id = "one", title = "One")))
+        val tasks = FakeTaskRepository()
         val viewModel = NoteViewModel(
+            toggleTaskCompleteAction = ToggleTaskCompleteAction(tasks, ScheduleTaskRemindersAction(NotificationScheduler(), tasks)),
             observeAllNotes = ObserveAllNotesUseCase(noteRepository),
             observeNoteById = ObserveNoteByIdUseCase(noteRepository),
             addNoteAction = AddNoteAction(noteRepository),
@@ -858,7 +855,7 @@ class SharedViewModelTest : MainDispatcherRule() {
         )
         viewModel.setCountdownId("monthly")
 
-        viewModel.detailCountdown.test {
+        viewModel.destinationState.map { (it as? CountdownDestinationState.Ready)?.occurrence }.test {
             val initial = awaitMatching { it?.effectiveDate == LocalDate(2026, 5, 1) }
             assertEquals(-14, initial?.daysUntil)
 
@@ -903,30 +900,18 @@ class SharedViewModelTest : MainDispatcherRule() {
         val mayFourth = dayKey(startOfDayLocalMillis(2026, 5, 4))
         val mayFifth = dayKey(startOfDayLocalMillis(2026, 5, 5))
 
-        viewModel.tasksByDay.test {
-            val initial = awaitMatching { it[mayFourth]?.singleOrNull()?.id == "countdown_daily" }
-            assertEquals(1, initial.values.flatten().count { it.id == "countdown_daily" })
+        viewModel.calendarRenderState.test {
+            val initial = awaitMatching { it.taskDayKeys == setOf(mayFourth) }
+            val firstDay = initial.calendarDaysByDay.getValue(mayFourth)
+            assertTrue(firstDay.isToday)
+            assertEquals("countdown_daily", firstDay.rows.single().task.id)
 
             currentDay = LocalDate(2026, 5, 5)
             localDaySignal.refresh()
-
-            val updated = awaitMatching { it[mayFifth]?.singleOrNull()?.id == "countdown_daily" }
-            assertEquals(null, updated[mayFourth]?.firstOrNull { it.id == "countdown_daily" })
-            assertEquals(1, updated.values.flatten().count { it.id == "countdown_daily" })
-            cancelAndIgnoreRemainingEvents()
-        }
-
-        currentDay = LocalDate(2026, 5, 4)
-        localDaySignal.refresh()
-        viewModel.calendarDaysByDay.test {
-            val initial = awaitMatching { it[mayFourth]?.rows?.singleOrNull()?.task?.id == "countdown_daily" }
-            assertTrue(initial.getValue(mayFourth).isToday)
-
-            currentDay = LocalDate(2026, 5, 5)
-            localDaySignal.refresh()
-
-            val updated = awaitMatching { it[mayFifth]?.rows?.singleOrNull()?.task?.id == "countdown_daily" }
-            assertTrue(updated.getValue(mayFifth).isToday)
+            val updated = awaitMatching { it.taskDayKeys == setOf(mayFifth) }
+            val nextDay = updated.calendarDaysByDay.getValue(mayFifth)
+            assertTrue(nextDay.isToday)
+            assertEquals("countdown_daily", nextDay.rows.single().task.id)
             cancelAndIgnoreRemainingEvents()
         }
     }

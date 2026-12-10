@@ -44,27 +44,6 @@ class ServerMigrationCoordinator(
         }
     }
 
-    suspend fun hasProvenRemoteIdentity(inventory: PocketBaseServerInventory): Boolean = withContext(ioDispatcher) {
-        val remoteIdsByLocalId = inventory.recordsByCollection.values
-            .flatten()
-            .mapNotNull { row ->
-                val localId = row["localId"]?.toString()?.trim('"')
-                val remoteId = row["id"]?.toString()?.trim('"')
-                if (localId.isNullOrBlank() || remoteId.isNullOrBlank()) null else localId to remoteId
-            }
-            .toMap()
-        database.categoryDao().getAllCategoriesOnce().any { remoteIdsByLocalId[it.id] == it.pbId } ||
-            database.tagDao().getAllTagsOnce().any { remoteIdsByLocalId[it.id] == it.pbId } ||
-            database.taskDao().getAllTasksOnce().any { remoteIdsByLocalId[it.id] == it.pbId } ||
-            database.attachmentDao().getAllOnce().any { remoteIdsByLocalId[it.id] == it.pbId } ||
-            database.noteDao().getAllNotesOnce().any { remoteIdsByLocalId[it.id] == it.pbId } ||
-            database.countdownDao().getAllCountdownsOnce().any { remoteIdsByLocalId[it.id] == it.pbId } ||
-            database.taskCompletionDao().getAllTaskCompletionsOnce().any { remoteIdsByLocalId[it.id] == it.pbId } ||
-            database.tagDao().getAllTaskTagsOnce().any { taskTag ->
-                remoteIdsByLocalId["${taskTag.taskId}:${taskTag.tagId}"] == taskTag.pbId
-            }
-    }
-
     /** Retains all content/files while resetting every sync acknowledgement in one Room transaction. */
     suspend fun resetForAuthoritativeSeed(
         binding: CacheBinding,

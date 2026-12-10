@@ -7,17 +7,19 @@ import com.udnahc.opentasks.data.notification.NotificationPermissionChecker
 
 class CheckNotificationPermissionUseCase(
     private val notificationPermissionChecker: NotificationPermissionChecker,
+    val capability: NotificationCapability = notificationPermissionChecker.capability,
+    private val isGranted: suspend () -> Boolean = notificationPermissionChecker::isGranted,
+    openSettings: suspend () -> ExternalLaunchResult = notificationPermissionChecker::openSettings,
 ) {
-    val capability: NotificationCapability = notificationPermissionChecker.capability
+    private val launchSettings = openSettings
 
-    suspend operator fun invoke(): Boolean =
-        notificationPermissionChecker.isGranted()
+    suspend operator fun invoke(): Boolean = isGranted()
 
     suspend fun exactReminderStatus(): ExactReminderPermissionStatus =
         notificationPermissionChecker.exactReminderStatus()
 
-    fun openSettings(): ExternalLaunchResult = notificationPermissionChecker.openSettings()
+    suspend fun openSettings(): ExternalLaunchResult = launchSettings()
 
-    fun openExactReminderSettings(): ExternalLaunchResult =
+    suspend fun openExactReminderSettings(): ExternalLaunchResult =
         notificationPermissionChecker.openExactReminderSettings()
 }

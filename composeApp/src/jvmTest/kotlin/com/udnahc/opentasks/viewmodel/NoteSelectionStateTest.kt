@@ -1,5 +1,13 @@
 package com.udnahc.opentasks.viewmodel
 
+import kotlinx.coroutines.flow.first
+import com.udnahc.opentasks.data.model.TaskStatus
+import com.udnahc.opentasks.data.model.RecurrenceType
+import com.udnahc.opentasks.testutil.testTask
+import com.udnahc.opentasks.domain.action.task.ToggleTaskCompleteAction
+import com.udnahc.opentasks.domain.action.task.ScheduleTaskRemindersAction
+import com.udnahc.opentasks.data.notification.NotificationScheduler
+import com.udnahc.opentasks.testutil.FakeTaskRepository
 import app.cash.turbine.test
 import com.udnahc.opentasks.data.model.Note
 import com.udnahc.opentasks.data.repository.CommittedMutation
@@ -141,11 +149,59 @@ class NoteSelectionStateTest : MainDispatcherRule() {
         }
     }
 
-    private fun viewModel(repository: NoteRepository) = NoteViewModel(
-        observeAllNotes = ObserveAllNotesUseCase(repository),
-        observeNoteById = ObserveNoteByIdUseCase(repository),
-        addNoteAction = AddNoteAction(repository),
-        updateNoteAction = UpdateNoteAction(repository),
-        deleteNoteAction = DeleteNoteAction(repository),
-    )
+    @Test
+    fun linkedTaskCompletionUsesNotesChoiceAndFailureState() = runTest(dispatcher) {
+        val single = testTask(id = "single").copy(sourceNoteId = "note")
+        val recurring = single.copy(id = "recurring", recurrenceType = RecurrenceType.DAILY, deadline = 100L)
+        val tasks = FakeTaskRepository(listOf(single, recurring))
+        val notes = viewModel(FakeNoteRepository(), tasks)
+
+        notes.toggleLinkedTaskComplete(single)
+        tasks.getAllTasks().first { rows -> rows.any { it.id == single.id && it.status == TaskStatus.DONE } }
+
+        notes.toggleLinkedTaskComplete(recurring)
+        assertEquals(recurring.id, notes.taskPendingSeriesChoice.value?.taskId)
+        notes.dismissLinkedTaskSeriesChoice()
+        assertNull(notes.taskPendingSeriesChoice.value)
+        notes.toggleLinkedTaskComplete(recurring)
+        notes.completeLinkedTaskOccurrence()
+        val advanced = tasks.getAllTasks().first { rows ->
+            rows.any { it.id == recurring.id && it.deadline != recurring.deadline }
+        }.single { it.id == recurring.id }
+        assertEquals(TaskStatus.TODO, advanced.status)
+        notes.taskPendingSeriesChoice.first { it == null }
+
+        notes.toggleLinkedTaskComplete(single.copy(id = "missing"))
+        val failure = assertNotNull(notes.taskMutationFailureEvent.first { it != null })
+        assertEquals(TaskMutationFailureReason.OPERATION_FAILED, failure.reason)
+        assertTrue(notes.consumeTaskMutationFailureEvent(failure))
+        assertNull(notes.taskMutationFailureEvent.value)
+    }
+
+    @Test
+    fun completingLinkedSeriesFinishesTheRecurringTask() = runTest(dispatcher) {
+        val recurring = testTask(id = "daily", recurrenceType = RecurrenceType.DAILY, deadline = 100L)
+            .copy(sourceNoteId = "note")
+        val tasks = FakeTaskRepository(listOf(recurring))
+        val notes = viewModel(FakeNoteRepository(), tasks)
+        notes.toggleLinkedTaskComplete(recurring)
+        notes.completeLinkedTaskSeries()
+        val finished = tasks.getAllTasks().first { it.single().status == TaskStatus.DONE }.single()
+        assertEquals(RecurrenceType.NONE, finished.recurrenceType)
+        notes.taskPendingSeriesChoice.first { it == null }
+    }
+
+    private fun viewModel(
+        repository: NoteRepository,
+        tasks: FakeTaskRepository = FakeTaskRepository(),
+    ): NoteViewModel {
+        return NoteViewModel(
+            toggleTaskCompleteAction = ToggleTaskCompleteAction(tasks, ScheduleTaskRemindersAction(NotificationScheduler(), tasks)),
+            observeAllNotes = ObserveAllNotesUseCase(repository),
+            observeNoteById = ObserveNoteByIdUseCase(repository),
+            addNoteAction = AddNoteAction(repository),
+            updateNoteAction = UpdateNoteAction(repository),
+            deleteNoteAction = DeleteNoteAction(repository),
+        )
+    }
 }

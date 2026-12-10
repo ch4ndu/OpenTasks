@@ -12,6 +12,7 @@ import com.udnahc.opentasks.data.model.TaskStatus
 import com.udnahc.opentasks.data.repository.CategoryRepository
 import com.udnahc.opentasks.data.repository.TaskRepository
 import com.udnahc.opentasks.domain.action.reminder.RebuildReminderQueueAction
+import kotlin.coroutines.cancellation.CancellationException
 import org.lighthousegames.logging.logging
 
 private val log = logging("ImportCsvTasksAction")
@@ -79,9 +80,22 @@ class ImportCsvTasksAction(
                 importedCount++
             }
 
-            rebuildReminderQueueAction?.afterRecordChange {
-                importedTaskIds.forEach { scheduleTaskRemindersAction(it) }
-            } ?: importedTaskIds.forEach { scheduleTaskRemindersAction(it) }
+            val scheduleImported: suspend () -> Unit = {
+                for (id in importedTaskIds) {
+                    try {
+                        scheduleTaskRemindersAction(id)
+                    } catch (error: CancellationException) {
+                        throw error
+                    } catch (error: Exception) {
+                        log.w(error) { "Reminder scheduling failed after import" }
+                    }
+                }
+            }
+            if (rebuildReminderQueueAction != null) {
+                rebuildReminderQueueAction.afterRecordChangeResult(scheduleImported)
+            } else {
+                scheduleImported()
+            }
             log.d { "Imported $importedCount CSV tasks" }
             importedCount
         }

@@ -4,6 +4,9 @@ import com.udnahc.opentasks.data.calendar.IcsParser
 import com.udnahc.opentasks.data.extensions.computeDeadlineUtcMillis
 import com.udnahc.opentasks.data.extensions.utcToLocal
 import com.udnahc.opentasks.data.notification.NotificationScheduler
+import com.udnahc.opentasks.domain.action.countdown.ScheduleCountdownRemindersAction
+import com.udnahc.opentasks.domain.action.reminder.RebuildReminderQueueAction
+import com.udnahc.opentasks.testutil.FakeCountdownRepository
 import com.udnahc.opentasks.domain.action.tag.AddTagAction
 import com.udnahc.opentasks.testutil.FakeCategoryRepository
 import com.udnahc.opentasks.testutil.FakeTagRepository
@@ -17,6 +20,27 @@ import kotlin.test.assertTrue
 import kotlin.test.assertNull
 
 class ImportCalendarEventsActionTest {
+    @Test
+    fun committedImportReturnsCountWhenReminderReadFails() = runTest {
+        val repository = FakeTaskRepository().apply { getTaskByIdUtcError = IllegalStateException("reminder read failed") }
+        val tags = FakeTagRepository()
+        val scheduler = NotificationScheduler()
+        val scheduleTask = ScheduleTaskRemindersAction(scheduler, repository)
+        val countdowns = FakeCountdownRepository()
+        val rebuild = RebuildReminderQueueAction(
+            repository, countdowns, scheduleTask, ScheduleCountdownRemindersAction(scheduler, countdowns), scheduler,
+            pendingQueueLimit = { null },
+        )
+        val action = ImportCalendarEventsAction(
+            repository, FakeCategoryRepository(), tags, AddTagAction(tags), scheduleTask, rebuild,
+        )
+        val events = listOf("first", "second").map { testCalendarEvent(externalId = it, calendarName = "") }
+        val count = action(events)
+        assertEquals(2, repository.getTaskByIdUtcCalls)
+        assertEquals(2, repository.inserted.size)
+        assertEquals(2, count)
+    }
+
     @Test
     fun allDayImportNormalizesTaskEndWithoutChangingNoUidReimportIdentity() = runTest {
         val event = IcsParser.parse(

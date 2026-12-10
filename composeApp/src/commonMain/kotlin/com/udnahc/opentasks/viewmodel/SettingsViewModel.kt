@@ -12,7 +12,6 @@ import com.udnahc.opentasks.data.model.ThemeMode
 import com.udnahc.opentasks.data.notification.ExactReminderPermissionStatus
 import com.udnahc.opentasks.data.notification.NotificationCapability
 import com.udnahc.opentasks.data.sync.SyncOutcome
-import com.udnahc.opentasks.domain.action.settings.ClearLocalDataAction
 import com.udnahc.opentasks.domain.action.settings.SaveTextSizePreferenceAction
 import com.udnahc.opentasks.domain.action.settings.SaveThemePreferenceAction
 import com.udnahc.opentasks.domain.action.settings.TriggerSyncAction
@@ -51,7 +50,6 @@ sealed class ExportResult {
     data object Error : ExportResult()
 }
 
-enum class ClearLocalDataStatus { IDLE, CLEARING, ERROR }
 
 enum class SettingsLaunchTarget {
     NOTIFICATION_SETTINGS,
@@ -71,7 +69,6 @@ class SettingsViewModel(
     private val saveUiExperienceAction: SaveUiExperienceAction,
     private val saveThemePreferenceAction: SaveThemePreferenceAction,
     private val saveTextSizePreferenceAction: SaveTextSizePreferenceAction,
-    private val clearLocalDataAction: ClearLocalDataAction,
     private val checkNotificationPermission: CheckNotificationPermissionUseCase,
     private val checkCalendarPermission: CheckCalendarPermissionUseCase,
     private val generateCsvExport: GenerateCsvExportUseCase,
@@ -116,13 +113,9 @@ class SettingsViewModel(
     private var exportPreparationJob: Job? = null
     private var exportGeneration = 0L
 
-    private val _clearLocalDataStatus = MutableStateFlow(ClearLocalDataStatus.IDLE)
-    val clearLocalDataStatus: StateFlow<ClearLocalDataStatus> =
-        _clearLocalDataStatus.asStateFlow()
-
     fun triggerSync() {
         log.d { "Manual sync triggered" }
-        viewModelScope.launch(Dispatchers.IO) {
+        viewModelScope.launch(ioDispatcher) {
             try {
                 triggerSyncAction.syncNow()
             } catch (e: CancellationException) {
@@ -134,23 +127,37 @@ class SettingsViewModel(
     }
 
     fun saveUiExperience(experience: UiExperience) {
-        viewModelScope.launch(Dispatchers.IO) { saveUiExperienceAction(experience) }
+        launchSettingsOperation { saveUiExperienceAction(experience) }
     }
 
     fun saveThemePreference(mode: ThemeMode) {
-        viewModelScope.launch(Dispatchers.IO) { saveThemePreferenceAction(mode) }
+        launchSettingsOperation { saveThemePreferenceAction(mode) }
     }
 
     fun saveTextSizePreference(preference: TextSizePreference) {
-        viewModelScope.launch(Dispatchers.IO) { saveTextSizePreferenceAction(preference) }
+        launchSettingsOperation { saveTextSizePreferenceAction(preference) }
+    }
+
+    private fun launchSettingsOperation(block: suspend () -> Unit) {
+        viewModelScope.launch(ioDispatcher) {
+            try {
+                block()
+            } catch (error: CancellationException) {
+                throw error
+            } catch (error: Exception) {
+                log.e(error) { "Settings operation failed" }
+            }
+        }
     }
 
     fun openNotificationSettings() {
         if (notificationCapability != NotificationCapability.SUPPORTED || _notificationGranted.value) return
-        publishSettingsLaunchResult(
-            target = SettingsLaunchTarget.NOTIFICATION_SETTINGS,
-            result = checkNotificationPermission.openSettings(),
-        )
+        viewModelScope.launch {
+            publishSettingsLaunchResult(
+                target = SettingsLaunchTarget.NOTIFICATION_SETTINGS,
+                result = checkNotificationPermission.openSettings(),
+            )
+        }
     }
 
     fun openExactReminderSettings() {
@@ -158,17 +165,19 @@ class SettingsViewModel(
             notificationCapability != NotificationCapability.SUPPORTED ||
             _exactReminderStatus.value != ExactReminderPermissionStatus.NOT_GRANTED
         ) return
-        publishSettingsLaunchResult(
-            target = SettingsLaunchTarget.EXACT_REMINDER_SETTINGS,
-            result = checkNotificationPermission.openExactReminderSettings(),
-        )
+        viewModelScope.launch {
+            publishSettingsLaunchResult(
+                target = SettingsLaunchTarget.EXACT_REMINDER_SETTINGS,
+                result = checkNotificationPermission.openExactReminderSettings(),
+            )
+        }
     }
 
     fun consumeSettingsLaunchFailure(event: SettingsLaunchFailureEvent): Boolean =
         _settingsLaunchFailure.compareAndSet(expect = event, update = null)
 
     fun recheckPermissions() {
-        viewModelScope.launch(Dispatchers.IO) {
+        launchSettingsOperation {
             if (notificationCapability == NotificationCapability.SUPPORTED) {
                 _notificationGranted.value = checkNotificationPermission()
                 _exactReminderStatus.value = checkNotificationPermission.exactReminderStatus()
@@ -246,29 +255,6 @@ class SettingsViewModel(
     private fun resetExportPreparation() {
         pendingExportCount = 0
         _exportInProgress.value = false
-    }
-
-    fun clearLocalData() {
-        viewModelScope.launch(Dispatchers.IO) {
-            _clearLocalDataStatus.value = ClearLocalDataStatus.CLEARING
-            try {
-                clearLocalDataAction()
-                _clearLocalDataStatus.value = ClearLocalDataStatus.IDLE
-            } catch (e: CancellationException) {
-                throw e
-            } catch (_: Exception) {
-                log.e { "Clear local data failed" }
-                _clearLocalDataStatus.value = ClearLocalDataStatus.ERROR
-            } finally {
-                if (_clearLocalDataStatus.value == ClearLocalDataStatus.CLEARING) {
-                    _clearLocalDataStatus.value = ClearLocalDataStatus.IDLE
-                }
-            }
-        }
-    }
-
-    fun clearLocalDataErrorShown() {
-        _clearLocalDataStatus.value = ClearLocalDataStatus.IDLE
     }
 
     private fun publishSettingsLaunchResult(

@@ -20,6 +20,7 @@ import kotlin.test.BeforeTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
+import kotlin.test.assertTrue
 import kotlin.test.assertNull
 
 class AccountStateStoreTest {
@@ -155,6 +156,16 @@ class AccountStateStoreTest {
 
         store.writeTransition(replacement.copy(phase = AccountTransitionPhase.PREPARED))
         assertFailsWith<SecureTokenStoreException> { store.readTransition() }
+    }
+
+    @Test
+    fun malformedBoundaryDoesNotExposeDecoderCause() = runTest {
+        database.appSettingsDao().setValue(AppSettings(RoomAccountStateStore.CACHE_BINDING_KEY, "{invalid"))
+        val error = assertFailsWith<SecureTokenStoreException> { RoomAccountStateStore(database).readCacheBinding() }
+        assertEquals("Stored account boundary state is invalid", error.message)
+        assertTrue(generateSequence(error.cause) { it.cause }.all {
+            it is SecureTokenStoreException && it.message == "Stored account boundary state is invalid"
+        })
     }
 
     private fun binding() = CacheBinding(

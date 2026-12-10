@@ -1,5 +1,6 @@
 package com.udnahc.opentasks.ui.screens
 
+import androidx.compose.ui.window.DialogProperties
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -64,7 +65,6 @@ import com.udnahc.opentasks.ui.theme.PrimaryBlue
 import com.udnahc.opentasks.ui.util.rememberCalendarPermissionLauncher
 import com.udnahc.opentasks.ui.util.rememberFileExportLauncher
 import com.udnahc.opentasks.ui.util.rememberNotificationPermissionLauncher
-import com.udnahc.opentasks.viewmodel.ClearLocalDataStatus
 import com.udnahc.opentasks.viewmodel.AccountOperation
 import com.udnahc.opentasks.viewmodel.AccountUiError
 import com.udnahc.opentasks.viewmodel.ExportResult
@@ -90,7 +90,6 @@ import opentasks.composeapp.generated.resources.back
 import opentasks.composeapp.generated.resources.calendar_access
 import opentasks.composeapp.generated.resources.cancel
 import opentasks.composeapp.generated.resources.checking_connection
-import opentasks.composeapp.generated.resources.clear_local_data_error
 import opentasks.composeapp.generated.resources.clear_local_data
 import opentasks.composeapp.generated.resources.clear_local_data_description
 import opentasks.composeapp.generated.resources.clear_local_data_confirm_title
@@ -177,7 +176,7 @@ fun SettingsScreen(
     onSwitchAccount: (email: String, password: String) -> Unit = { _, _ -> },
     onClearAccountError: () -> Unit = {},
     onLogout: () -> Unit = {},
-    onClearLocalData: (() -> Unit)? = null,
+    onClearLocalData: () -> Unit,
     replacementPreview: LocalServerReplacementPreview? = null,
     onPrepareReplacement: (endpoint: String, email: String, password: String) -> Unit = { _, _, _ -> },
     onConfirmReplacement: () -> Unit = {},
@@ -197,7 +196,6 @@ fun SettingsScreen(
 
     val exportResult by viewModel.exportResult.collectAsState()
     val exportInProgress by viewModel.exportInProgress.collectAsState()
-    val clearLocalDataStatus by viewModel.clearLocalDataStatus.collectAsState()
 
     val requestNotification = rememberNotificationPermissionLauncher {
         viewModel.recheckPermissions()
@@ -229,7 +227,6 @@ fun SettingsScreen(
         settingsLaunchFailure = settingsLaunchFailure,
         exportResult = exportResult,
         exportInProgress = exportInProgress || exportFile.isBusy,
-        clearLocalDataStatus = clearLocalDataStatus,
         currentAccount = currentAccount,
         isLocalOnly = isLocalOnly,
         accountOperation = accountOperation,
@@ -262,8 +259,7 @@ fun SettingsScreen(
             viewModel.prepareIcsExport(exportFile)
         },
         onClearExportResult = { viewModel.clearExportResult() },
-        onClearLocalDataErrorShown = { viewModel.clearLocalDataErrorShown() },
-        onClearLocalData = onClearLocalData ?: viewModel::clearLocalData,
+        onClearLocalData = onClearLocalData,
         onSwitchAccount = onSwitchAccount,
         onClearAccountError = onClearAccountError,
         onLogout = onLogout,
@@ -291,7 +287,6 @@ internal fun SettingsContent(
     settingsLaunchFailure: SettingsLaunchFailureEvent? = null,
     exportResult: ExportResult = ExportResult.Idle,
     exportInProgress: Boolean = false,
-    clearLocalDataStatus: ClearLocalDataStatus = ClearLocalDataStatus.IDLE,
     currentAccount: AuthenticatedAccount? = null,
     isLocalOnly: Boolean = false,
     accountOperation: AccountOperation? = null,
@@ -311,7 +306,6 @@ internal fun SettingsContent(
     onExportCsv: () -> Unit = {},
     onExportIcs: () -> Unit = {},
     onClearExportResult: () -> Unit = {},
-    onClearLocalDataErrorShown: () -> Unit = {},
     onClearLocalData: () -> Unit = {},
     onSwitchAccount: (email: String, password: String) -> Unit = { _, _ -> },
     onClearAccountError: () -> Unit = {},
@@ -363,13 +357,6 @@ internal fun SettingsContent(
 
             ExportResult.Idle -> { /* no-op */
             }
-        }
-    }
-
-    LaunchedEffect(clearLocalDataStatus) {
-        if (clearLocalDataStatus == ClearLocalDataStatus.ERROR) {
-            snackbarHostState.showSnackbar(getString(Res.string.clear_local_data_error))
-            onClearLocalDataErrorShown()
         }
     }
 
@@ -1008,7 +995,8 @@ private fun AccountSwitchDialog(
     }
 
     AlertDialog(
-        onDismissRequest = onDismiss,
+        onDismissRequest = { if (!isBusy) onDismiss() },
+        properties = DialogProperties(dismissOnBackPress = !isBusy, dismissOnClickOutside = !isBusy),
         title = { Text(stringResource(Res.string.account_switch)) },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(OpenTasksTheme.dimens.spacerLarge)) {

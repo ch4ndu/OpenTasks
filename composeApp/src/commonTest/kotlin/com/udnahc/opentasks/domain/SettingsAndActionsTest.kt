@@ -18,7 +18,6 @@ import com.udnahc.opentasks.domain.action.settings.SaveTaskSortOptionAction
 import com.udnahc.opentasks.domain.action.settings.SaveTextSizePreferenceAction
 import com.udnahc.opentasks.domain.action.settings.SaveThemePreferenceAction
 import com.udnahc.opentasks.domain.action.tag.AddTagAction
-import com.udnahc.opentasks.domain.action.tag.TagTaskAction
 import com.udnahc.opentasks.domain.action.task.ToggleTaskStarredAction
 import com.udnahc.opentasks.domain.usecase.settings.ObserveCalendarListDisplayModePreferenceUseCase
 import com.udnahc.opentasks.domain.usecase.settings.ObserveCalendarViewPreferenceUseCase
@@ -104,10 +103,8 @@ class SettingsAndActionsTest {
         assertTrue(noteRepository.deleted.last().isDeleted)
 
         val tagRepository = FakeTagRepository()
-        val tagId = AddTagAction(tagRepository)("Focus", "#00ff00")
-        TagTaskAction(tagRepository)("task-1", tagId)
+        AddTagAction(tagRepository)("Focus", "#00ff00")
         assertEquals("Focus", tagRepository.insertedTags.single().name)
-        assertEquals("task-1", tagRepository.insertedTaskTags.single().taskId)
     }
 
     @Test

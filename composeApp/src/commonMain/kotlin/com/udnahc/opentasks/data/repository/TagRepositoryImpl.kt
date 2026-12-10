@@ -50,19 +50,6 @@ class TagRepositoryImpl(
         result
     }
 
-    override suspend fun deleteTag(tag: Tag) = mutationGate.withExclusive {
-        withContext(ioDispatcher) {
-            tagDao.update(
-                tag.withUtcTimestamps().copy(
-                    isDeleted = true,
-                    isSynced = false,
-                    updatedAt = localToUtc(localNow()),
-                )
-            )
-        }
-        syncTrigger.triggerSync()
-    }
-
     override suspend fun insertTaskTag(taskTag: TaskTag) = mutationGate.withExclusive {
         val now = localNow()
         val stamped = taskTag.copy(

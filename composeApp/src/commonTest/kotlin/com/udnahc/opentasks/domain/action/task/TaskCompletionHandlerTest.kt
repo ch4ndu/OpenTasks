@@ -127,6 +127,20 @@ class TaskCompletionHandlerTest {
         assertEquals(TaskCompletionChoice("second", 2_000L), handler.taskPendingSeriesChoice.value)
     }
 
+    @Test
+    fun missingTaskAndChangedDeadlineClearConfirmedSeriesChoice() = runTest {
+        val repository = FakeTaskRepository(listOf(testTask(id = "changed", deadline = 2_000L)))
+        var pendingAction: (suspend () -> Unit)? = null
+        val handler = handler(repository, { _, _, action -> pendingAction = action }, this)
+        for (id in listOf("missing", "changed")) {
+            handler.requestSeriesChoice(id, 1_000L)
+            assertEquals(TaskCompletionChoice(id, 1_000L), handler.taskPendingSeriesChoice.value)
+            handler.completeOccurrence()
+            checkNotNull(pendingAction).invoke()
+            assertEquals(null, handler.taskPendingSeriesChoice.value)
+        }
+    }
+
     private fun handler(
         repository: FakeTaskRepository,
         launcher: TaskMutationLauncher,

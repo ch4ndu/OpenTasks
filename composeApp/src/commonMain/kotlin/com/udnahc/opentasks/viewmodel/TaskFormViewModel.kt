@@ -148,10 +148,6 @@ class TaskFormViewModel(
             TaskFormDestinationState.Loading,
         )
 
-    val editTask: StateFlow<Task?> = destinationState
-        .map { state -> (state as? TaskFormDestinationState.Ready)?.task }
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), null)
-
     @OptIn(ExperimentalCoroutinesApi::class)
     val editTaskImages = _taskId
         .flatMapLatest { id ->

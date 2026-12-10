@@ -116,20 +116,28 @@ internal fun TimelineTaskRow(
             }
             // Circle
             val isCountdownItem = task.isCountdownItem
+            val isCompleted = task.status == TaskStatus.DONE
+            val completionControl = if (isCountdownItem) Modifier else {
+                val completionDescription = stringResource(
+                    if (isCompleted) Res.string.task_mark_incomplete else Res.string.task_mark_complete
+                )
+                Modifier.toggleable(value = isCompleted, role = Role.Checkbox, onValueChange = { onToggleComplete() })
+                    .semantics { contentDescription = completionDescription }
+            }
             Icon(
                 painter = painterResource(
-                    if (!isCountdownItem && task.status == TaskStatus.DONE) Res.drawable.ic_check_box
+                    if (!isCountdownItem && isCompleted) Res.drawable.ic_check_box
                     else Res.drawable.ic_check_box_outline
                 ),
                 contentDescription = null,
-                tint = if (!isCountdownItem && task.status == TaskStatus.DONE) MaterialTheme.colorScheme.onSurfaceVariant.copy(
+                tint = if (!isCountdownItem && isCompleted) MaterialTheme.colorScheme.onSurfaceVariant.copy(
                     alpha = 0.4f
                 )
                 else priorityColor(task.priority),
                 modifier = Modifier
                     .size(dimens.calendarTimelineMarkerSize)
                     .offset(y = dimens.calendarTimelineDividerHeight)
-                    .let { if (!isCountdownItem) it.clickable { onToggleComplete() } else it },
+                    .then(completionControl),
             )
             // Vertical line — bottom half
             if (!isLast) {

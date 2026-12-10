@@ -1,5 +1,6 @@
 package com.udnahc.opentasks.domain.time
 
+import com.udnahc.opentasks.data.extensions.MILLIS_PER_HOUR
 import android.content.Context
 import android.text.format.DateFormat
 import java.text.SimpleDateFormat
@@ -38,7 +39,7 @@ actual class LocalizedDateTimeFormatter actual constructor() : DateTimeTextForma
 
     override fun formatHour(hour: Int): String =
         format(
-            localMillis = (((hour % 24) + 24) % 24) * 60L * 60L * 1000L,
+            localMillis = (((hour % 24) + 24) % 24) * MILLIS_PER_HOUR,
             skeleton = if (uses24HourTime) "H" else "ha",
         )
 

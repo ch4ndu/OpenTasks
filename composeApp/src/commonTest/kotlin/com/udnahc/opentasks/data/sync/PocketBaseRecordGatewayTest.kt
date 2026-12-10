@@ -6,6 +6,8 @@ import com.udnahc.opentasks.data.auth.CacheBinding
 import io.ktor.client.HttpClient
 import io.ktor.client.engine.mock.MockEngine
 import io.ktor.client.engine.mock.respond
+import io.ktor.client.engine.mock.toByteArray
+import io.ktor.client.request.get
 import io.ktor.http.ContentType
 import io.ktor.http.HttpHeaders
 import io.ktor.http.HttpStatusCode
@@ -13,12 +15,19 @@ import io.ktor.http.HttpMethod
 import io.ktor.client.request.forms.MultiPartFormDataContent
 import io.ktor.http.content.TextContent
 import io.ktor.http.headersOf
+import io.ktor.utils.io.ByteChannel
+import io.ktor.utils.io.writeFully
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import kotlin.coroutines.cancellation.CancellationException
 import kotlin.test.Test
+import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertNotEquals
@@ -181,7 +190,7 @@ class PocketBaseRecordGatewayTest {
         val exactBytes = ByteArray(AttachmentFilePolicy.MAX_UPLOAD_BYTES.toInt()) { 7 }
         val exactGateway = protectedDownloadGateway(exactBytes)
 
-        assertEquals(exactBytes.toList(), exactGateway.downloadProtectedFile("attachment", "image.jpg").body?.toList())
+        assertContentEquals(exactBytes, exactGateway.downloadProtectedFile("attachment", "image.jpg").body)
 
         val oversizedGateway = protectedDownloadGateway(
             ByteArray(AttachmentFilePolicy.MAX_UPLOAD_BYTES.toInt() + 1) { 7 },
@@ -347,6 +356,7 @@ class PocketBaseRecordGatewayTest {
             HttpClient(MockEngine { request ->
                 assertEquals(HttpMethod.Post, request.method)
                 assertTrue(request.body is MultiPartFormDataContent)
+                assertTrue("filename=\"image.jpg\"" in request.body.toByteArray().decodeToString())
                 respond(
                     content = """{"id":"remote-id","file":"stored.jpg"}""",
                     status = HttpStatusCode.OK,
@@ -362,7 +372,7 @@ class PocketBaseRecordGatewayTest {
                 put("localUpdatedAt", 3)
                 put("isDeleted", false)
             },
-            "image.jpg",
+            "im\r\na\"ge.jpg",
             byteArrayOf(1, 2, 3),
         )
 
@@ -489,6 +499,43 @@ class PocketBaseRecordGatewayTest {
                     put("account", "account-a")
                 },
             )
+        }
+    }
+
+    @Test
+    fun gatewayRejectsOversizedErrorBodyBeforeEndOfStream() = runTest {
+        withContext(Dispatchers.Default) {
+            val channel = ByteChannel()
+            val client = HttpClient(MockEngine { respond(channel, HttpStatusCode.BadRequest) })
+            try {
+                val gateway = PocketBaseRecordGateway(client, "https://example.test")
+                withTimeout(5_000L) {
+                    val rejected = async {
+                        assertFailsWith<PocketBaseConnectionException> { gateway.getRecord("tasks", "task") }
+                    }
+                    channel.writeFully(ByteArray(POCKETBASE_SMALL_BODY_MAX_BYTES + 1))
+                    channel.flush()
+                    assertEquals("PocketBase response body exceeded its byte limit", rejected.await().message)
+                }
+            } finally {
+                channel.cancel(null)
+                client.close()
+            }
+        }
+    }
+
+    @Test
+    fun utf8BodyEnforcesByteLimitAcrossChunks() = runTest {
+        val exact = "é".repeat(4097)
+        val limit = exact.encodeToByteArray().size
+        val client = HttpClient(MockEngine { respond(exact) })
+        try {
+            assertEquals(exact, readPocketBaseUtf8Body(client.get("https://example.test"), limit))
+            assertFailsWith<PocketBaseConnectionException> {
+                readPocketBaseUtf8Body(client.get("https://example.test"), limit - 1)
+            }
+        } finally {
+            client.close()
         }
     }
 

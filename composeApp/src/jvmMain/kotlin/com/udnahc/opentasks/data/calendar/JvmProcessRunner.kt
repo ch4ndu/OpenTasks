@@ -138,13 +138,11 @@ internal class JvmProcessRunner(
     ) {
         withContext(Dispatchers.IO + NonCancellable) {
             try {
-                process.destroy()
+                // Process.destroy() also closes stdout while the reader may still be blocked in read().
+                process.toHandle().destroy()
             } catch (_: Exception) {
                 // Cleanup continues through stream closure and forcible destroy.
             }
-            closeStreams(process)
-            outputReader?.cancelAndJoin()
-
             if (!waitForExit(process) && process.isAlive) {
                 try {
                     process.destroyForcibly()
@@ -154,6 +152,7 @@ internal class JvmProcessRunner(
                 waitForExit(process)
             }
             closeStreams(process)
+            outputReader?.cancelAndJoin()
         }
     }
 

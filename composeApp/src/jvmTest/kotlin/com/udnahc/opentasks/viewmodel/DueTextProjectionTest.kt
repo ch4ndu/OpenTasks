@@ -1,5 +1,10 @@
 package com.udnahc.opentasks.viewmodel
 
+import com.udnahc.opentasks.testutil.FakeCountdownRepository
+import com.udnahc.opentasks.domain.usecase.countdown.ObserveAllCountdownsUseCase
+import com.udnahc.opentasks.data.model.SmartListVisibility
+import com.udnahc.opentasks.testutil.testCountdown
+import com.udnahc.opentasks.domain.usecase.task.ObserveShortlistUseCase
 import app.cash.turbine.ReceiveTurbine
 import app.cash.turbine.test
 import com.udnahc.opentasks.data.auth.*
@@ -197,6 +202,75 @@ class DueTextProjectionTest : MainDispatcherRule() {
             context.set("second")
             signal.refresh()
             awaitMatching { it.rows.singleOrNull()?.dateText == "second · second" }
+            cancelAndIgnoreRemainingEvents()
+        }
+    }
+
+    @Test
+    fun shortlistSharesReadsAndFormattedLabelsAcrossBothProjections() = runTest(dispatcher) {
+        val shortlisted = task.copy(isShortlisted = true)
+        val candidate = task.copy(id = "candidate", priority = TaskPriority.MEDIUM)
+        val tasks = FakeTaskRepository(listOf(shortlisted, candidate))
+        val signal = daySignal()
+        val formatter = CountingDueTextProvider()
+        val viewModel = ShortlistViewModel(
+            ObserveShortlistUseCase(tasks, signal),
+            ObserveAllCategoriesUseCase(FakeCategoryRepository()),
+            ObserveTaskSortOptionUseCase(FakeAppSettingsRepository()),
+            ToggleTaskCompleteAction(tasks, ScheduleTaskRemindersAction(NotificationScheduler(), tasks)),
+            SetTaskShortlistedAction(tasks),
+            signal,
+            formatter,
+        )
+        viewModel.uiState.test {
+            val selected = this
+            awaitMatching { it.toTackle.singleOrNull()?.metaText == "first:100" }
+            assertEquals(1, formatter.matrixCalls.get())
+            viewModel.chooserState.test {
+                awaitMatching { it.allTasks.singleOrNull()?.metaText == "first:100" }
+                assertEquals(1, tasks.allTasksSubscriptionCount)
+                assertEquals(2, formatter.matrixCalls.get())
+
+                tasks.replaceTasks(listOf(shortlisted, candidate.copy(title = "renamed")))
+                awaitMatching { it.allTasks.singleOrNull()?.task?.title == "renamed" }
+                assertEquals(2, formatter.matrixCalls.get())
+                formatter.context.set("second")
+                signal.refresh()
+                selected.awaitMatching { it.toTackle.singleOrNull()?.metaText == "second:100" }
+                awaitMatching { it.suggestions.singleOrNull()?.rows?.singleOrNull()?.metaText == "second:100" }
+                assertEquals(4, formatter.matrixCalls.get())
+
+                tasks.replaceTasks(listOf(shortlisted, candidate.copy(deadline = 200L)))
+                awaitMatching { it.allTasks.singleOrNull()?.metaText == "second:200" }
+                assertEquals(5, formatter.matrixCalls.get())
+                tasks.replaceTasks(listOf(shortlisted))
+                awaitMatching { it.allTasks.isEmpty() }
+                tasks.replaceTasks(listOf(shortlisted, candidate.copy(deadline = 200L)))
+                awaitMatching { it.allTasks.singleOrNull()?.metaText == "second:200" }
+                assertEquals(6, formatter.matrixCalls.get())
+                cancelAndIgnoreRemainingEvents()
+            }
+            cancelAndIgnoreRemainingEvents()
+        }
+    }
+
+    @Test
+    fun countdownDateTextRefreshesWithoutCountdownOrDayChange() = runTest(dispatcher) {
+        val context = AtomicReference("first")
+        val formatter = object : DateTimeTextFormatter by EnglishDateTimeFormatter {
+            override val formattingContextKey: String get() = context.get()
+            override fun formatDateWithYear(localMillis: Long) = context.get()
+        }
+        val countdown = testCountdown().copy(smartListVisibility = SmartListVisibility.ALWAYS)
+        val signal = daySignal()
+        val viewModel = CountdownViewModel(
+            ObserveAllCountdownsUseCase(FakeCountdownRepository(listOf(countdown))), signal, formatter,
+        )
+        viewModel.reimaginedCountdownItems.test {
+            awaitMatching { it.singleOrNull()?.dateText == "first" }
+            context.set("second")
+            signal.refresh()
+            awaitMatching { it.singleOrNull()?.dateText == "second" }
             cancelAndIgnoreRemainingEvents()
         }
     }

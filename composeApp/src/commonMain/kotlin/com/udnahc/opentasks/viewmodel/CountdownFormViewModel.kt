@@ -131,14 +131,6 @@ class CountdownFormViewModel(
         CountdownDestinationState.Loading,
     )
 
-    val editCountdown: StateFlow<Countdown?> = rawDestinationState
-        .map { state -> (state as? RawCountdownDestinationState.Ready)?.countdown }
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), null)
-
-    val detailCountdown: StateFlow<CountdownOccurrence?> = destinationState
-        .map { state -> (state as? CountdownDestinationState.Ready)?.occurrence }
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), null)
-
     fun setCountdownId(id: String) {
         if (_countdownId.value == id) return
         retainedCountdown = null

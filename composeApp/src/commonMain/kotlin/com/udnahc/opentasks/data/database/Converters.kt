@@ -58,7 +58,7 @@ class Converters {
 
     @TypeConverter
     fun toSmartListVisibility(value: String): SmartListVisibility =
-        SmartListVisibility.entries.firstOrNull { it.name == value } ?: SmartListVisibility.ALWAYS
+        SmartListVisibility.entries.firstOrNull { it.name == value } ?: SmartListVisibility.ON_THE_DAY
 
     @TypeConverter
     fun fromTaskStatus(value: TaskStatus): String = value.name

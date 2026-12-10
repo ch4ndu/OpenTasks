@@ -1,5 +1,6 @@
 package com.udnahc.opentasks.data.notification
 
+import kotlinx.coroutines.suspendCancellableCoroutine
 import com.udnahc.opentasks.ExternalLaunchResult
 import platform.Foundation.NSURL
 import platform.UIKit.UIApplication
@@ -24,18 +25,17 @@ actual class NotificationPermissionChecker {
     actual suspend fun exactReminderStatus(): ExactReminderPermissionStatus =
         ExactReminderPermissionStatus.NOT_REQUIRED
 
-    actual fun openSettings(): ExternalLaunchResult {
+    actual suspend fun openSettings(): ExternalLaunchResult {
         val url = NSURL.URLWithString(UIApplicationOpenSettingsURLString)
             ?: return settingsLaunchFailure()
-        @Suppress("DEPRECATION")
-        return if (UIApplication.sharedApplication.openURL(url)) {
-            ExternalLaunchResult.SUCCESS
-        } else {
-            settingsLaunchFailure()
+        return suspendCancellableCoroutine { cont ->
+            UIApplication.sharedApplication.openURL(url, options = emptyMap<Any?, Any>()) { success ->
+                if (cont.isActive) cont.resume(if (success) ExternalLaunchResult.SUCCESS else settingsLaunchFailure())
+            }
         }
     }
 
-    actual fun openExactReminderSettings(): ExternalLaunchResult = ExternalLaunchResult.SUCCESS
+    actual suspend fun openExactReminderSettings(): ExternalLaunchResult = ExternalLaunchResult.SUCCESS
 }
 
 private fun settingsLaunchFailure(): ExternalLaunchResult {

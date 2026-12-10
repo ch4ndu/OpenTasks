@@ -28,6 +28,8 @@ import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.unit.IntOffset
+import kotlin.math.roundToInt
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
@@ -306,14 +308,12 @@ private fun MiniCalendarFillGrid(
 
         // Animated highlight band
         if (highlightedWeekRowIndex >= 0) {
-            val bandOffsetPx = animatedRowIndex.value * rowHeightPx
-            val bandOffsetDp = with(LocalDensity.current) { bandOffsetPx.toDp() }
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
                     .height(rowHeightDp)
                     .padding(horizontal = 1.dp)
-                    .offset(y = bandOffsetDp)
+                    .offset { IntOffset(0, (animatedRowIndex.value * rowHeightPx).roundToInt()) }
                     .background(
                         (if (isReimagined) MaterialTheme.colorScheme.primary else PrimaryBlue).copy(alpha = 0.12f),
                         RoundedCornerShape(dimens.cornerSmall),

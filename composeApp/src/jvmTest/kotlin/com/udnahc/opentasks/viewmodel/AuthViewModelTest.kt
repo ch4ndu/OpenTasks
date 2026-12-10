@@ -1,5 +1,15 @@
 package com.udnahc.opentasks.viewmodel
 
+import kotlinx.coroutines.currentCoroutineContext
+import kotlin.coroutines.ContinuationInterceptor
+import com.udnahc.opentasks.domain.usecase.auth.ObserveTokenStorageWarningUseCase
+import kotlinx.coroutines.test.TestCoroutineScheduler
+import kotlinx.coroutines.test.StandardTestDispatcher
+import kotlinx.coroutines.CoroutineDispatcher
+import com.udnahc.opentasks.data.auth.AccountTransitionPurpose
+import com.udnahc.opentasks.data.auth.AccountTransitionPhase
+import com.udnahc.opentasks.data.auth.AccountTransition
+import com.udnahc.opentasks.data.auth.AccountConnectivityException
 import com.udnahc.opentasks.data.auth.AccountRepository
 import com.udnahc.opentasks.data.auth.AccountSessionFreshness
 import com.udnahc.opentasks.data.auth.AccountSessionState
@@ -124,7 +134,43 @@ class AuthViewModelTest : MainDispatcherRule() {
         assertNull(viewModel.operation.value)
     }
 
-    private fun authViewModel(repository: FakeAccountRepository): AuthViewModel = AuthViewModel(
+    @Test
+    fun restoreUsesIoAndMapsReplacementFailureBeforeMainCollectsTheTransition() {
+        val ioScheduler = TestCoroutineScheduler()
+        val restoring = AccountSessionState.Restoring
+        val repository = FakeAccountRepository(
+            initialState = restoring,
+            restoreState = AccountSessionState.Transitioning(AccountTransition(
+                "local", "remote", "https://tasks.example.com", "server", 2, 4L,
+                AccountTransitionPhase.REMOTE_DELETE_PENDING,
+                AccountTransitionPurpose.LOCAL_AUTHORITATIVE_REPLACEMENT,
+            )),
+            restoreFailure = AccountConnectivityException(IllegalStateException("offline")),
+        )
+        val ioDispatcher = StandardTestDispatcher(ioScheduler)
+        val viewModel = authViewModel(repository, ioDispatcher)
+        dispatcher.scheduler.runCurrent()
+        viewModel.restoreSession()
+        ioScheduler.runCurrent()
+
+        assertEquals(ioDispatcher, repository.restoreDispatcher)
+        assertEquals(restoring, viewModel.sessionState.value)
+        assertEquals(AccountUiError.CONNECTION_UNAVAILABLE, viewModel.error.value)
+    }
+
+    @Test
+    fun exposesWarningFromTokenStorageUseCase() {
+        val store = object : AuthTokenStore by NoOpAuthTokenStore {
+            override val storageWarning = "credential storage unavailable"
+        }
+        assertEquals(store.storageWarning, authViewModel(FakeAccountRepository(), tokenStore = store).storageWarning)
+    }
+
+    private fun authViewModel(
+        repository: FakeAccountRepository,
+        ioDispatcher: CoroutineDispatcher = dispatcher,
+        tokenStore: AuthTokenStore = NoOpAuthTokenStore,
+    ): AuthViewModel = AuthViewModel(
         observeAccountSession = ObserveAccountSessionUseCase(repository),
         observePocketBaseUrl = ObservePocketBaseUrlUseCase(FakeAppSettingsRepository()),
         restoreSessionAction = RestoreSessionAction(repository),
@@ -134,7 +180,8 @@ class AuthViewModelTest : MainDispatcherRule() {
         logoutAccountAction = LogoutAccountAction(repository),
         startLocalOnlyAction = StartLocalOnlyAction(repository),
         clearLocalDataAction = ClearLocalDataAction(repository),
-        tokenStore = NoOpAuthTokenStore,
+        observeTokenStorageWarning = ObserveTokenStorageWarningUseCase(tokenStore),
+        ioDispatcher = ioDispatcher,
         confirmLocalServerReplacementAction = ConfirmLocalServerReplacementAction(repository),
     )
 }
@@ -171,6 +218,7 @@ private data class SwitchRequest(
 private class FakeAccountRepository(
     initialState: AccountSessionState = AccountSessionState.SignedOut,
     private val loginGate: CompletableDeferred<Unit>? = null,
+    private val restoreState: AccountSessionState? = null,
     private val restoreFailure: Throwable? = null,
     private val confirmationFailure: Throwable? = null,
 ) : AccountRepository {
@@ -180,9 +228,12 @@ private class FakeAccountRepository(
     val loginRequests = mutableListOf<AccountRequest>()
     val reauthenticateRequests = mutableListOf<AccountRequest>()
     val switchRequests = mutableListOf<SwitchRequest>()
+    var restoreDispatcher: ContinuationInterceptor? = null
     var logoutCalls = 0
 
     override suspend fun restoreSession(): AccountSessionState {
+        restoreDispatcher = currentCoroutineContext()[ContinuationInterceptor]
+        restoreState?.let { state.value = it }
         restoreFailure?.let { throw it }
         return state.value
     }

@@ -213,7 +213,7 @@ class ScheduleCountdownRemindersAction(
         currentDeadlineUtcMillis = current,
         recurrenceType = recurrenceType.name,
         interval = recurrenceInterval,
-        anchorDay = extractDay(targetDate),
+        anchorDay = extractDay(utcToLocal(targetDate)),
     )
 
     private fun Countdown.reminderBaseAtUtc(occurrenceTargetUtcMillis: Long): Long {

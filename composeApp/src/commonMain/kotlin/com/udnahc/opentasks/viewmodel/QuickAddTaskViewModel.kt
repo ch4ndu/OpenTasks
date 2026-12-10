@@ -1,5 +1,13 @@
 package com.udnahc.opentasks.viewmodel
 
+import com.udnahc.opentasks.data.model.Category
+import kotlinx.coroutines.flow.onStart
+import kotlinx.coroutines.flow.flowOn
+import kotlinx.coroutines.flow.catch
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.flow.SharingStarted
+import com.udnahc.opentasks.domain.usecase.category.ObserveAllCategoriesUseCase
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.udnahc.opentasks.data.auth.AccountBoundary
@@ -41,6 +49,12 @@ data class QuickAddTaskUiState(
         get() = parseResult.cleanedTitle.isNotBlank() && !isSaving && !isSaved
 }
 
+sealed interface QuickAddCategoryLookup {
+    data object Loading : QuickAddCategoryLookup
+    data class Ready(val name: String?) : QuickAddCategoryLookup
+    data object Failed : QuickAddCategoryLookup
+}
+
 sealed interface QuickAddTaskSaveEvent {
     data class Saved(
         val taskId: String,
@@ -50,12 +64,25 @@ sealed interface QuickAddTaskSaveEvent {
 
 class QuickAddTaskViewModel(
     private val context: QuickTaskCreationContext,
+    observeAllCategories: ObserveAllCategoriesUseCase,
     private val parser: ParseQuickTaskInputUseCase,
     private val addTaskAction: AddTaskAction,
     private val accountBoundaryExecutor: AccountBoundaryExecutor,
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
     referenceTimeProvider: () -> LocalDateTime = { localMillisToLocalDateTime(localNow()) },
 ) : ViewModel() {
+    val categoryLookup: StateFlow<QuickAddCategoryLookup> = observeAllCategories()
+        .map<List<Category>, QuickAddCategoryLookup> { categories ->
+            QuickAddCategoryLookup.Ready(categories.firstOrNull { it.id == context.categoryId }?.name)
+        }
+        .onStart { emit(QuickAddCategoryLookup.Loading) }
+        .catch { error ->
+            if (error is CancellationException) throw error
+            emit(QuickAddCategoryLookup.Failed)
+        }
+        .flowOn(Dispatchers.Default)
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), QuickAddCategoryLookup.Loading)
+
     private val reference = referenceTimeProvider()
     private val openingBoundary: AccountBoundary? = accountBoundaryExecutor.captureForegroundBoundary()
     private val suppressedTokenSignatures = mutableSetOf<String>()

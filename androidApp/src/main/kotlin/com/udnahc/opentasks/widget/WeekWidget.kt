@@ -47,6 +47,7 @@ private sealed class WeekWidgetData {
         val days: List<WeekDay>,
         val todayDayOfMonth: Int,
         val todayMonth: Int,
+        val todayYear: Int,
         val prefs: CalendarWidgetPreferences,
         val boundary: AccountBoundary,
     ) : WeekWidgetData()
@@ -66,8 +67,9 @@ class WeekWidget : GlanceAppWidget() {
                     refreshWidgetWithinBoundary(context, appWidgetId, boundary)
                 }
                 if (refreshed == null) log.d { "Skipped week widget refresh without an active cache boundary" }
-            } catch (e: Exception) {
-                log.e(e) { "Failed to refresh week widget $appWidgetId" }
+            } catch (error: Exception) {
+                error.rethrowWidgetRefreshStopSignal()
+                log.e(error) { "Failed to refresh week widget $appWidgetId" }
             }
         }
 
@@ -97,9 +99,8 @@ class WeekWidget : GlanceAppWidget() {
                     refreshAllWidgetsWithinBoundary(context, boundary)
                 }
                 if (refreshed == null) log.d { "Skipped week widget refresh without an active cache boundary" }
-            } catch (error: CancellationException) {
-                throw error
-            } catch (_: Exception) {
+            } catch (error: Exception) {
+                error.rethrowWidgetRefreshStopSignal()
                 log.e { "Week widget family refresh failed" }
             }
         }
@@ -121,9 +122,8 @@ class WeekWidget : GlanceAppWidget() {
                         }
                     }
                     instance.update(context, glanceId)
-                } catch (error: CancellationException) {
-                    throw error
-                } catch (_: Exception) {
+                } catch (error: Exception) {
+                    error.rethrowWidgetRefreshStopSignal()
                     log.e { "Week widget instance refresh failed" }
                 }
             }
@@ -167,6 +167,8 @@ class WeekWidget : GlanceAppWidget() {
                     instance.update(context, glanceId)
                 }
                 if (navigated == null) log.d { "Skipped week navigation without an active cache boundary" }
+            } catch (error: CancellationException) {
+                throw error
             } catch (e: Exception) {
                 log.e(e) { "Failed to navigate week for widget $appWidgetId" }
             }
@@ -177,6 +179,8 @@ class WeekWidget : GlanceAppWidget() {
         val dateTimeFormatter = LocalizedDateTimeFormatter(context)
         val appWidgetId = try {
             GlanceAppWidgetManager(context).getAppWidgetId(id)
+        } catch (error: CancellationException) {
+            throw error
         } catch (e: Exception) {
             log.e(e) { "Failed to get widget ID" }
             0
@@ -233,10 +237,13 @@ class WeekWidget : GlanceAppWidget() {
                                 days = days,
                                 todayDayOfMonth = today.dayOfMonth,
                                 todayMonth = today.monthNumber,
+                                todayYear = today.year,
                                 prefs = prefs,
                                 boundary = boundary,
                             )
                         } ?: WeekWidgetData.Loading
+                    } catch (error: CancellationException) {
+                        throw error
                     } catch (e: Exception) {
                         log.e(e) { "Week widget data fetch failed" }
                         WeekWidgetData.Loading
@@ -250,6 +257,7 @@ class WeekWidget : GlanceAppWidget() {
                     days = emptyList(),
                     todayDayOfMonth = 0,
                     todayMonth = 0,
+                    todayYear = 0,
                     prefs = CalendarWidgetPreferences(appWidgetId),
                     appWidgetId = appWidgetId,
                 )
@@ -259,6 +267,7 @@ class WeekWidget : GlanceAppWidget() {
                         days = d.days,
                         todayDayOfMonth = d.todayDayOfMonth,
                         todayMonth = d.todayMonth,
+                        todayYear = d.todayYear,
                         prefs = d.prefs,
                         appWidgetId = appWidgetId,
                         accountId = d.boundary.accountId,
@@ -270,6 +279,7 @@ class WeekWidget : GlanceAppWidget() {
                         days = emptyList(),
                         todayDayOfMonth = 0,
                         todayMonth = 0,
+                        todayYear = 0,
                         prefs = CalendarWidgetPreferences(appWidgetId),
                         appWidgetId = appWidgetId,
                     )

@@ -3,6 +3,7 @@ package com.udnahc.opentasks.data.repository
 import com.udnahc.opentasks.data.dao.CountdownDao
 import com.udnahc.opentasks.data.extensions.localNow
 import com.udnahc.opentasks.data.extensions.localToUtc
+import com.udnahc.opentasks.data.extensions.utcNow
 import com.udnahc.opentasks.data.extensions.utcToLocal
 import com.udnahc.opentasks.data.model.Countdown
 import com.udnahc.opentasks.data.auth.AccountMutationGate
@@ -93,18 +94,22 @@ class CountdownRepositoryImpl(
 
     override suspend fun delete(countdown: Countdown): CommittedMutation<Countdown> = mutationGate.withExclusive {
         log.v { "Soft-deleting countdown: ${countdown.id}" }
-        val committed = countdown.copy(
-            isDeleted = true,
-            isSynced = false,
-            updatedAt = maxOf(localNow(), countdown.updatedAt),
-        )
         withContext(ioDispatcher) {
-            countdownDao.update(committed.withUtcTimestamps())
+            val stored = checkNotNull(countdownDao.getCountdownByIdUtc(countdown.id)) {
+                "Cannot delete a missing countdown"
+            }
+            if (stored.isDeleted) return@withContext CommittedMutation(stored.withLocalTimestamps())
+            val deleted = stored.copy(
+                isDeleted = true,
+                isSynced = false,
+                updatedAt = maxOf(utcNow(), localToUtc(localNow()), localToUtc(countdown.updatedAt), stored.updatedAt + 1),
+            )
+            countdownDao.update(deleted)
+            CommittedMutation(deleted.withLocalTimestamps()).withPostCommitWarning(
+                triggerSyncAfterCommit(),
+                PostCommitWarningPhase.SYNC,
+            )
         }
-        CommittedMutation(committed).withPostCommitWarning(
-            triggerSyncAfterCommit(),
-            PostCommitWarningPhase.SYNC,
-        )
     }
 
     private suspend fun triggerSyncAfterCommit(): Throwable? = try {
