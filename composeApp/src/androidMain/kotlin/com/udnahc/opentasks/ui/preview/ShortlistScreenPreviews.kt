@@ -56,6 +56,8 @@ private fun ShortlistEmptyPreview() {
 private fun ChooseShortlistTasksPreview() {
     OpenTasksTheme {
         ChooseShortlistTasksContent(
+            showAllTasks = false,
+            onTabSelected = {},
             state = ShortlistChooserState(
                 suggestions = listOf(
                     ShortlistSuggestionGroup(ShortlistSuggestion.IMPORTANT_NOT_URGENT, previewRows.take(1)),

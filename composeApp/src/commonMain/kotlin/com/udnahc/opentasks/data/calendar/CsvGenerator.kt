@@ -1,6 +1,7 @@
 package com.udnahc.opentasks.data.calendar
 
 import com.udnahc.opentasks.data.model.Category
+import com.udnahc.opentasks.data.model.NotifyBeforeUnit
 import com.udnahc.opentasks.data.model.RecurrenceType
 import com.udnahc.opentasks.data.model.Task
 import com.udnahc.opentasks.data.model.TaskPriority
@@ -8,6 +9,14 @@ import com.udnahc.opentasks.data.model.TaskStatus
 import kotlin.time.Instant
 import kotlinx.datetime.TimeZone
 import kotlinx.datetime.toLocalDateTime
+
+enum class CsvReminderOmission { END_RELATIVE, RECURRING_CIVIL, UNREPRESENTABLE_OFFSET }
+
+data class CsvExport(
+    val content: String,
+    val itemCount: Int,
+    val omissions: Set<CsvReminderOmission>,
+)
 
 /**
  * Generates TickTick-compatible CSV content for round-trip with [CsvParser].
@@ -40,7 +49,14 @@ object CsvGenerator {
     fun generate(
         tasks: List<Task>,
         categories: List<Category>
-    ): String {
+    ): String = generateWithDetails(tasks, categories) { null }.content
+
+    internal fun generateWithDetails(
+        tasks: List<Task>,
+        categories: List<Category>,
+        legacyMinutes: (Task) -> Int?,
+    ): CsvExport {
+        val omissions = mutableSetOf<CsvReminderOmission>()
         val categoryMap = categories.associateBy { it.id }
         val sb = StringBuilder()
 
@@ -57,7 +73,7 @@ object CsvGenerator {
                 if (task.isAllDay) "true" else "false",         // Is All Day
                 formatDeadline(task.deadline),                  // Start Date
                 formatDeadline(task.endDeadline ?: task.deadline), // Due Date
-                formatReminders(task.durationReminders),        // Reminder
+                formatReminders(task, legacyMinutes, omissions),        // Reminder
                 formatRecurrence(task.recurrenceType),          // Repeat
                 formatPriority(task.priority),                  // Priority
                 if (task.status == TaskStatus.DONE) "2" else "0", // Status
@@ -70,7 +86,7 @@ object CsvGenerator {
             sb.appendLine(row.joinToString(",") { escapeCsv(it) })
         }
 
-        return sb.toString()
+        return CsvExport(sb.toString(), tasks.size, omissions.toSet())
     }
 
     /** Escape a CSV field: wrap in double quotes, double any embedded quotes. */
@@ -125,21 +141,43 @@ object CsvGenerator {
         TaskPriority.NONE -> "0"
     }
 
-    /**
-     * Format duration reminders back to ISO 8601 duration strings.
-     * Input: comma-separated minutes string, e.g. "30,0"
-     * Output: newline-separated durations, e.g. "-PT30M\n-PT0S"
-     */
-    private fun formatReminders(reminders: String): String {
-        if (reminders.isBlank()) return ""
-        return reminders.split(",")
-            .mapNotNull { it.trim().toIntOrNull() }
-            .joinToString("\n") { minutes ->
-                if (minutes == 0) "-PT0S"
-                else if (minutes >= 60 && minutes % 60 == 0) "-PT${minutes / 60}H"
-                else if (minutes >= 60) "-PT${minutes / 60}H${minutes % 60}M"
-                else "-PT${minutes}M"
+    private fun formatReminders(
+        task: Task,
+        legacyMinutes: (Task) -> Int?,
+        omissions: MutableSet<CsvReminderOmission>,
+    ): String {
+        val offsets = linkedSetOf<Int>()
+        fun addExplicit(values: String, duration: Boolean) {
+            for (token in values.split(',')) {
+                if (token.isBlank()) continue
+                val minutes = token.trim().toIntOrNull()
+                when {
+                    minutes != null && minutes >= 0 -> offsets.add(minutes)
+                    duration && minutes == -1 -> omissions.add(CsvReminderOmission.END_RELATIVE)
+                    else -> omissions.add(CsvReminderOmission.UNREPRESENTABLE_OFFSET)
+                }
             }
+        }
+        if (task.dateReminders.isNotBlank() || task.durationReminders.isNotBlank()) {
+            addExplicit(task.dateReminders, duration = false)
+            addExplicit(task.durationReminders, duration = true)
+        } else if (task.notifyBeforeValue > 0 && task.notifyBeforeUnit != NotifyBeforeUnit.NONE) {
+            if (task.recurrenceType != RecurrenceType.NONE) {
+                omissions.add(CsvReminderOmission.RECURRING_CIVIL)
+            } else {
+                val minutes = legacyMinutes(task)
+                if (minutes != null) offsets.add(minutes)
+                else omissions.add(CsvReminderOmission.UNREPRESENTABLE_OFFSET)
+            }
+        }
+        return offsets.joinToString("\n") { minutes ->
+            when {
+                minutes == 0 -> "-PT0S"
+                minutes % 60 == 0 -> "-PT${minutes / 60}H"
+                minutes >= 60 -> "-PT${minutes / 60}H${minutes % 60}M"
+                else -> "-PT${minutes}M"
+            }
+        }
     }
 
     /** Format RecurrenceType to RRULE string. */

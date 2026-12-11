@@ -1,6 +1,7 @@
 package com.udnahc.opentasks.domain.action.task
 
 import com.udnahc.opentasks.data.extensions.extractDay
+import com.udnahc.opentasks.data.model.NotifyBeforeUnit
 import com.udnahc.opentasks.data.model.RecurrenceType
 import com.udnahc.opentasks.data.model.Task
 import com.udnahc.opentasks.data.model.TaskFormData
@@ -18,8 +19,12 @@ class TaskWriteNormalizer {
         deadline = form.deadline,
         endDeadline = form.endDeadline,
         isAllDay = form.isAllDay,
-        notifyBeforeValue = form.reminderDays,
-        notifyBeforeUnit = if (form.reminderDays > 0) com.udnahc.opentasks.data.model.NotifyBeforeUnit.DAYS else com.udnahc.opentasks.data.model.NotifyBeforeUnit.NONE,
+        notifyBeforeValue = if (form.remindersEdited) form.reminderDays else previous.notifyBeforeValue,
+        notifyBeforeUnit = when {
+            !form.remindersEdited -> previous.notifyBeforeUnit
+            form.reminderDays > 0 -> NotifyBeforeUnit.DAYS
+            else -> NotifyBeforeUnit.NONE
+        },
         recurrenceType = form.recurrence,
         categoryId = form.categoryId,
         section = form.section,
@@ -29,8 +34,8 @@ class TaskWriteNormalizer {
         organizer = form.organizer,
         eventStatus = form.eventStatus,
         attendees = form.attendees,
-        durationReminders = form.durationReminders,
-        dateReminders = form.dateReminders,
+        durationReminders = if (form.remindersEdited) form.durationReminders else previous.durationReminders,
+        dateReminders = if (form.remindersEdited) form.dateReminders else previous.dateReminders,
     )
 
     fun normalize(

@@ -31,6 +31,7 @@ data class CsvTask(
     val createdAt: Long,
     // Import identity retains the parser's historical FREQ interpretation; task behavior may be richer.
     val identityRecurrenceType: RecurrenceType = recurrenceType,
+    val identityDurationReminders: String = durationReminders,
 )
 
 /**
@@ -88,6 +89,12 @@ object CsvParser {
         val completedStr = fields.getOrNull(col["COMPLETED TIME"] ?: -1)?.trim() ?: ""
 
         val recurrenceType = parseRecurrence(repeatStr)
+        val reminders = reminderStr.lineSequence().mapNotNull { line ->
+            val token = line.trim()
+            if (token == "-PT-1M") -1 else parseDurationToMinutes(token)
+        }.toList()
+        // Only the old writer's malformed at-end token yields -1. The entry parser read it as 1.
+        val historicalReminders = reminders.joinToString(",") { if (it == -1) "1" else it.toString() }
         return CsvTask(
             title = title,
             content = content,
@@ -98,7 +105,8 @@ object CsvParser {
             priority = parsePriority(priorityStr),
             isCompleted = statusStr == "1" || statusStr == "2",
             completedAt = parseIso8601(completedStr),
-            durationReminders = parseReminders(reminderStr),
+            durationReminders = reminders.joinToString(","),
+            identityDurationReminders = historicalReminders,
             recurrenceType = recurrenceType,
             createdAt = parseIso8601(createdStr) ?: Instant.DISTANT_PAST.toEpochMilliseconds(),
             identityRecurrenceType = parseHistoricalRecurrence(repeatStr),
@@ -182,18 +190,6 @@ object CsvParser {
         "3" -> TaskPriority.MEDIUM
         "1" -> TaskPriority.LOW
         else -> TaskPriority.NONE
-    }
-
-    /**
-     * Parse ISO 8601 duration reminders.
-     * Input: "-PT30M" or "-PT0S" or "-PT1H", newline-separated.
-     * Output: comma-separated minutes string, e.g. "30,0"
-     */
-    private fun parseReminders(value: String): String {
-        if (value.isBlank()) return ""
-        return value.split("\n")
-            .mapNotNull { parseDurationToMinutes(it.trim()) }
-            .joinToString(",")
     }
 
     private fun parseDurationToMinutes(duration: String): Int? {

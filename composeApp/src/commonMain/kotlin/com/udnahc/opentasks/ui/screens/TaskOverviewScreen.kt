@@ -119,9 +119,8 @@ fun TaskOverviewScreen(
 
     if (isReimagined && shortlistViewModel != null) {
         if (showShortlistChooser) {
-            val chooser by shortlistViewModel.chooserState.collectAsState()
             val pendingIds by shortlistViewModel.pendingTaskIds.collectAsState()
-            ChooseShortlistTasksBottomSheet(chooser, pendingIds, { shortlistViewModel.setShortlisted(it.id, true) }, { showShortlistChooser = false })
+            ChooseShortlistTasksBottomSheet(shortlistViewModel, pendingIds, { shortlistViewModel.setShortlisted(it.id, true) }, { showShortlistChooser = false })
         }
         if (pendingSeries != null) CompleteSeriesDialog(shortlistViewModel::completeOccurrence, shortlistViewModel::completeSeries, shortlistViewModel::dismissSeriesChoice)
         TaskMutationFailureEffect(shortlistViewModel.taskMutationFailureEvent, shortlistViewModel::consumeTaskMutationFailureEvent, onTaskMutationFailure)

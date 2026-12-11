@@ -2,6 +2,11 @@ package com.udnahc.opentasks.data.model
 
 import com.udnahc.opentasks.data.attachment.PickedImage
 
+/** Raw endpoints from the same stored row as the editor's civil task projection. */
+data class StoredTaskRange(val startUtc: Long, val endUtc: Long?)
+
+data class TaskEditorSnapshot(val task: Task, val storedRange: StoredTaskRange?)
+
 data class TaskFormData(
     val title: String,
     val content: String,
@@ -23,4 +28,6 @@ data class TaskFormData(
     val durationReminders: String = "",
     val dateReminders: String = "",
     val pendingImages: List<PickedImage> = emptyList(),
+    /** Existing callers submit complete forms. An untouched editor keeps the latest stored reminders. */
+    val remindersEdited: Boolean = true,
 )

@@ -178,6 +178,39 @@ class NoteSyncAdapterTest {
     }
 
     @Test
+    fun incompletePageKeepsTheDeletionUntilAnExplicitEmptyPageConfirmsAbsence() = runTest {
+        val failure = failedTombstoneLookup(
+            status = HttpStatusCode.OK,
+            content = """{"page":1,"totalPages":0}""",
+            retryWithEmptyPage = true,
+        )
+
+        assertIs<SyncAdapterException>(failure)
+    }
+
+    @Test
+    fun emptyNonterminalPageRetainsPendingDeletionUntilRetryConfirmsAbsence() = runTest {
+        val failure = failedTombstoneLookup(
+            status = HttpStatusCode.OK,
+            content = """{"page":1,"totalPages":2,"items":[]}""",
+            retryWithEmptyPage = true,
+        )
+
+        assertIs<SyncAdapterException>(failure)
+    }
+
+    @Test
+    fun positiveTotalWithNoItemsRetainsPendingDeletionUntilRetryConfirmsAbsence() = runTest {
+        val failure = failedTombstoneLookup(
+            status = HttpStatusCode.OK,
+            content = """{"page":1,"perPage":1,"totalPages":1,"totalItems":1,"items":[]}""",
+            retryWithEmptyPage = true,
+        )
+
+        assertIs<SyncAdapterException>(failure)
+    }
+
+    @Test
     fun mismatchedLocalIdInTombstoneLookupRetainsTheLocalDeletion() = runTest {
         val failure = failedTombstoneLookup(
             status = HttpStatusCode.OK,
@@ -194,6 +227,7 @@ class NoteSyncAdapterTest {
     private suspend fun failedTombstoneLookup(
         status: HttpStatusCode,
         content: String,
+        retryWithEmptyPage: Boolean = false,
     ): Throwable {
         val tombstone = testNote(
             id = "note",
@@ -212,13 +246,14 @@ class NoteSyncAdapterTest {
             capabilityVersion = 2,
             boundaryEpoch = 1L,
         )
+        var responseBody = content
         var lookupFilter = ""
         val requests = mutableListOf<Pair<HttpMethod, String>>()
         val http = HttpClient(MockEngine { request ->
             requests += request.method to request.url.encodedPath
             lookupFilter = request.url.parameters["filter"].orEmpty()
             respond(
-                content = content,
+                content = responseBody,
                 status = status,
                 headers = jsonHeaders,
             )
@@ -240,7 +275,8 @@ class NoteSyncAdapterTest {
         )
 
         return try {
-            val failure = assertFails { NoteSyncAdapter(database.noteDao()).pushAll(pass) }
+            val adapter = NoteSyncAdapter(database.noteDao())
+            val failure = assertFails { adapter.pushAll(pass) }
 
             assertEquals(tombstone, database.noteDao().findNoteByIdAnyState(tombstone.id))
             assertEquals(listOf(HttpMethod.Get to "/api/collections/notes/records"), requests)
@@ -248,6 +284,12 @@ class NoteSyncAdapterTest {
             assertContains(lookupFilter, "account-a")
             assertContains(lookupFilter, "localId")
             assertContains(lookupFilter, "note")
+            if (retryWithEmptyPage) {
+                responseBody = """{"page":1,"totalPages":0,"items":[]}"""
+                adapter.pushAll(pass)
+                assertEquals(null, database.noteDao().findNoteByIdAnyState(tombstone.id))
+                assertEquals(List(2) { HttpMethod.Get to "/api/collections/notes/records" }, requests)
+            }
             failure
         } finally {
             http.close()

@@ -2,14 +2,26 @@ package com.udnahc.opentasks.data.repository
 
 import com.udnahc.opentasks.data.model.TaskCompletion
 import com.udnahc.opentasks.data.model.Task
+import com.udnahc.opentasks.data.model.TaskEditorSnapshot
 import kotlinx.coroutines.flow.Flow
+
+/** Exact source instants supplied by an importer. Omitted fields retain their normalized defaults. */
+data class ImportedTaskTimes(
+    val deadlineUtc: Long?,
+    val endDeadlineUtc: Long?,
+    val completedAtUtc: Long? = null,
+    val createdAtUtc: Long? = null,
+)
 
 interface TaskRepository {
     fun getAllTasks(): Flow<List<Task>>
     suspend fun getTaskById(id: String): Task?
     fun observeTaskById(id: String): Flow<Task?>
+    fun observeTaskForEditor(id: String): Flow<TaskEditorSnapshot?>
     suspend fun getTaskByExternalId(externalId: String): Task?
     suspend fun insert(task: Task): CommittedMutation<Long>
+
+    suspend fun insertImported(task: Task, times: ImportedTaskTimes, tagId: String?): CommittedMutation<Long>
 
     /**
      * The sole ordinary existing-task write boundary. The transform receives a

@@ -120,6 +120,7 @@ import com.udnahc.opentasks.ui.screens.ImportCsvDialog
 import com.udnahc.opentasks.ui.screens.ImportIcsDialog
 import com.udnahc.opentasks.ui.screens.NotesScreen
 import com.udnahc.opentasks.ui.screens.NoteEditorRequestScope
+import com.udnahc.opentasks.ui.screens.TaskEditorDestination
 import com.udnahc.opentasks.ui.screens.MissingDestinationScreen
 import com.udnahc.opentasks.ui.screens.QuadrantDetailScreen
 import com.udnahc.opentasks.ui.screens.QuickAddTaskScreen
@@ -782,13 +783,13 @@ private fun MainScreen(
             Unit
         }
     }
-    var pendingGlobalPostSaveReminderCheck by remember { mutableStateOf<TaskFormData?>(null) }
+    var pendingGlobalPostSaveReminderCheck by remember(binding.boundaryEpoch) { mutableStateOf<String?>(null) }
     val requestGlobalNotificationPermission = rememberNotificationPermissionLauncher {
-        val formData = pendingGlobalPostSaveReminderCheck
+        val taskId = pendingGlobalPostSaveReminderCheck
         pendingGlobalPostSaveReminderCheck = null
-        if (formData != null) {
+        if (taskId != null) {
             maybeShowExactReminderSnackbar(
-                formData = formData,
+                taskId = taskId,
                 checkNotificationPermissionUseCase = checkNotificationPermissionUseCase,
                 taskReminderEligibilityUseCase = taskReminderEligibilityUseCase,
                 snackbarHostState = snackbarHostState,
@@ -797,11 +798,14 @@ private fun MainScreen(
         }
     }
 
-    fun requestPostSaveReminderCheck(formData: TaskFormData) {
+    fun requestPostSaveReminderCheck(taskId: String?) {
         if (checkNotificationPermissionUseCase.capability != NotificationCapability.SUPPORTED) return
-        if (!taskReminderEligibilityUseCase(formData)) return
-        pendingGlobalPostSaveReminderCheck = formData
-        requestGlobalNotificationPermission()
+        if (taskId == null) return
+        snackbarScope.launch {
+            if (!taskReminderEligibilityUseCase(taskId)) return@launch
+            pendingGlobalPostSaveReminderCheck = taskId
+            requestGlobalNotificationPermission()
+        }
     }
 
     fun NoteMutationOperation.matchesOpenNoteSheet(): Boolean {
@@ -1423,7 +1427,7 @@ private fun MainScreen(
                                             snackbarHostState.showSnackbar(taskMutationSavedWarning)
                                         }
                                     }
-                                    requestPostSaveReminderCheck(saveEvent.formData)
+                                    requestPostSaveReminderCheck(saveEvent.committedTask?.id)
                                 }
 
                                 is TaskFormSaveEvent.TaskCreatedWithImageError -> {
@@ -1433,7 +1437,7 @@ private fun MainScreen(
                                         if (saveEvent.postCommitWarning != null) {
                                             snackbarHostState.showSnackbar(taskMutationSavedWarning)
                                         }
-                                        requestPostSaveReminderCheck(saveEvent.formData)
+                                        requestPostSaveReminderCheck(saveEvent.committedTask?.id)
                                     }
                                 }
 
@@ -1531,7 +1535,7 @@ private fun MainScreen(
                                             snackbarHostState.showSnackbar(taskMutationSavedWarning)
                                         }
                                     }
-                                    requestPostSaveReminderCheck(saveEvent.formData)
+                                    requestPostSaveReminderCheck(saveEvent.committedTask?.id)
                                 }
 
                                 is TaskFormSaveEvent.TaskCreatedWithImageError -> Unit
@@ -1542,7 +1546,7 @@ private fun MainScreen(
                                         if (saveEvent.postCommitWarning != null) {
                                             snackbarHostState.showSnackbar(taskMutationSavedWarning)
                                         }
-                                        requestPostSaveReminderCheck(saveEvent.formData)
+                                        requestPostSaveReminderCheck(saveEvent.committedTask?.id)
                                     }
                                 }
 
@@ -1588,71 +1592,70 @@ private fun MainScreen(
                         consume = taskFormViewModel::consumeTaskMutationFailureEvent,
                         onFailure = onTaskMutationFailure,
                     )
-                    when (val state = destinationState) {
-                        TaskFormDestinationState.Loading -> DestinationLoadingScreen()
-                        TaskFormDestinationState.Missing -> MissingDestinationScreen(
-                            message = taskNotFound,
+                    TaskEditorDestination(
+                        state = destinationState,
+                        missingMessage = taskNotFound,
+                        onBack = { popBackStackWithWorkspaceReturn() },
+                        onRetry = taskFormViewModel::retryLoad,
+                    ) { task ->
+                        val editTaskImages by taskFormViewModel.editTaskImages.collectAsState()
+                        val pendingImages by taskFormViewModel.pendingImages.collectAsState()
+                        val categories by taskFormViewModel.categories.collectAsState()
+                        val filteredCategories by taskFormViewModel.filteredCategories.collectAsState()
+                        val categorySearchQuery by taskFormViewModel.categorySearchQuery.collectAsState()
+                        val isSaving by taskFormViewModel.isSaving.collectAsState()
+                        val pendingFormCompletion by taskFormViewModel.pendingFormCompletion.collectAsState()
+                        val retainedFormDraft by taskFormViewModel.retainedFormDraft.collectAsState()
+                        val isShortlistPending by taskFormViewModel.isShortlistPending.collectAsState()
+                        CreateTaskScreen(
                             onBack = { popBackStackWithWorkspaceReturn() },
+                            editTask = task,
+                            storedRange = (destinationState as? TaskFormDestinationState.Ready)?.storedRange,
+                            onOpenSourceNote = task.sourceNoteId?.let { noteId -> { navController.navigate(Screen.NoteTasks(noteId)) } },
+                            currentDate = currentDate,
+                            categories = categories,
+                            filteredCategories = filteredCategories,
+                            categorySearchQuery = categorySearchQuery,
+                            onCategorySearchQueryChange = {
+                                taskFormViewModel.setCategorySearchQuery(it)
+                            },
+                            onAddCategory = { name -> taskFormViewModel.addCategory(name) },
+                            onSave = { formData ->
+                                taskFormViewModel.saveExistingTask(screen.taskId, formData)
+                            },
+                            retainedFormData = retainedFormDraft,
+                            isSaving = isSaving,
+                            existingImages = editTaskImages,
+                            pendingImages = pendingImages,
+                            onAddPendingImage = { taskFormViewModel.addPendingImage(it) },
+                            onRemovePendingImage = { taskFormViewModel.removePendingImage(it) },
+                            onDiscardPendingImages = { taskFormViewModel.discardPendingImages() },
+                            confirmDiscardPendingImagesOnBack = true,
+                            onBackRequestChanged = ::registerTaskFormBackHandler,
+                            onRemoveTaskImage = { taskFormViewModel.removeTaskImage(it) },
+                            onDelete = {
+                                taskFormViewModel.deleteTask(screen.taskId)
+                            },
+                            isShortlisted = task.isShortlisted,
+                            isShortlistPending = isShortlistPending,
+                            onShortlistChange = if (task.status != TaskStatus.DONE) {
+                                { shortlisted -> taskFormViewModel.setShortlisted(screen.taskId, shortlisted) }
+                            } else {
+                                null
+                            },
+                            onExternalLaunchFailure = {
+                                snackbarScope.launch {
+                                    snackbarHostState.showSnackbar(externalLaunchFailed)
+                                }
+                            },
                         )
-                        is TaskFormDestinationState.Ready -> {
-                            val editTaskImages by taskFormViewModel.editTaskImages.collectAsState()
-                            val pendingImages by taskFormViewModel.pendingImages.collectAsState()
-                            val categories by taskFormViewModel.categories.collectAsState()
-                            val filteredCategories by taskFormViewModel.filteredCategories.collectAsState()
-                            val categorySearchQuery by taskFormViewModel.categorySearchQuery.collectAsState()
-                            val isSaving by taskFormViewModel.isSaving.collectAsState()
-                            val pendingFormCompletion by taskFormViewModel.pendingFormCompletion.collectAsState()
-                            val retainedFormDraft by taskFormViewModel.retainedFormDraft.collectAsState()
-                            val isShortlistPending by taskFormViewModel.isShortlistPending.collectAsState()
-                            CreateTaskScreen(
-                                onBack = { popBackStackWithWorkspaceReturn() },
-                                editTask = state.task,
-                                onOpenSourceNote = state.task.sourceNoteId?.let { noteId -> { navController.navigate(Screen.NoteTasks(noteId)) } },
-                                currentDate = currentDate,
-                                categories = categories,
-                                filteredCategories = filteredCategories,
-                                categorySearchQuery = categorySearchQuery,
-                                onCategorySearchQueryChange = {
-                                    taskFormViewModel.setCategorySearchQuery(it)
-                                },
-                                onAddCategory = { name -> taskFormViewModel.addCategory(name) },
-                                onSave = { formData ->
-                                    taskFormViewModel.saveExistingTask(screen.taskId, formData)
-                                },
-                                retainedFormData = retainedFormDraft,
-                                isSaving = isSaving,
-                                existingImages = editTaskImages,
-                                pendingImages = pendingImages,
-                                onAddPendingImage = { taskFormViewModel.addPendingImage(it) },
-                                onRemovePendingImage = { taskFormViewModel.removePendingImage(it) },
-                                onDiscardPendingImages = { taskFormViewModel.discardPendingImages() },
-                                confirmDiscardPendingImagesOnBack = true,
-                                onBackRequestChanged = ::registerTaskFormBackHandler,
-                                onRemoveTaskImage = { taskFormViewModel.removeTaskImage(it) },
-                                onDelete = {
-                                    taskFormViewModel.deleteTask(screen.taskId)
-                                },
-                                isShortlisted = state.task.isShortlisted,
-                                isShortlistPending = isShortlistPending,
-                                onShortlistChange = if (state.task.status != TaskStatus.DONE) {
-                                    { shortlisted -> taskFormViewModel.setShortlisted(screen.taskId, shortlisted) }
-                                } else {
-                                    null
-                                },
-                                onExternalLaunchFailure = {
-                                    snackbarScope.launch {
-                                        snackbarHostState.showSnackbar(externalLaunchFailed)
-                                    }
-                                },
+                        if (pendingFormCompletion != null) {
+                            CompleteSeriesDialog(
+                                onCompleteOccurrence = taskFormViewModel::confirmPendingFormOccurrence,
+                                onCompleteSeries = taskFormViewModel::confirmPendingFormSeries,
+                                onDismiss = taskFormViewModel::dismissPendingFormCompletion,
+                                enabled = !isSaving,
                             )
-                            if (pendingFormCompletion != null) {
-                                CompleteSeriesDialog(
-                                    onCompleteOccurrence = taskFormViewModel::confirmPendingFormOccurrence,
-                                    onCompleteSeries = taskFormViewModel::confirmPendingFormSeries,
-                                    onDismiss = taskFormViewModel::dismissPendingFormCompletion,
-                                    enabled = !isSaving,
-                                )
-                            }
                         }
                     }
                 }
@@ -1951,6 +1954,12 @@ private fun MainScreen(
     val selectedEditNoteState = if (editNoteIdVal != null) {
         noteViewModel.selectedNoteState.collectAsState().value
     } else NoteSelectionState.Unselected
+    val noteReadFailed = selectedEditNoteState.noteId == editNoteIdVal && when (selectedEditNoteState) {
+        is NoteSelectionState.ReadError -> true
+        is NoteSelectionState.Ready -> selectedEditNoteState.readFailed
+        else -> false
+    }
+    val retryNoteRead = if (noteReadFailed) noteViewModel::retryLoad else null
     if (editNoteIdVal != null) {
         val editNote = (selectedEditNoteState as? NoteSelectionState.Ready)?.note
             ?.takeIf { it.id == editNoteIdVal }
@@ -1998,6 +2007,7 @@ private fun MainScreen(
         if (!reimagined && noteForSheet == null) {
             NoteEditorRequestScope(noteSheetRequestToken) {
                 LoadingNoteBottomSheet(
+                    onRetryRead = retryNoteRead,
                     sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
                     requestToken = noteSheetRequestToken,
                     isBusy = noteMutationState is NoteMutationState.Busy,
@@ -2014,6 +2024,7 @@ private fun MainScreen(
                     onOpenNote = { openEditNoteSheet(it.id) },
                     sheetState = editNoteSheetState,
                     editNote = note,
+                    onRetryRead = retryNoteRead,
                     isMissing = editNoteMissing,
                     onSaveAsNew = { title, content, organization ->
                         noteEditorError = null
@@ -2062,6 +2073,7 @@ private fun MainScreen(
         ReimaginedNotesWorkspace(
             organizationModel = noteViewModel,
             active = workspaceActive,
+            onRetryRead = retryNoteRead,
             loading = editNoteId != null && workspaceNote == null,
             requestToken = noteSheetRequestToken,
             note = workspaceNote,
@@ -2271,14 +2283,14 @@ private fun MainScreen(
 }
 
 private fun maybeShowExactReminderSnackbar(
-    formData: TaskFormData,
+    taskId: String,
     checkNotificationPermissionUseCase: CheckNotificationPermissionUseCase,
     taskReminderEligibilityUseCase: TaskReminderEligibilityUseCase,
     snackbarHostState: SnackbarHostState,
     scope: kotlinx.coroutines.CoroutineScope,
 ) {
-    if (!taskReminderEligibilityUseCase(formData)) return
     scope.launch {
+        if (!taskReminderEligibilityUseCase(taskId)) return@launch
         if (checkNotificationPermissionUseCase.exactReminderStatus() != ExactReminderPermissionStatus.NOT_GRANTED) {
             return@launch
         }

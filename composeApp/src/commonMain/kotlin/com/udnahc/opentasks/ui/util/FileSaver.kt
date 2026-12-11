@@ -1,16 +1,23 @@
 package com.udnahc.opentasks.ui.util
 
 import androidx.compose.runtime.Composable
+import com.udnahc.opentasks.data.calendar.CsvReminderOmission
 
 data class FileExportRequest(
     val fileName: String,
     val content: String,
     val mimeType: String,
     val itemCount: Int? = null,
-)
+    val omissions: Set<CsvReminderOmission> = emptySet(),
+) {
+    fun completed() = FileExportResult.Completed(itemCount, omissions)
+}
 
 sealed interface FileExportResult {
-    data class Completed(val itemCount: Int? = null) : FileExportResult
+    data class Completed(
+        val itemCount: Int? = null,
+        val omissions: Set<CsvReminderOmission> = emptySet(),
+    ) : FileExportResult
     data object Cancelled : FileExportResult
     data class Error(val detail: String? = null) : FileExportResult
 }

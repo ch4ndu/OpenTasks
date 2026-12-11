@@ -23,6 +23,7 @@ import com.udnahc.opentasks.domain.usecase.task.ShortlistSuggestion
 import com.udnahc.opentasks.domain.usecase.task.TaskDueTextProvider
 import com.udnahc.opentasks.domain.usecase.task.sortedFor
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -54,7 +55,7 @@ data class ShortlistChooserState(
 )
 
 class ShortlistViewModel(
-    observeShortlist: ObserveShortlistUseCase,
+    private val observeShortlist: ObserveShortlistUseCase,
     observeAllCategories: ObserveAllCategoriesUseCase,
     observeTaskSortOption: ObserveTaskSortOptionUseCase,
     toggleTaskCompleteAction: ToggleTaskCompleteAction,
@@ -128,17 +129,18 @@ class ShortlistViewModel(
         .flowOn(Dispatchers.Default)
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), ShortlistUiState())
 
-    val chooserState: StateFlow<ShortlistChooserState> = sources
+    fun chooserState(showAllTasks: Boolean): Flow<ShortlistChooserState> = sources
         .map { source ->
-            ShortlistChooserState(
-                suggestions = source.snapshot.suggestions.map { (suggestion, tasks) ->
+            if (showAllTasks) {
+                ShortlistChooserState(allTasks = source.rows(source.snapshot.candidates))
+            } else {
+                val groups = observeShortlist.suggestions(source.snapshot).map { (suggestion, tasks) ->
                     ShortlistSuggestionGroup(suggestion, source.rows(tasks))
-                },
-                allTasks = source.rows(source.snapshot.candidates),
-            )
+                }
+                ShortlistChooserState(suggestions = groups)
+            }
         }
         .flowOn(Dispatchers.Default)
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), ShortlistChooserState())
 
     private class RowSources(
         val snapshot: ShortlistSnapshot,

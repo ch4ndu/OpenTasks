@@ -1,9 +1,19 @@
 package com.udnahc.opentasks.viewmodel
 
+import androidx.compose.runtime.collectAsState
+import androidx.compose.ui.ImageComposeScene
+import androidx.compose.ui.semantics.SemanticsNode
+import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.semantics.getOrNull
+import androidx.compose.ui.use
 import com.udnahc.opentasks.data.notification.NotificationCapability
 import com.udnahc.opentasks.ExternalLaunchResult
 import com.udnahc.opentasks.data.auth.MutexAccountMutationGate
 import com.udnahc.opentasks.data.calendar.CalendarPermissionStatus
+import com.udnahc.opentasks.data.calendar.CsvParser
+import com.udnahc.opentasks.data.calendar.CsvReminderOmission
+import com.udnahc.opentasks.data.model.NotifyBeforeUnit
+import com.udnahc.opentasks.data.model.RecurrenceType
 import com.udnahc.opentasks.data.calendar.CalendarProvider
 import com.udnahc.opentasks.data.model.CalendarEvent
 import com.udnahc.opentasks.data.model.Task
@@ -26,6 +36,8 @@ import com.udnahc.opentasks.testutil.FakeAppSettingsRepository
 import com.udnahc.opentasks.testutil.FakeCategoryRepository
 import com.udnahc.opentasks.testutil.FakeTaskRepository
 import com.udnahc.opentasks.testutil.testTask
+import com.udnahc.opentasks.ui.screens.SettingsContent
+import com.udnahc.opentasks.ui.theme.OpenTasksTheme
 import com.udnahc.opentasks.ui.util.FileExportLauncher
 import com.udnahc.opentasks.ui.util.FileExportRequest
 import com.udnahc.opentasks.ui.util.FileExportResult
@@ -35,6 +47,15 @@ import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.withContext
+import opentasks.composeapp.generated.resources.Res
+import opentasks.composeapp.generated.resources.export_omitted_end_reminders
+import opentasks.composeapp.generated.resources.export_success
+import opentasks.composeapp.generated.resources.external_launch_failed
+import opentasks.composeapp.generated.resources.retry
+import org.jetbrains.compose.resources.getString
+import java.util.TimeZone
+import kotlin.time.Duration.Companion.milliseconds
+import kotlin.time.Instant
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
@@ -44,7 +65,10 @@ import kotlin.test.assertTrue
 class SettingsExportOwnershipTest : MainDispatcherRule() {
     @Test
     fun recreatedCallerCannotPrepareWhileOriginalNativeExportOrResultIsPending() = runTest(dispatcher) {
-        val backingTasks = FakeTaskRepository(listOf(testTask(id = "one"), testTask(id = "two")))
+        val backingTasks = FakeTaskRepository(listOf(
+            testTask(id = "one", deadline = 60000L, endDeadline = 120000L, durationReminders = "0,-1"),
+            testTask(id = "two"),
+        ))
         var reads = 0
         val tasks = object : TaskRepository by backingTasks {
             override suspend fun getAllTasksOnceUtc(): List<Task> {
@@ -72,12 +96,12 @@ class SettingsExportOwnershipTest : MainDispatcherRule() {
         assertTrue(native.isBusy || recreated.exportInProgress.value)
 
         // A completed write remains busy until the started caller consumes its terminal result.
-        native.complete(FileExportResult.Completed(native.accepted.single().itemCount))
+        native.complete(native.accepted.single().completed())
         recreated.prepareIcsExport(native)
         runCurrent()
         assertEquals(1, reads)
         assertTrue(native.deliver())
-        assertEquals(ExportResult.Success(2), recreated.exportResult.value)
+        assertEquals(ExportResult.Success(2, setOf(CsvReminderOmission.END_RELATIVE)), recreated.exportResult.value)
         assertFalse(native.isBusy || recreated.exportInProgress.value)
 
         recreated.prepareIcsExport(native)
@@ -87,10 +111,187 @@ class SettingsExportOwnershipTest : MainDispatcherRule() {
         assertTrue(recreated.exportInProgress.value)
         assertFalse(native.deliver()) // The prior completion cannot clear this new preparation.
         assertTrue(recreated.exportInProgress.value)
-        native.complete(FileExportResult.Cancelled)
+        native.complete(native.accepted.last().completed())
         assertTrue(native.deliver())
         assertFalse(recreated.exportInProgress.value)
-        assertEquals(ExportResult.Idle, recreated.exportResult.value)
+        assertEquals(ExportResult.Success(2), recreated.exportResult.value)
+    }
+
+    @Test
+    fun visibleExportWarningSurvivesConsumptionAndDoesNotReplayOnRemount() = runTest(dispatcher) {
+        val vm = viewModel(FakeTaskRepository())
+        val clean = FileExportResult.Completed(itemCount = 1)
+        val lossy = clean.copy(omissions = setOf(CsvReminderOmission.END_RELATIVE))
+        val success = getString(Res.string.export_success, 1)
+        val warning = getString(Res.string.export_omitted_end_reminders)
+        vm.onExportResult(lossy)
+        mountSettings(vm).use { scene ->
+            val messages = scene.visibleTextsAfterRecomposition()
+            assertTrue(vm.pendingExportNotifications.value.isEmpty())
+            assertTrue("$success\n$warning" in messages)
+        }
+
+        mountSettings(vm).use { scene ->
+            assertTrue(scene.visibleTextsAfterRecomposition().none { warning in it || success in it })
+            vm.onExportResult(clean)
+            val messages = scene.visibleTextsAfterRecomposition(startMillis = 500)
+            assertTrue(success in messages)
+            assertTrue(messages.none { warning in it })
+        }
+    }
+
+    @Test
+    fun warningQueuedBehindRetryAppearsOnReplacementBeforeTheFollowingCleanSave() = runTest(dispatcher) {
+        val task = testTask(id = "one", deadline = 60_000L, endDeadline = 120_000L, durationReminders = "-1")
+        val tasks = FakeTaskRepository(listOf(task))
+        val checker = CheckNotificationPermissionUseCase(
+            NotificationPermissionChecker(),
+            capability = NotificationCapability.SUPPORTED,
+            isGranted = { false },
+            openSettings = { ExternalLaunchResult.FAILURE },
+        )
+        val vm = viewModel(tasks, checker)
+        val native = RetainedExportLauncher(vm::onExportResult)
+        val success = getString(Res.string.export_success, 1)
+        val warning = getString(Res.string.export_omitted_end_reminders)
+        val retry = getString(Res.string.retry)
+        val failed = getString(Res.string.external_launch_failed)
+        vm.recheckPermissions()
+        runCurrent()
+        vm.openNotificationSettings()
+        runCurrent()
+
+        mountSettings(vm).use { scene ->
+            assertTrue(retry in scene.visibleTextsAfterRecomposition())
+            vm.prepareCsvExport(native)
+            runCurrent()
+            native.complete(native.accepted.last().completed())
+            assertTrue(native.deliver())
+            val waiting = scene.visibleTextsAfterRecomposition(startMillis = 500)
+            assertTrue(retry in waiting && failed in waiting)
+            assertTrue(waiting.none { warning in it || success in it })
+
+            vm.prepareIcsExport(native)
+            runCurrent()
+            native.complete(native.accepted.last().completed())
+            assertTrue(native.deliver())
+            assertTrue(retry in scene.visibleTextsAfterRecomposition(startMillis = 1000))
+        }
+        assertEquals(2, vm.pendingExportNotifications.value.size)
+
+        mountSettings(vm).use { scene ->
+            val messages = scene.visibleTextsAfterRecomposition()
+            assertTrue("$success\n$warning" in messages)
+            assertTrue(retry !in messages)
+            assertEquals(1, vm.pendingExportNotifications.value.size)
+        }
+        mountSettings(vm).use { scene ->
+            val messages = scene.visibleTextsAfterRecomposition()
+            assertTrue(success in messages)
+            assertTrue(messages.none { warning in it })
+            assertTrue(vm.pendingExportNotifications.value.isEmpty())
+        }
+        mountSettings(vm).use { scene ->
+            assertTrue(scene.visibleTextsAfterRecomposition().none { success in it || warning in it })
+        }
+    }
+
+    @Test
+    fun staleConsumptionCannotClaimANewerIdenticalExport() {
+        val vm = viewModel(FakeTaskRepository())
+        val result = FileExportResult.Completed(itemCount = 1)
+        vm.onExportResult(result)
+        val first = vm.pendingExportNotifications.value.single()
+        vm.onExportResult(result)
+        val second = vm.pendingExportNotifications.value.last()
+
+        assertFalse(vm.consumeExportNotification(second))
+        assertTrue(vm.consumeExportNotification(first))
+
+        assertFalse(vm.consumeExportNotification(first))
+        assertTrue(vm.consumeExportNotification(second))
+        assertFalse(vm.consumeExportNotification(second))
+    }
+
+    private fun mountSettings(vm: SettingsViewModel) = ImageComposeScene(width = 480, height = 850) {
+        OpenTasksTheme {
+            SettingsContent(
+                currentEndpoint = null,
+                syncStatus = SyncStatus.IDLE,
+                settingsLaunchFailure = vm.settingsLaunchFailure.collectAsState().value,
+                onSettingsLaunchFailureConsumed = vm::consumeSettingsLaunchFailure,
+                exportNotification = vm.pendingExportNotifications.collectAsState().value.firstOrNull(),
+                onExportNotificationConsumed = vm::consumeExportNotification,
+                onBack = {},
+            )
+        }
+    }
+
+    private fun ImageComposeScene.visibleTextsAfterRecomposition(startMillis: Long = 0): List<String> {
+        // Render the notification effect, its consumption, and the snackbar entering the layout.
+        for (offset in listOf(0, 16, 32, 400)) {
+            render((startMillis + offset).milliseconds.inWholeNanoseconds).close()
+        }
+        fun texts(node: SemanticsNode): List<String> = buildList {
+            if (node.boundsInRoot.width > 0 && node.boundsInRoot.height > 0) {
+                addAll(node.config.getOrNull(SemanticsProperties.Text).orEmpty().map { it.text })
+            }
+            node.children.forEach { addAll(texts(it)) }
+        }
+        return semanticsOwners.flatMap { texts(it.rootSemanticsNode) }
+    }
+
+    @Test
+    fun legacyExportUsesTheActualCivilTriggerAcrossClockAndMonthBoundaries() = runTest(dispatcher) {
+        val previous = TimeZone.getDefault()
+        TimeZone.setDefault(TimeZone.getTimeZone("America/Chicago"))
+        try {
+            val deadline = Instant.parse("2026-11-01T18:00:00Z").toEpochMilliseconds()
+            fun legacy(unit: NotifyBeforeUnit) = testTask(id = unit.name, deadline = deadline).copy(
+                notifyBeforeValue = 1,
+                notifyBeforeUnit = unit,
+            )
+            val tasks = listOf(
+                legacy(NotifyBeforeUnit.DAYS), legacy(NotifyBeforeUnit.WEEKS), legacy(NotifyBeforeUnit.MONTHS),
+                legacy(NotifyBeforeUnit.DAYS).copy(id = "recurring", recurrenceType = RecurrenceType.DAILY),
+                legacy(NotifyBeforeUnit.DAYS).copy(id = "missing-start", deadline = null),
+            )
+            val export = GenerateCsvExportUseCase(FakeTaskRepository(tasks), FakeCategoryRepository())
+            val csv = export.generateWithDetails()
+            val reminders = CsvParser.parse(csv.content).map { it.durationReminders }
+            assertEquals(listOf("1500", "10140", "44700", "", ""), reminders)
+            assertEquals(
+                setOf(CsvReminderOmission.RECURRING_CIVIL, CsvReminderOmission.UNREPRESENTABLE_OFFSET),
+                csv.omissions,
+            )
+        } finally {
+            TimeZone.setDefault(previous)
+        }
+    }
+
+    @Test
+    fun cancelledAndFailedLossySavesLeaveFollowingCleanCsvWithoutWarnings() = runTest(dispatcher) {
+        var lossy = true
+        val tasks = object : TaskRepository by FakeTaskRepository() {
+            override suspend fun getAllTasksOnceUtc() = listOf(testTask(durationReminders = if (lossy) "-1" else "0"))
+        }
+        val vm = viewModel(tasks)
+        val native = RetainedExportLauncher(vm::onExportResult)
+        for (terminal in listOf(FileExportResult.Cancelled, FileExportResult.Error())) {
+            vm.prepareCsvExport(native)
+            runCurrent()
+            assertEquals(setOf(CsvReminderOmission.END_RELATIVE), native.accepted.last().omissions)
+            native.complete(terminal)
+            assertTrue(native.deliver())
+            val expected = if (terminal == FileExportResult.Cancelled) ExportResult.Idle else ExportResult.Error
+            assertEquals(expected, vm.exportResult.value)
+        }
+        lossy = false
+        vm.prepareCsvExport(native)
+        runCurrent()
+        native.complete(native.accepted.last().completed())
+        assertTrue(native.deliver())
+        assertEquals(ExportResult.Success(1), vm.exportResult.value)
     }
 
     @Test
@@ -169,7 +370,7 @@ class SettingsExportOwnershipTest : MainDispatcherRule() {
 
     @Test
     fun acceptedNativeAbandonmentReleasesCallerAndRetiredResultsCannotFinishItsNextExport() = runTest(dispatcher) {
-        val viewModel = viewModel(FakeTaskRepository(listOf(testTask(id = "one"))))
+        val viewModel = viewModel(FakeTaskRepository(listOf(testTask(id = "one", durationReminders = "-1"))))
         val oldNative = RetainedExportLauncher(viewModel::onExportResult, viewModel::abandonExport)
         viewModel.prepareCsvExport(oldNative)
         runCurrent()
@@ -183,16 +384,16 @@ class SettingsExportOwnershipTest : MainDispatcherRule() {
         val replacement = RetainedExportLauncher(viewModel::onExportResult, viewModel::abandonExport)
         viewModel.prepareIcsExport(replacement)
         runCurrent()
-        oldNative.complete(FileExportResult.Completed(itemCount = 99))
+        oldNative.complete(oldNative.accepted.single().completed())
         assertFalse(oldNative.deliver())
         assertTrue(viewModel.exportInProgress.value)
         assertTrue(replacement.isBusy)
         assertEquals(ExportResult.Idle, viewModel.exportResult.value)
 
-        replacement.complete(FileExportResult.Cancelled)
+        replacement.complete(replacement.accepted.single().completed())
         assertTrue(replacement.deliver())
         assertFalse(viewModel.exportInProgress.value)
-        assertEquals(ExportResult.Idle, viewModel.exportResult.value)
+        assertEquals(ExportResult.Success(1), viewModel.exportResult.value)
     }
 
     @Test

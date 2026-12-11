@@ -6,7 +6,6 @@ import kotlinx.cinterop.ExperimentalForeignApi
 import kotlinx.cinterop.pointed
 import kotlinx.cinterop.value
 import kotlinx.coroutines.currentCoroutineContext
-import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.datetime.TimeZone
@@ -58,40 +57,23 @@ class IosCalendarProvider : CalendarProvider {
             throw CalendarProviderException(CalendarProviderFailure.ACCESS_DENIED)
         }
 
-        val startDate = NSDate.dateWithTimeIntervalSince1970(startUtcMillis / 1000.0)
-        val endDate = NSDate.dateWithTimeIntervalSince1970(endUtcMillis / 1000.0)
-
-        val predicate = eventStore.predicateForEventsWithStartDate(
-            startDate = startDate,
-            endDate = endDate,
-            calendars = null,
-        )
-
-        val coroutineContext = currentCoroutineContext()
-        val events = mutableListOf<CalendarEvent>()
-        var overflow = false
-        eventStore.enumerateEventsMatchingPredicate(predicate) { event, stop ->
-            if (!coroutineContext.isActive) {
-                stop?.pointed?.value = true
-                return@enumerateEventsMatchingPredicate
+        val context = currentCoroutineContext()
+        return collectEventKitWindows(startUtcMillis, endUtcMillis, context) { start, endExclusive, visit ->
+            val predicate = eventStore.predicateForEventsWithStartDate(
+                startDate = NSDate.dateWithTimeIntervalSince1970(start / 1000.0),
+                endDate = NSDate.dateWithTimeIntervalSince1970(endExclusive / 1000.0),
+                calendars = null,
+            )
+            eventStore.enumerateEventsMatchingPredicate(predicate) { event, stop ->
+                if (!context.isActive) {
+                    stop?.pointed?.value = true
+                    return@enumerateEventsMatchingPredicate
+                }
+                val currentEvent = event ?: return@enumerateEventsMatchingPredicate
+                val mapped = currentEvent.toCalendarEvent() ?: return@enumerateEventsMatchingPredicate
+                if (!visit(currentEvent.calendarItemIdentifier, mapped)) stop?.pointed?.value = true
             }
-
-            val currentEvent = event ?: return@enumerateEventsMatchingPredicate
-            val mapped = currentEvent.toCalendarEvent() ?: return@enumerateEventsMatchingPredicate
-            if (events.size == MAX_CALENDAR_PROVIDER_EVENTS) {
-                overflow = true
-                stop?.pointed?.value = true
-                return@enumerateEventsMatchingPredicate
-            }
-            events.add(mapped)
         }
-        coroutineContext.ensureActive()
-        if (overflow) {
-            throw CalendarProviderException(CalendarProviderFailure.TOO_MANY_EVENTS)
-        }
-        val sorted = events.sortedWith(CALENDAR_PROVIDER_EVENT_ORDER)
-        coroutineContext.ensureActive()
-        return sorted
     }
 
     private fun EKEvent.toCalendarEvent(): CalendarEvent? {

@@ -27,7 +27,6 @@ import androidx.compose.material3.TabRowDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -37,6 +36,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import com.udnahc.opentasks.data.extensions.dayOfWeekIndex
+import com.udnahc.opentasks.data.model.StoredTaskRange
 import com.udnahc.opentasks.data.model.RecurrenceType
 import com.udnahc.opentasks.ui.theme.OpenTasksTheme
 import com.udnahc.opentasks.ui.theme.PrimaryBlue
@@ -66,13 +66,15 @@ import opentasks.composeapp.generated.resources.none
 import opentasks.composeapp.generated.resources.reminder
 import opentasks.composeapp.generated.resources.repeat
 import opentasks.composeapp.generated.resources.time
+import opentasks.composeapp.generated.resources.task_date_range_invalid
 import opentasks.composeapp.generated.resources.today
 import org.jetbrains.compose.resources.DrawableResource
 import org.jetbrains.compose.resources.painterResource
 import org.jetbrains.compose.resources.stringResource
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun DateReminderSheetShell(
+internal fun DateReminderSheetShell(
     sheetState: androidx.compose.material3.SheetState,
     onDismiss: () -> Unit,
     content: @Composable ColumnScope.() -> Unit,
@@ -92,6 +94,7 @@ private fun DateReminderSheetContent(
     onSelectedTabChange: (Int) -> Unit,
     onDismiss: () -> Unit,
     onConfirm: () -> Unit,
+    canConfirm: Boolean,
     dateContent: @Composable () -> Unit,
     durationContent: @Composable () -> Unit,
 ) {
@@ -149,7 +152,7 @@ private fun DateReminderSheetContent(
                 )
             }
 
-            IconButton(onClick = onConfirm) {
+            IconButton(onClick = onConfirm, enabled = canConfirm) {
                 Icon(
                     painter = painterResource(Res.drawable.ic_check),
                     contentDescription = stringResource(Res.string.confirm),
@@ -163,208 +166,175 @@ private fun DateReminderSheetContent(
     }
 }
 
-@OptIn(ExperimentalMaterial3Api::class)
+internal data class DateReminderSelection(
+    val date: TaskEditorDateState,
+    val isAllDay: Boolean,
+    val recurrence: RecurrenceType,
+    val reminders: Set<ReminderOption>,
+    val remindersEdited: Boolean = false,
+)
+
 @Composable
-internal fun DateReminderBottomSheet(
+internal fun DateReminderEditor(
     currentDate: LocalDate,
-    selectedDay: Int,
-    selectedMonth: Int,
-    selectedYear: Int,
-    selectedHour: Int,
-    selectedMinute: Int,
-    selectedReminders: Set<ReminderOption>,
-    selectedRecurrence: RecurrenceType,
-    initialDurationReminders: String = "",
-    initialEndHour: Int = -1,
-    initialEndMinute: Int = 0,
-    initialDurationDaySpan: Int = 0,
-    initialIsAllDay: Boolean = false,
-    initialTab: Int = 0,
-    onDaySelected: (day: Int, month: Int, year: Int) -> Unit,
-    onTimeSelected: (hour: Int, minute: Int) -> Unit,
-    onEndTimeSelected: (hour: Int, minute: Int) -> Unit = { _, _ -> },
-    onAllDayChanged: (Boolean) -> Unit = {},
-    onRemindersSelected: (Set<ReminderOption>) -> Unit,
-    onRecurrenceSelected: (RecurrenceType) -> Unit,
-    onDurationRemindersChanged: (String) -> Unit = {},
+    initialDate: TaskEditorDateState,
+    storedRange: StoredTaskRange? = null,
+    initialIsAllDay: Boolean,
+    initialRecurrence: RecurrenceType,
+    dateReminders: String,
+    durationReminders: String,
+    initialDuration: Boolean,
     onDismiss: () -> Unit,
-    onConfirm: () -> Unit,
+    onConfirm: (selection: DateReminderSelection, isDuration: Boolean) -> Unit,
 ) {
-    val sheetState =
-        androidx.compose.material3.rememberModalBottomSheetState(skipPartiallyExpanded = true)
-    var selectedTab by remember { mutableIntStateOf(initialTab) }
+    var duration by remember { mutableStateOf(initialDuration) }
+    var dateDraft by remember {
+        mutableStateOf(DateReminderSelection(
+            date = initialDate.copy(endDeadline = null, pendingEndHour = -1, pendingEndMinute = 0),
+            isAllDay = !initialDuration && initialIsAllDay,
+            recurrence = initialRecurrence,
+            reminders = dateReminders.toReminderSet(),
+        ))
+    }
+    var durationDraft by remember {
+        val start = if (initialDuration && initialDate.deadline != null) initialDate else {
+            initialDate.selectDate(currentDate.dayOfMonth, currentDate.monthNumber, currentDate.year)
+                .selectStartTime(16, 0)
+        }
+        mutableStateOf(DateReminderSelection(
+            date = if (start.endDeadline == null) start.selectEndTime(17, 0) else start,
+            isAllDay = initialDuration && initialIsAllDay,
+            recurrence = initialRecurrence,
+            reminders = durationReminders.toReminderSet(),
+        ))
+    }
+    val active = if (duration) durationDraft else dateDraft
     var showTimePicker by remember { mutableStateOf(false) }
     var showReminderDialog by remember { mutableStateOf(false) }
     var showRepeatDialog by remember { mutableStateOf(false) }
-    var dateRecurrence by remember { mutableStateOf(selectedRecurrence) }
+    var showDurationDate by remember { mutableStateOf(false) }
 
-    // Per-tab reminder state (prevents cross-tab contamination)
-    var dateTabReminders by remember {
-        mutableStateOf(if (initialTab == 0) selectedReminders else setOf(ReminderOption.ON_TIME))
-    }
-    var durationTabReminders by remember {
-        mutableStateOf(if (initialTab == 1) selectedReminders else setOf(ReminderOption.ON_TIME))
-    }
-    val activeReminders = if (selectedTab == 0) dateTabReminders else durationTabReminders
-
-    // Duration tab state
-    var durDay by remember { mutableIntStateOf(if (initialTab == 1 && selectedDay > 0) selectedDay else currentDate.dayOfMonth) }
-    var durMonth by remember { mutableIntStateOf(if (initialTab == 1 && selectedMonth > 0) selectedMonth else currentDate.monthNumber) }
-    var durYear by remember { mutableIntStateOf(if (initialTab == 1 && selectedYear > 0) selectedYear else currentDate.year) }
-    var durStartHour by remember { mutableIntStateOf(if (initialTab == 1 && selectedHour >= 0) selectedHour else 16) }
-    var durStartMinute by remember { mutableIntStateOf(if (initialTab == 1) selectedMinute else 0) }
-    var durEndHour by remember { mutableIntStateOf(if (initialTab == 1 && initialEndHour >= 0) initialEndHour else 17) }
-    var durEndMinute by remember { mutableIntStateOf(if (initialTab == 1) initialEndMinute else 0) }
-    var durAllDay by remember { mutableStateOf(if (initialTab == 1) initialIsAllDay else false) }
-    var durRecurrence by remember { mutableStateOf(dateRecurrence) }
-    var showDurDateDialog by remember { mutableStateOf(false) }
-    var showDurTimeDialog by remember { mutableStateOf(false) }
-    var showDurRepeatDialog by remember { mutableStateOf(false) }
-
-    DateReminderSheetShell(
-        sheetState = sheetState,
+    val durationDate = durationDraft.date
+    val confirmedDate = if (duration && active.isAllDay) active.date.selectStartTime(0, 0) else active.date
+    DateReminderSheetContent(
+        selectedTab = if (duration) 1 else 0,
+        onSelectedTabChange = { duration = it == 1 },
         onDismiss = onDismiss,
-    ) {
-        DateReminderSheetContent(
-            selectedTab = selectedTab,
-            onSelectedTabChange = { selectedTab = it },
-            onDismiss = onDismiss,
-            onConfirm = {
-                if (selectedTab == 1) {
-                    onDaySelected(durDay, durMonth, durYear)
-                    if (durAllDay) onTimeSelected(0, 0) else onTimeSelected(durStartHour, durStartMinute)
-                    onEndTimeSelected(durEndHour, durEndMinute)
-                    onAllDayChanged(durAllDay)
-                    onRemindersSelected(durationTabReminders)
-                    onRecurrenceSelected(durRecurrence)
-                    onDurationRemindersChanged(durationTabReminders.toRemindersString())
-                } else {
-                    onRemindersSelected(dateTabReminders)
-                    onRecurrenceSelected(dateRecurrence)
-                    onDurationRemindersChanged("")
-                }
-                onConfirm()
-            },
-            dateContent = {
-                DateTabContent(
-                    currentDate = currentDate,
-                    selectedDay = selectedDay,
-                    selectedMonth = selectedMonth,
-                    selectedYear = selectedYear,
-                    selectedHour = selectedHour,
-                    selectedMinute = selectedMinute,
-                    selectedReminders = activeReminders,
-                    selectedRecurrence = dateRecurrence,
-                    onDaySelected = onDaySelected,
-                    onShowTimePicker = { showTimePicker = true },
-                    onShowReminderDialog = { showReminderDialog = true },
-                    onShowRepeatDialog = { showRepeatDialog = true },
+        canConfirm = confirmedDate.deadline != null && confirmedDate.isValidRange(storedRange),
+        onConfirm = { onConfirm(active.copy(date = confirmedDate), duration) },
+        dateContent = {
+            DateTabContent(
+                currentDate = currentDate,
+                selectedDay = dateDraft.date.selectedDay,
+                selectedMonth = dateDraft.date.selectedMonth,
+                selectedYear = dateDraft.date.selectedYear,
+                selectedHour = dateDraft.date.selectedHour,
+                selectedMinute = dateDraft.date.selectedMinute,
+                selectedReminders = dateDraft.reminders,
+                selectedRecurrence = dateDraft.recurrence,
+                onDaySelected = { day, month, year ->
+                    dateDraft = dateDraft.copy(date = dateDraft.date.selectDate(day, month, year))
+                },
+                onShowTimePicker = { showTimePicker = true },
+                onShowReminderDialog = { showReminderDialog = true },
+                onShowRepeatDialog = { showRepeatDialog = true },
+            )
+        },
+        durationContent = {
+            DurationTabContent(
+                currentDate = currentDate,
+                selectedDay = durationDate.selectedDay,
+                selectedMonth = durationDate.selectedMonth,
+                selectedYear = durationDate.selectedYear,
+                startHour = durationDate.selectedHour,
+                startMinute = durationDate.selectedMinute,
+                endHour = durationDate.endHour,
+                endMinute = durationDate.endMinute,
+                daySpan = durationDate.civilDaySpan,
+                isAllDay = durationDraft.isAllDay,
+                selectedReminders = durationDraft.reminders,
+                selectedRecurrence = durationDraft.recurrence,
+                onAllDayChanged = { durationDraft = durationDraft.copy(isAllDay = it) },
+                onShowDateDialog = { showDurationDate = true },
+                onShowTimeDialog = { showTimePicker = true },
+                onShowReminderDialog = { showReminderDialog = true },
+                onShowRepeatDialog = { showRepeatDialog = true },
+                onClearReminders = {
+                    durationDraft = durationDraft.copy(reminders = emptySet(), remindersEdited = true)
+                },
+            )
+            if (!confirmedDate.isValidRange(storedRange)) {
+                Text(
+                    text = stringResource(Res.string.task_date_range_invalid),
+                    color = MaterialTheme.colorScheme.error,
+                    modifier = Modifier.padding(horizontal = OpenTasksTheme.dimens.paddingXLarge),
                 )
-            },
-            durationContent = {
-                DurationTabContent(
-                    currentDate = currentDate,
-                    selectedDay = durDay,
-                    selectedMonth = durMonth,
-                    selectedYear = durYear,
-                    startHour = durStartHour,
-                    startMinute = durStartMinute,
-                    endHour = durEndHour,
-                    endMinute = durEndMinute,
-                    daySpan = initialDurationDaySpan,
-                    isAllDay = durAllDay,
-                    selectedReminders = activeReminders,
-                    selectedRecurrence = durRecurrence,
-                    onAllDayChanged = { durAllDay = it },
-                    onShowDateDialog = { showDurDateDialog = true },
-                    onShowTimeDialog = { showDurTimeDialog = true },
-                    onShowReminderDialog = { showReminderDialog = true },
-                    onShowRepeatDialog = { showDurRepeatDialog = true },
-                    onClearReminders = { durationTabReminders = emptySet() },
-                )
-            },
-        )
-    }
-
-    if (showDurDateDialog) {
+            }
+        },
+    )
+    if (showDurationDate) {
         DurationDateDialog(
             currentDate = currentDate,
-            selectedDay = durDay,
-            selectedMonth = durMonth,
-            selectedYear = durYear,
+            selectedDay = durationDate.selectedDay,
+            selectedMonth = durationDate.selectedMonth,
+            selectedYear = durationDate.selectedYear,
             onDaySelected = { day, month, year ->
-                durDay = day
-                durMonth = month
-                durYear = year
+                durationDraft = durationDraft.copy(date = durationDate.selectDate(day, month, year))
             },
-            onDismiss = { showDurDateDialog = false },
+            onDismiss = { showDurationDate = false },
         )
     }
-
-    if (showDurTimeDialog) {
+    if (showTimePicker && duration) {
         DurationTimeRangeDialog(
-            startHour = durStartHour,
-            startMinute = durStartMinute,
-            endHour = durEndHour,
-            endMinute = durEndMinute,
+            startHour = durationDate.selectedHour,
+            startMinute = durationDate.selectedMinute,
+            endHour = durationDate.endHour,
+            endMinute = durationDate.endMinute,
             onConfirm = { sh, sm, eh, em ->
-                durStartHour = sh
-                durStartMinute = sm
-                durEndHour = eh
-                durEndMinute = em
-                showDurTimeDialog = false
+                durationDraft = durationDraft.copy(date = durationDate.selectStartTime(sh, sm).selectEndTime(eh, em))
+                showTimePicker = false
             },
-            onDismiss = { showDurTimeDialog = false },
+            onDismiss = { showTimePicker = false },
         )
-    }
-
-    if (showDurRepeatDialog) {
-        DurationRepeatDialog(
-            selected = durRecurrence,
-            selectedDay = durDay,
-            selectedMonth = durMonth,
-            selectedYear = durYear,
-            onSelected = {
-                durRecurrence = it
-                showDurRepeatDialog = false
-            },
-            onDismiss = { showDurRepeatDialog = false },
-        )
-    }
-
-    if (showTimePicker) {
+    } else if (showTimePicker) {
         TimePickerDialog(
-            initialHour = if (selectedHour >= 0) selectedHour else 1,
-            initialMinute = if (selectedMinute >= 0) selectedMinute else 0,
+            initialHour = dateDraft.date.selectedHour,
+            initialMinute = dateDraft.date.selectedMinute,
             onConfirm = { hour, minute ->
-                onTimeSelected(hour, minute)
+                dateDraft = dateDraft.copy(date = dateDraft.date.selectStartTime(hour, minute))
                 showTimePicker = false
             },
             onDismiss = { showTimePicker = false },
         )
     }
-
     if (showReminderDialog) {
         ReminderDialog(
-            selected = activeReminders,
-            onConfirm = { newReminders ->
-                if (selectedTab == 0) {
-                    dateTabReminders = newReminders
-                } else {
-                    durationTabReminders = newReminders
-                }
+            selected = active.reminders,
+            onConfirm = { reminders ->
+                val updated = active.copy(reminders = reminders, remindersEdited = true)
+                if (duration) durationDraft = updated else dateDraft = updated
                 showReminderDialog = false
             },
             onDismiss = { showReminderDialog = false },
         )
     }
-
-    if (showRepeatDialog) {
-        RepeatDialog(
-            selected = dateRecurrence,
+    if (showRepeatDialog && duration) {
+        DurationRepeatDialog(
+            selected = durationDraft.recurrence,
+            selectedDay = durationDate.selectedDay,
+            selectedMonth = durationDate.selectedMonth,
+            selectedYear = durationDate.selectedYear,
             onSelected = {
-                dateRecurrence = it
-                durRecurrence = it
+                durationDraft = durationDraft.copy(recurrence = it)
+                showRepeatDialog = false
+            },
+            onDismiss = { showRepeatDialog = false },
+        )
+    } else if (showRepeatDialog) {
+        RepeatDialog(
+            selected = dateDraft.recurrence,
+            onSelected = {
+                dateDraft = dateDraft.copy(recurrence = it)
                 showRepeatDialog = false
             },
             onDismiss = { showRepeatDialog = false },

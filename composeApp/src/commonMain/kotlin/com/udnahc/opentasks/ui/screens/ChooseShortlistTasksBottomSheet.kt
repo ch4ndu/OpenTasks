@@ -22,6 +22,8 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -39,6 +41,7 @@ import com.udnahc.opentasks.domain.usecase.task.ShortlistSuggestion
 import com.udnahc.opentasks.ui.theme.OpenTasksTheme
 import com.udnahc.opentasks.ui.theme.PrimaryBlue
 import com.udnahc.opentasks.viewmodel.ShortlistChooserState
+import com.udnahc.opentasks.viewmodel.ShortlistViewModel
 import com.udnahc.opentasks.viewmodel.ShortlistRow
 import opentasks.composeapp.generated.resources.Res
 import opentasks.composeapp.generated.resources.add
@@ -60,7 +63,7 @@ import org.jetbrains.compose.resources.stringResource
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun ChooseShortlistTasksBottomSheet(
-    state: ShortlistChooserState,
+    viewModel: ShortlistViewModel,
     pendingTaskIds: Set<String>,
     onAdd: (Task) -> Unit,
     onDismiss: () -> Unit,
@@ -70,7 +73,12 @@ fun ChooseShortlistTasksBottomSheet(
         sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
         containerColor = MaterialTheme.colorScheme.surface,
     ) {
+        var showAllTasks by rememberSaveable { mutableStateOf(false) }
+        val projection = remember(viewModel, showAllTasks) { viewModel.chooserState(showAllTasks) }
+        val state by projection.collectAsState(ShortlistChooserState())
         ChooseShortlistTasksContent(
+            showAllTasks = showAllTasks,
+            onTabSelected = { showAllTasks = it },
             state = state,
             pendingTaskIds = pendingTaskIds,
             onAdd = onAdd,
@@ -82,12 +90,13 @@ fun ChooseShortlistTasksBottomSheet(
 @Composable
 internal fun ChooseShortlistTasksContent(
     state: ShortlistChooserState,
+    showAllTasks: Boolean,
+    onTabSelected: (Boolean) -> Unit,
     pendingTaskIds: Set<String>,
     onAdd: (Task) -> Unit,
     onDone: () -> Unit,
 ) {
     val dimens = OpenTasksTheme.dimens
-    var showAllTasks by rememberSaveable { mutableStateOf(false) }
     Column(
         modifier = Modifier
             .fillMaxWidth()
@@ -111,7 +120,7 @@ internal fun ChooseShortlistTasksContent(
             listOf(false, true).forEachIndexed { index, isAllTasks ->
                 SegmentedButton(
                     selected = showAllTasks == isAllTasks,
-                    onClick = { showAllTasks = isAllTasks },
+                    onClick = { onTabSelected(isAllTasks) },
                     shape = SegmentedButtonDefaults.itemShape(index, 2),
                     colors = SegmentedButtonDefaults.colors(
                         activeContainerColor = PrimaryBlue,

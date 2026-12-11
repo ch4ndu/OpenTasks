@@ -315,7 +315,7 @@ val sharedModule = module {
     single { FetchCalendarEventsUseCase(get()) }
     single { ParseCsvUseCase() }
     single { ParseIcsUseCase() }
-    single { TaskReminderEligibilityUseCase() }
+    single { TaskReminderEligibilityUseCase(get(), get()) }
     single { ParseQuickTaskInputUseCase() }
     single { GenerateCsvExportUseCase(get(), get()) }
     single { GenerateIcsExportUseCase(get()) }

@@ -2,6 +2,7 @@ package com.udnahc.opentasks.widget
 
 import android.content.ComponentName
 import android.content.Intent
+import android.net.Uri
 import android.os.Build
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.unit.dp
@@ -54,10 +55,20 @@ private fun mainIntent(
         flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
     }
 
-private fun filterPickerIntent(appWidgetId: Int): Intent =
+private fun filterPickerIntent(appWidgetId: Int, accountId: String?, boundaryEpoch: Long): Intent =
     Intent().apply {
         component = ComponentName(PKG, "$PKG.widget.WidgetFilterPickerActivity")
+        // PendingIntent identity ignores extras. Keep an older rendered action bound to its origin.
+        data = Uri.Builder()
+            .scheme("opentasks")
+            .authority("widget-filter")
+            .appendPath(appWidgetId.toString())
+            .appendPath(accountId.orEmpty())
+            .appendPath(boundaryEpoch.toString())
+            .build()
         putExtra(AppWidgetManager.EXTRA_APPWIDGET_ID, appWidgetId)
+        if (accountId != null) putExtra(EXTRA_ACCOUNT_ID, accountId)
+        putExtra(EXTRA_BOUNDARY_EPOCH, boundaryEpoch)
         flags = Intent.FLAG_ACTIVITY_NEW_TASK
     }
 
@@ -113,7 +124,7 @@ fun TaskWidgetContent(
                 modifier = GlanceModifier
                     .padding(5.dp)
                     .defaultWeight()
-                    .clickable(actionStartActivity(filterPickerIntent(appWidgetId))),
+                    .clickable(actionStartActivity(filterPickerIntent(appWidgetId, accountId, boundaryEpoch))),
             )
             Text(
                 text = "+",

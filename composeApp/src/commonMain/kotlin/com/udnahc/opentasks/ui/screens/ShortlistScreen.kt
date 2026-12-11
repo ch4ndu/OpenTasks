@@ -105,9 +105,8 @@ fun ShortlistScreen(
     )
 
     if (showChooser) {
-        val chooserState by viewModel.chooserState.collectAsState()
         ChooseShortlistTasksBottomSheet(
-            state = chooserState,
+            viewModel = viewModel,
             pendingTaskIds = pendingTaskIds,
             onAdd = { viewModel.setShortlisted(it.id, true) },
             onDismiss = { showChooser = false },

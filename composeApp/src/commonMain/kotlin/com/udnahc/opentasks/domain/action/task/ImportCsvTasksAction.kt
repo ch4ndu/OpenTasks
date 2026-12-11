@@ -9,10 +9,11 @@ import com.udnahc.opentasks.data.model.AppConstants
 import com.udnahc.opentasks.data.model.Category
 import com.udnahc.opentasks.data.model.Task
 import com.udnahc.opentasks.data.model.TaskStatus
+import com.udnahc.opentasks.data.repository.ImportedTaskTimes
 import com.udnahc.opentasks.data.repository.CategoryRepository
 import com.udnahc.opentasks.data.repository.TaskRepository
 import com.udnahc.opentasks.domain.action.reminder.RebuildReminderQueueAction
-import kotlin.coroutines.cancellation.CancellationException
+import kotlin.time.Instant
 import org.lighthousegames.logging.logging
 
 private val log = logging("ImportCsvTasksAction")
@@ -33,71 +34,54 @@ class ImportCsvTasksAction(
 
             val categoryCache = mutableMapOf<String, String>()
             val now = localNow()
-            var importedCount = 0
-            val importedTaskIds = mutableListOf<String>()
             val identityBatch = ImportedIdentityBatch()
             val consumedLegacyAliases = mutableSetOf<String>()
 
-            for (csvTask in tasks) {
-                val identity = identityBatch.nextCsv(csvTask)
-                if (taskRepository.getTaskByExternalId(identity.canonicalId) != null) continue
-                val legacyMatch = identity.legacyAlias !in consumedLegacyAliases &&
-                        taskRepository.getTaskByExternalId(identity.legacyAlias) != null
-                if (legacyMatch) {
-                    consumedLegacyAliases.add(identity.legacyAlias)
-                    continue
-                }
-
-                val categoryId = resolveCategory(csvTask.listName, categoryCache)
-
-                // Convert external UTC timestamps to local millis for repository
-                val task = Task(
-                    title = csvTask.title,
-                    content = csvTask.content,
-                    priority = csvTask.priority,
-                    deadline = (csvTask.startDate ?: csvTask.dueDate)?.let { utcToLocal(it) },
-                    endDeadline = if (csvTask.startDate != null && csvTask.dueDate != null) {
-                        utcToLocal(csvTask.dueDate)
-                    } else {
-                        null
-                    },
-                    isAllDay = csvTask.isAllDay,
-                    status = if (csvTask.isCompleted) TaskStatus.DONE else TaskStatus.TODO,
-                    completedAt = if (csvTask.isCompleted) {
-                        csvTask.completedAt?.let { utcToLocal(it) } ?: now
-                    } else {
-                        null
-                    },
-                    recurrenceType = csvTask.recurrenceType,
-                    categoryId = categoryId,
-                    durationReminders = csvTask.durationReminders,
-                    sourceExternalId = identity.canonicalId,
-                    createdAt = if (csvTask.createdAt > 0) utcToLocal(csvTask.createdAt) else now,
-                    updatedAt = now,
-                )
-                taskWriteCoordinator.create(task)
-                importedTaskIds += task.id
-                importedCount++
-            }
-
-            val scheduleImported: suspend () -> Unit = {
-                for (id in importedTaskIds) {
-                    try {
-                        scheduleTaskRemindersAction(id)
-                    } catch (error: CancellationException) {
-                        throw error
-                    } catch (error: Exception) {
-                        log.w(error) { "Reminder scheduling failed after import" }
+            importWithReminderMaintenance(
+                accountBoundaryExecutor, scheduleTaskRemindersAction, rebuildReminderQueueAction,
+            ) { committedIds ->
+                for (csvTask in tasks) {
+                    val identity = identityBatch.nextCsv(csvTask)
+                    if (taskRepository.getTaskByExternalId(identity.canonicalId) != null) continue
+                    val legacyMatch = identity.legacyAlias !in consumedLegacyAliases &&
+                            taskRepository.getTaskByExternalId(identity.legacyAlias) != null
+                    if (legacyMatch) {
+                        consumedLegacyAliases.add(identity.legacyAlias)
+                        continue
                     }
+
+                    val categoryId = resolveCategory(csvTask.listName, categoryCache)
+
+                    val times = ImportedTaskTimes(
+                        deadlineUtc = csvTask.startDate ?: csvTask.dueDate,
+                        endDeadlineUtc = csvTask.dueDate.takeIf { csvTask.startDate != null },
+                        completedAtUtc = csvTask.completedAt.takeIf { csvTask.isCompleted },
+                        createdAtUtc = csvTask.createdAt.takeUnless { it == Instant.DISTANT_PAST.toEpochMilliseconds() },
+                    )
+                    val task = Task(
+                        title = csvTask.title,
+                        content = csvTask.content,
+                        priority = csvTask.priority,
+                        deadline = times.deadlineUtc?.let { utcToLocal(it) },
+                        endDeadline = times.endDeadlineUtc?.let(::utcToLocal),
+                        isAllDay = csvTask.isAllDay,
+                        status = if (csvTask.isCompleted) TaskStatus.DONE else TaskStatus.TODO,
+                        completedAt = if (csvTask.isCompleted) {
+                            csvTask.completedAt?.let { utcToLocal(it) } ?: now
+                        } else {
+                            null
+                        },
+                        recurrenceType = csvTask.recurrenceType,
+                        categoryId = categoryId,
+                        durationReminders = csvTask.durationReminders,
+                        sourceExternalId = identity.canonicalId,
+                        createdAt = times.createdAtUtc?.let(::utcToLocal) ?: now,
+                        updatedAt = now,
+                    )
+                    taskWriteCoordinator.createImported(task, times)
+                    committedIds += task.id
                 }
             }
-            if (rebuildReminderQueueAction != null) {
-                rebuildReminderQueueAction.afterRecordChangeResult(scheduleImported)
-            } else {
-                scheduleImported()
-            }
-            log.d { "Imported $importedCount CSV tasks" }
-            importedCount
         }
 
     private suspend fun resolveCategory(

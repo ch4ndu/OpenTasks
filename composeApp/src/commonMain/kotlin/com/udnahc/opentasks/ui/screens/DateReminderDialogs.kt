@@ -82,7 +82,9 @@ internal fun <T> MultiSelectReminderDialog(
     optionLabel: @Composable (T) -> String,
     onConfirm: (Set<T>) -> Unit,
     onDismiss: () -> Unit,
+    onUnchanged: () -> Unit = { onConfirm(selected) },
 ) {
+    var edited by remember { mutableStateOf(false) }
     var localSelected by remember { mutableStateOf(selected) }
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -99,6 +101,7 @@ internal fun <T> MultiSelectReminderDialog(
                         label = optionLabel(option),
                         isSelected = isSelected,
                         onClick = {
+                            edited = true
                             localSelected = if (option == noneOption) {
                                 emptySet()
                             } else {
@@ -115,7 +118,7 @@ internal fun <T> MultiSelectReminderDialog(
         },
         confirmButton = {
             DialogOkTextButton(onClick = {
-                onConfirm(localSelected)
+                if (edited) onConfirm(localSelected) else onUnchanged()
             })
         },
         dismissButton = {
@@ -137,6 +140,7 @@ internal fun ReminderDialog(
         optionLabel = { option -> stringResource(option.labelRes) },
         onConfirm = onConfirm,
         onDismiss = onDismiss,
+        onUnchanged = onDismiss,
     )
 }
 

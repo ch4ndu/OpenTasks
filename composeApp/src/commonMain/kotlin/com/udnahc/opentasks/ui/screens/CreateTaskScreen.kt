@@ -68,6 +68,7 @@ import com.udnahc.opentasks.data.attachment.PickedImage
 import com.udnahc.opentasks.data.model.Attachment
 import com.udnahc.opentasks.data.model.AppConstants
 import com.udnahc.opentasks.data.model.Category
+import com.udnahc.opentasks.data.model.StoredTaskRange
 import com.udnahc.opentasks.data.model.RecurrenceType
 import com.udnahc.opentasks.data.model.SubtaskItem
 import com.udnahc.opentasks.data.model.Task
@@ -132,11 +133,6 @@ private fun <T : Enum<T>> enumStateSaver(
     restore = { name ->
         mutableStateOf(entries.firstOrNull { it.name == name } ?: fallback)
     },
-)
-
-private val reminderStateSaver: Saver<MutableState<Set<ReminderOption>>, String> = Saver(
-    save = { state -> state.value.toRemindersString() },
-    restore = { serialized -> mutableStateOf(serialized.toReminderSet()) },
 )
 
 private val taskEditorDateStateSaver = listSaver<MutableState<TaskEditorDateState>, Long>(
@@ -207,6 +203,7 @@ fun CreateTaskScreen(
     onShortlistChange: ((Boolean) -> Unit)? = null,
     onOpenSourceNote: (() -> Unit)? = null,
     onExternalLaunchFailure: () -> Unit = {},
+    storedRange: StoredTaskRange? = null,
 ) {
     CreateTaskContent(
         onBack = onBack,
@@ -220,6 +217,7 @@ fun CreateTaskScreen(
         initialMonth = initialMonth,
         initialYear = initialYear,
         editTask = editTask,
+        storedRange = storedRange,
         retainedFormData = retainedFormData,
         categories = categories,
         filteredCategories = filteredCategories,
@@ -281,6 +279,7 @@ private fun CreateTaskContent(
     onShortlistChange: ((Boolean) -> Unit)? = null,
     onOpenSourceNote: (() -> Unit)? = null,
     onExternalLaunchFailure: () -> Unit = {},
+    storedRange: StoredTaskRange? = null,
 ) {
     val stateKey = editTask?.id ?: listOf(
         initialPriority.name,
@@ -362,8 +361,12 @@ private fun CreateTaskContent(
             if (!code.endsWith("_unavailable")) imageError = true
         },
     )
+    var showDateSheet by remember { mutableStateOf(false) }
+    val dismissDateSheet = { showDateSheet = false }
     fun requestBack() {
-        if (confirmDiscardPendingImagesOnBack && pendingImages.isNotEmpty()) {
+        if (showDateSheet) {
+            dismissDateSheet()
+        } else if (confirmDiscardPendingImagesOnBack && pendingImages.isNotEmpty()) {
             showDiscardPendingImagesConfirm = true
         } else {
             onBack()
@@ -401,7 +404,6 @@ private fun CreateTaskContent(
     }
 
     // Date & Reminder state
-    var showDateSheet by remember { mutableStateOf(false) }
     var dateState by rememberSaveable(stateKey, saver = taskEditorDateStateSaver) {
         mutableStateOf(
             initialTaskEditorDateState(
@@ -412,13 +414,13 @@ private fun CreateTaskContent(
             ),
         )
     }
-    var selectedReminders by rememberSaveable(stateKey, saver = reminderStateSaver) {
-        val initial = if (seededFormData?.durationReminders?.isNotBlank() == true) {
-            seededFormData.durationReminders.toReminderSet()
-        } else {
-            seededFormData?.dateReminders?.toReminderSet() ?: emptySet()
-        }
-        mutableStateOf(initial.ifEmpty { setOf(ReminderOption.ON_TIME) })
+    var dateReminders by rememberSaveable(stateKey) {
+        val initial = seededFormData?.dateReminders.orEmpty()
+        val defaultOnTime = editTask == null && initial.isEmpty() && seededFormData?.durationReminders.isNullOrEmpty()
+        mutableStateOf(if (defaultOnTime) "0" else initial)
+    }
+    var remindersEdited by rememberSaveable(stateKey) {
+        mutableStateOf(seededFormData?.remindersEdited ?: true)
     }
     var selectedRecurrence by rememberSaveable(
         stateKey,
@@ -426,11 +428,17 @@ private fun CreateTaskContent(
     ) {
         mutableStateOf(initialRecurrenceValue)
     }
-    val reminderDays = rememberSaveable(stateKey) { seededFormData?.reminderDays ?: 0 }
+    var reminderDays by rememberSaveable(stateKey) { mutableIntStateOf(seededFormData?.reminderDays ?: 0) }
     var durationReminders by rememberSaveable(stateKey) {
         mutableStateOf(
             seededFormData?.durationReminders ?: ""
         )
+    }
+    var durationTab by rememberSaveable(stateKey) {
+        mutableStateOf(dateState.endDeadline != null || durationReminders.isNotBlank())
+    }
+    val selectedReminders = remember(dateReminders, durationReminders, durationTab) {
+        (if (durationTab) durationReminders else dateReminders).toReminderSet()
     }
     var isAllDay by rememberSaveable(stateKey) {
         mutableStateOf(seededFormData?.isAllDay ?: false)
@@ -472,11 +480,13 @@ private fun CreateTaskContent(
                     eventStatus = eventStatus,
                     attendees = attendees,
                     durationReminders = durationReminders,
-                    dateReminders = if (durationReminders.isBlank()) selectedReminders.toRemindersString() else "",
+                    dateReminders = dateReminders,
+                    remindersEdited = remindersEdited,
                     pendingImages = pendingImages,
                 ),
                 dateState = dateState,
                 status = status,
+                storedRange = storedRange,
             )
             if (result is TaskFormBuildResult.Ready) onSave(result.formData)
         }
@@ -573,10 +583,13 @@ private fun CreateTaskContent(
                 onToggleComplete = {
                     status = toggleTaskEditorCompletionStatus(status, completionRestoreStatus)
                 },
-                onClearDate = { dateState = dateState.clearDate() },
+                onClearDate = {
+                    dateState = dateState.clearDate()
+                    durationTab = false
+                },
                 onClick = { showDateSheet = true },
             )
-            if (!dateState.isValidRange) {
+            if (!dateState.isValidRange(storedRange)) {
                 Text(
                     text = stringResource(Res.string.task_date_range_invalid),
                     color = MaterialTheme.colorScheme.error,
@@ -693,37 +706,33 @@ private fun CreateTaskContent(
     }
 
     if (showDateSheet) {
-        DateReminderBottomSheet(
-            currentDate = currentDate,
-            selectedDay = dateState.selectedDay,
-            selectedMonth = dateState.selectedMonth,
-            selectedYear = dateState.selectedYear,
-            selectedHour = dateState.selectedHour,
-            selectedMinute = dateState.selectedMinute,
-            selectedReminders = selectedReminders,
-            selectedRecurrence = selectedRecurrence,
-            initialDurationReminders = durationReminders,
-            initialEndHour = dateState.endHour,
-            initialEndMinute = dateState.endMinute,
-            initialDurationDaySpan = dateState.civilDaySpan,
-            initialIsAllDay = isAllDay,
-            initialTab = if (dateState.endDeadline != null || durationReminders.isNotBlank()) 1 else 0,
-            onDaySelected = { day, month, year ->
-                dateState = dateState.selectDate(day, month, year)
-            },
-            onTimeSelected = { hour, minute ->
-                dateState = dateState.selectStartTime(hour, minute)
-            },
-            onEndTimeSelected = { hour, minute ->
-                dateState = dateState.selectEndTime(hour, minute)
-            },
-            onAllDayChanged = { isAllDay = it },
-            onRemindersSelected = { selectedReminders = it },
-            onRecurrenceSelected = { selectedRecurrence = it },
-            onDurationRemindersChanged = { durationReminders = it },
-            onDismiss = { showDateSheet = false },
-            onConfirm = { showDateSheet = false },
-        )
+        DateReminderSheetShell(rememberModalBottomSheetState(skipPartiallyExpanded = true), dismissDateSheet) {
+            DateReminderEditor(
+                currentDate = currentDate,
+                initialDate = dateState,
+                storedRange = storedRange,
+                initialIsAllDay = isAllDay,
+                initialRecurrence = selectedRecurrence,
+                dateReminders = if (editTask == null && durationTab && dateReminders.isEmpty()) "0" else dateReminders,
+                durationReminders = if (editTask == null && !durationTab && durationReminders.isEmpty()) "0" else durationReminders,
+                initialDuration = durationTab,
+                onDismiss = dismissDateSheet,
+                onConfirm = { selection, isDuration ->
+                    dateState = selection.date
+                    isAllDay = selection.isAllDay
+                    selectedRecurrence = selection.recurrence
+                    if (selection.remindersEdited || (editTask == null && durationTab != isDuration)) {
+                        val offsets = selection.reminders.toRemindersString()
+                        dateReminders = if (isDuration) "" else offsets
+                        durationReminders = if (isDuration) offsets else ""
+                        reminderDays = 0
+                        remindersEdited = true
+                    }
+                    durationTab = isDuration
+                    dismissDateSheet()
+                },
+            )
+        }
     }
 
     if (showCategoryPicker) {
@@ -791,6 +800,7 @@ internal fun Task.toTaskFormData(): TaskFormData = TaskFormData(
     endDeadline = endDeadline,
     isAllDay = isAllDay,
     reminderDays = notifyBeforeValue,
+    remindersEdited = false,
     recurrence = recurrenceType,
     categoryId = categoryId,
     section = section,

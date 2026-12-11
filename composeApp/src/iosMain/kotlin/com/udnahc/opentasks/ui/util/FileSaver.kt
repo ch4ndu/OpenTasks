@@ -65,6 +65,7 @@ private class IosFileExportLauncher(
         if (isBusy) return false
         val lease = try {
             ExportLease(
+                completed = request.completed(),
                 directory = "${NSTemporaryDirectory()}opentasks-exports/${NSUUID().UUIDString}/",
             )
         } catch (_: Exception) {
@@ -240,7 +241,7 @@ private sealed interface ExportState {
     data object Disposed : ExportState
 }
 
-private data class ExportLease(val directory: String)
+private data class ExportLease(val directory: String, val completed: FileExportResult.Completed)
 
 private data class PreparedIosExport(val url: NSURL)
 
@@ -292,7 +293,7 @@ private class IosDocumentExportDelegate(
         controller: UIDocumentPickerViewController,
         didPickDocumentsAtURLs: List<*>,
     ) {
-        finish(FileExportResult.Completed())
+        finish(if (didPickDocumentsAtURLs.isEmpty()) FileExportResult.Cancelled else lease.completed)
     }
 
     override fun documentPickerWasCancelled(controller: UIDocumentPickerViewController) {

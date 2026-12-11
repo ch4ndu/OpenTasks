@@ -2,9 +2,13 @@ package com.udnahc.opentasks.widget
 
 import androidx.datastore.preferences.core.mutablePreferencesOf
 import com.udnahc.opentasks.data.auth.AccountBoundary
+import com.udnahc.opentasks.data.auth.CacheMode
+import com.udnahc.opentasks.data.auth.LOCAL_CACHE_OWNER_ID
+import com.udnahc.opentasks.widget.WidgetBoundaryMarker.ifCurrent
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
+import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
@@ -62,6 +66,46 @@ class WidgetBoundaryMarkerTest {
         WidgetBoundaryMarker.write(preferences, accountB)
         assertFalse(WidgetBoundaryMarker.matches(preferences, accountA))
         assertTrue(WidgetBoundaryMarker.matches(preferences, accountB))
+    }
+
+    @Test
+    fun missingOrMalformedFilterOriginIsRejected() {
+        assertNull(WidgetBoundaryMarker.filterOrigin(null, 0L))
+        assertNull(WidgetBoundaryMarker.filterOrigin(null, 7L))
+        assertNull(WidgetBoundaryMarker.filterOrigin(" ", 7L))
+        assertNull(WidgetBoundaryMarker.filterOrigin("account-a", 0L))
+        assertNull(WidgetBoundaryMarker.filterOrigin("account-a", -1L))
+    }
+
+    @Test
+    fun filterSelectionRunsForItsRenderedOwnerIncludingLocalMode() {
+        val local = boundary(LOCAL_CACHE_OWNER_ID, 7L).copy(
+            canonicalEndpoint = "",
+            serverInstanceId = "",
+            capabilityVersion = 0,
+            mode = CacheMode.LOCAL_ONLY,
+        )
+        for (current in listOf(boundary("account-a", 7L), local)) {
+            val origin = assertNotNull(WidgetBoundaryMarker.filterOrigin(current.accountId, current.boundaryEpoch))
+            val effects = mutableListOf<String>()
+            origin.ifCurrent(current) {
+                effects += "save"
+                effects += "refresh"
+            }
+            assertEquals(listOf("save", "refresh"), effects)
+        }
+    }
+
+    @Test
+    fun loadedPickerRejectsResumeOrSaveAfterOwnerOrEpochChanges() {
+        val origin = assertNotNull(WidgetBoundaryMarker.filterOrigin("account-a", 7L))
+        val category = origin.ifCurrent(boundary("account-a", 7L)) { "A's category" }
+        assertEquals("A's category", category)
+
+        for (changed in listOf(null, boundary("account-b", 7L), boundary("account-a", 8L))) {
+            assertNull(origin.ifCurrent(changed) { error("Stale category read or preference write") })
+            if (changed != null) assertFalse(WidgetBoundaryMarker.matches(origin, changed))
+        }
     }
 
     private fun boundary(accountId: String, boundaryEpoch: Long) = AccountBoundary(

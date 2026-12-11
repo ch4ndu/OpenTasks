@@ -7,6 +7,8 @@ import com.udnahc.opentasks.data.auth.AccountBoundaryRejectedException
 import com.udnahc.opentasks.data.attachment.PickedImage
 import com.udnahc.opentasks.data.model.NotifyBeforeUnit
 import com.udnahc.opentasks.data.model.Task
+import com.udnahc.opentasks.data.model.TaskEditorSnapshot
+import com.udnahc.opentasks.data.model.StoredTaskRange
 import com.udnahc.opentasks.data.model.TaskFormData
 import com.udnahc.opentasks.domain.action.attachment.AddTaskImageAction
 import com.udnahc.opentasks.domain.action.attachment.RemoveTaskImageAction
@@ -35,8 +37,11 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.flowOn
+import kotlinx.coroutines.flow.emitAll
+import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.onStart
+import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.ensureActive
@@ -49,6 +54,7 @@ sealed class TaskFormSaveEvent {
     data class Saved(
         val formData: TaskFormData,
         val postCommitWarning: PostCommitWarning? = null,
+        val committedTask: Task? = null,
     ) : TaskFormSaveEvent()
     data class TaskCreatedWithImageError(
         val taskId: String,
@@ -56,6 +62,7 @@ sealed class TaskFormSaveEvent {
         val failedImages: List<PickedImage>,
         val error: Throwable,
         val postCommitWarning: PostCommitWarning? = null,
+        val committedTask: Task? = null,
     ) : TaskFormSaveEvent()
 
     data class ImagesFailed(
@@ -63,6 +70,7 @@ sealed class TaskFormSaveEvent {
         val failedImages: List<PickedImage>,
         val error: Throwable,
         val postCommitWarning: PostCommitWarning? = null,
+        val committedTask: Task? = null,
     ) : TaskFormSaveEvent()
 
     data class Error(val error: Throwable) : TaskFormSaveEvent()
@@ -74,7 +82,12 @@ sealed class TaskFormSaveEvent {
 
 sealed interface TaskFormDestinationState {
     data object Loading : TaskFormDestinationState
-    data class Ready(val task: Task) : TaskFormDestinationState
+    data object ReadError : TaskFormDestinationState
+    data class Ready(
+        val task: Task,
+        val readFailed: Boolean = false,
+        val storedRange: StoredTaskRange? = null,
+    ) : TaskFormDestinationState
     data object Missing : TaskFormDestinationState
 }
 
@@ -127,26 +140,34 @@ class TaskFormViewModel(
         accountBoundaryExecutor,
     )
 
+    private val readGeneration = MutableStateFlow(0L)
+
     @OptIn(ExperimentalCoroutinesApi::class)
-    val destinationState: StateFlow<TaskFormDestinationState> = _taskId
-        .flatMapLatest { id ->
-            if (id == null) {
-                flowOf(TaskFormDestinationState.Loading)
-            } else {
-                observeTaskByIdUseCase(id)
-                    .map { task ->
-                        task?.let(TaskFormDestinationState::Ready)
-                            ?: TaskFormDestinationState.Missing
-                    }
-                    .onStart { emit(TaskFormDestinationState.Loading) }
-            }
+    val destinationState: StateFlow<TaskFormDestinationState> = _taskId.flatMapLatest { id ->
+        if (id == null) return@flatMapLatest flowOf(TaskFormDestinationState.Loading)
+        var retained: TaskFormDestinationState.Ready? = null
+        readGeneration.flatMapLatest {
+            flow { emitAll(observeTaskByIdUseCase.forEditor(id)) }
+                .flowOn(ioDispatcher)
+                .map<TaskEditorSnapshot?, TaskFormDestinationState> { snapshot ->
+                    val ready = snapshot?.let { TaskFormDestinationState.Ready(it.task, storedRange = it.storedRange) }
+                    retained = ready
+                    ready ?: TaskFormDestinationState.Missing
+                }
+                .onStart {
+                    emit(retained ?: TaskFormDestinationState.Loading)
+                }
+                .catch { error ->
+                    if (error is CancellationException) throw error
+                    emit(retained?.copy(readFailed = true)
+                        ?: TaskFormDestinationState.ReadError)
+                }
         }
-        .flowOn(Dispatchers.Default)
-        .stateIn(
-            viewModelScope,
-            SharingStarted.WhileSubscribed(5000),
-            TaskFormDestinationState.Loading,
-        )
+    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), TaskFormDestinationState.Loading)
+
+    fun retryLoad() {
+        readGeneration.update { it + 1 }
+    }
 
     @OptIn(ExperimentalCoroutinesApi::class)
     val editTaskImages = _taskId
@@ -224,12 +245,13 @@ class TaskFormViewModel(
                 val task = committed.value
                 val imageResult = savePendingImages(task.id)
                 if (imageResult.failedImages.isEmpty()) {
-                    publishSaveEvent(TaskFormSaveEvent.Saved(formData, committed.postCommitWarning))
+                    publishSaveEvent(TaskFormSaveEvent.Saved(formData, committed.postCommitWarning, task))
                 } else {
                     pendingTaskImageHandoff.put(task.id, imageResult.failedImages)
                     publishSaveEvent(
                         TaskFormSaveEvent.TaskCreatedWithImageError(
                             taskId = task.id,
+                            committedTask = task,
                             formData = formData,
                             failedImages = imageResult.failedImages,
                             error = imageResult.error,
@@ -261,7 +283,7 @@ class TaskFormViewModel(
                         )
                     }
                     is TaskWriteResult.Updated -> finishExistingTaskSave(
-                        taskId,
+                        result.task,
                         formData,
                         committed.postCommitWarning,
                     )
@@ -303,11 +325,11 @@ class TaskFormViewModel(
                         scope,
                     ),
                 )
-                when (committed.value) {
+                when (val result = committed.value) {
                     is TaskWriteResult.Updated -> {
                         _pendingFormCompletion.value = null
                         finishExistingTaskSave(
-                            pending.taskId,
+                            result.task,
                             pending.formData,
                             committed.postCommitWarning,
                         )
@@ -421,17 +443,18 @@ class TaskFormViewModel(
     }
 
     private suspend fun finishExistingTaskSave(
-        taskId: String,
+        task: Task,
         formData: TaskFormData,
         postCommitWarning: PostCommitWarning?,
     ) {
-        val imageResult = savePendingImages(taskId)
+        val imageResult = savePendingImages(task.id)
         if (imageResult.failedImages.isEmpty()) {
             _retainedFormDraft.value = null
-            publishSaveEvent(TaskFormSaveEvent.Saved(formData, postCommitWarning))
+            publishSaveEvent(TaskFormSaveEvent.Saved(formData, postCommitWarning, task))
         } else {
             publishSaveEvent(
                 TaskFormSaveEvent.ImagesFailed(
+                    committedTask = task,
                     formData = formData,
                     failedImages = imageResult.failedImages,
                     error = imageResult.error,

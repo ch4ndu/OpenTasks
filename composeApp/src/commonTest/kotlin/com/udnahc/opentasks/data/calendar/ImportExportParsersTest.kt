@@ -60,6 +60,17 @@ class ImportExportParsersTest {
     }
 
     @Test
+    fun csvExportCombinesStartOffsetsAndOmitsTheEndAnchor() {
+        val mixed = testTask(id = "mixed", dateReminders = "0,90", durationReminders = "90,-1,1")
+        val tasks = listOf(mixed, testTask(id = "date", dateReminders = "15"), testTask(id = "empty"))
+        val csv = CsvGenerator.generateWithDetails(tasks, emptyList()) { error("Unexpected legacy reminder") }
+
+        assertEquals(listOf("0,90,1", "15", ""), CsvParser.parse(csv.content).map { it.durationReminders })
+        assertEquals(setOf(CsvReminderOmission.END_RELATIVE), csv.omissions)
+        assertTrue("-PT-1M" !in csv.content)
+    }
+
+    @Test
     fun csvGeneratorRoundTripsParsableTaskFields() {
         val task = testTask(
             id = "task-1",
@@ -134,6 +145,33 @@ class ImportExportParsersTest {
         assertEquals("Murali", event.organizer)
         assertEquals(listOf("Alex"), event.attendees)
         assertEquals("Confirmed", event.status)
+    }
+
+    @Test
+    fun foldedEventFieldsAndUidStayScopedToTheirComponent() {
+        val event = IcsParser.parse(
+            """
+            BEGIN:VCALENDAR
+            BEGIN:VEVENT
+            UID:parent-id
+            DTSTART:20261101T064500Z
+            SUMMARY:Parent
+             title
+            BEGIN:VALARM
+            UID:alarm-id
+            SUMMARY:Alarm
+            ATTENDEE:mailto:alarm@example.invalid
+            END:VALARM
+            DESCRIPTION:Parent description
+            END:VEVENT
+            END:VCALENDAR
+            """.trimIndent()
+        ).single()
+        assertEquals("Parenttitle", event.title)
+        assertEquals("Parent description", event.description)
+        assertEquals("parent-id", event.rawUid)
+        assertTrue(event.attendees.isEmpty())
+        assertEquals("ics_alarm-id", event.icsIdentity?.historicalEvent?.externalId)
     }
 
     @Test

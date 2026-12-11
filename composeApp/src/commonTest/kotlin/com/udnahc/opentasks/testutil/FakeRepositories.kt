@@ -1,5 +1,8 @@
 package com.udnahc.opentasks.testutil
 
+import com.udnahc.opentasks.data.extensions.localToUtc
+import com.udnahc.opentasks.data.model.TaskEditorSnapshot
+import com.udnahc.opentasks.data.model.StoredTaskRange
 import com.udnahc.opentasks.data.model.AppSettings
 import com.udnahc.opentasks.data.model.ATTACHMENT_OWNER_TASK
 import com.udnahc.opentasks.data.model.Attachment
@@ -17,6 +20,7 @@ import com.udnahc.opentasks.data.repository.CategoryRepository
 import com.udnahc.opentasks.data.repository.CountdownRepository
 import com.udnahc.opentasks.data.repository.NoteRepository
 import com.udnahc.opentasks.data.repository.TagRepository
+import com.udnahc.opentasks.data.repository.ImportedTaskTimes
 import com.udnahc.opentasks.data.repository.TaskRepository
 import com.udnahc.opentasks.data.repository.TaskAttachmentFilePaths
 import com.udnahc.opentasks.data.repository.CommittedMutation
@@ -35,6 +39,7 @@ class FakeTaskRepository(initialTasks: List<Task> = emptyList()) : TaskRepositor
     private val tasksFlow = MutableStateFlow(initialTasks)
     private val writerMutex = Mutex()
     val inserted = mutableListOf<Task>()
+    val importedTagLinks = mutableListOf<TaskTag>()
     val updated = mutableListOf<Task>()
     var graphDeletionFiles: List<TaskAttachmentFilePaths> = emptyList()
     var graphDeletionError: Throwable? = null
@@ -68,6 +73,15 @@ class FakeTaskRepository(initialTasks: List<Task> = emptyList()) : TaskRepositor
     override fun observeTaskById(id: String): Flow<Task?> =
         tasksFlow.map { tasks -> tasks.firstOrNull { it.id == id && !it.isDeleted } }
 
+    override fun observeTaskForEditor(id: String) = observeTaskById(id).map { observed ->
+        observed?.let { task ->
+            val range = task.deadline?.let { start ->
+                StoredTaskRange(localToUtc(start), task.endDeadline?.let(::localToUtc))
+            }
+            TaskEditorSnapshot(task, range)
+        }
+    }
+
     override suspend fun getTaskByExternalId(externalId: String): Task? {
         getTaskByExternalIdCalls++
         return tasksFlow.value.firstOrNull { it.sourceExternalId == externalId && !it.isDeleted }
@@ -81,6 +95,12 @@ class FakeTaskRepository(initialTasks: List<Task> = emptyList()) : TaskRepositor
             insertPostCommitWarning,
             PostCommitWarningPhase.SYNC,
         )
+    }
+
+    override suspend fun insertImported(task: Task, times: ImportedTaskTimes, tagId: String?): CommittedMutation<Long> {
+        val result = insert(task)
+        if (tagId != null) importedTagLinks.add(TaskTag(taskId = task.id, tagId = tagId))
+        return result
     }
 
     override suspend fun mutateExisting(

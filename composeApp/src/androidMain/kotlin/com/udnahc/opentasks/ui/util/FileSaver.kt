@@ -120,7 +120,7 @@ private class AndroidFileExportState : ViewModel() {
                         writer.flush()
                     } ?: error("Unable to open the selected destination")
                 }
-                FileExportResult.Completed(request.itemCount)
+                request.completed()
             } catch (e: CancellationException) {
                 throw e
             } catch (_: Exception) {

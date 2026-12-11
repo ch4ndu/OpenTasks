@@ -226,8 +226,15 @@ class DueTextProjectionTest : MainDispatcherRule() {
             val selected = this
             awaitMatching { it.toTackle.singleOrNull()?.metaText == "first:100" }
             assertEquals(1, formatter.matrixCalls.get())
-            viewModel.chooserState.test {
-                awaitMatching { it.allTasks.singleOrNull()?.metaText == "first:100" }
+            viewModel.chooserState(showAllTasks = false).test {
+                val groups = awaitMatching { it.suggestions.isNotEmpty() }
+                assertEquals(listOf(candidate), groups.suggestions.single().rows.map { it.task })
+                assertEquals(emptyList(), groups.allTasks)
+                cancelAndIgnoreRemainingEvents()
+            }
+            viewModel.chooserState(showAllTasks = true).test {
+                val all = awaitMatching { it.allTasks.singleOrNull()?.metaText == "first:100" }
+                assertEquals(emptyList(), all.suggestions)
                 assertEquals(1, tasks.allTasksSubscriptionCount)
                 assertEquals(2, formatter.matrixCalls.get())
 
@@ -237,7 +244,7 @@ class DueTextProjectionTest : MainDispatcherRule() {
                 formatter.context.set("second")
                 signal.refresh()
                 selected.awaitMatching { it.toTackle.singleOrNull()?.metaText == "second:100" }
-                awaitMatching { it.suggestions.singleOrNull()?.rows?.singleOrNull()?.metaText == "second:100" }
+                awaitMatching { it.allTasks.singleOrNull()?.metaText == "second:100" }
                 assertEquals(4, formatter.matrixCalls.get())
 
                 tasks.replaceTasks(listOf(shortlisted, candidate.copy(deadline = 200L)))

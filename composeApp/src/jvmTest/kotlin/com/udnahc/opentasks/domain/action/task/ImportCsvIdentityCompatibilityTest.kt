@@ -153,6 +153,36 @@ class ImportCsvIdentityCompatibilityTest {
         assertEquals(3, repository.tasks.size)
     }
 
+    @Test
+    fun oldAtEndTokenAndOneMinuteKeepTheirOriginalCanonicalIds() = runTest {
+        val rows = CsvParser.parse(
+            "Title,Due Date,Reminder\nAlarm,2026-11-01T07:15:00Z,-PT-1M\nAlarm,2026-11-01T07:15:00Z,-PT1M"
+        )
+        val ids = listOf("csv_v2_f134405b33ec0f0245560335bfc74db3", "csv_v2_d670653716cf6329e07db541ca627f31")
+        assertEquals(listOf("-1", "1"), rows.map { it.durationReminders })
+        val fresh = FakeTaskRepository()
+        val import = action(fresh)
+        assertEquals(2, import(rows))
+        assertEquals(ids, fresh.inserted.map { it.sourceExternalId })
+        assertEquals(listOf("-1", "1"), fresh.inserted.map { it.durationReminders })
+        assertEquals(0, import(rows))
+
+        val edited = testTask(id = "prior", title = "User edit", sourceExternalId = ids.first())
+        val partial = FakeTaskRepository(listOf(edited))
+        val resume = action(partial)
+        assertEquals(1, resume(rows))
+        assertEquals(ids.last(), partial.inserted.single().sourceExternalId)
+        assertEquals(0, resume(rows))
+        assertEquals(edited, partial.tasks.single { it.id == edited.id })
+
+        val repeated = listOf(rows.first(), rows.first())
+        val historical = FakeTaskRepository(ids.mapIndexed { index, id ->
+            testTask(id = "old-$index", sourceExternalId = id)
+        })
+        assertEquals(0, action(historical)(repeated))
+        assertTrue(historical.inserted.isEmpty())
+    }
+
     private fun rowForRule(rule: String): CsvTask = CsvParser.parse(
         CsvGenerator.generate(
             listOf(testTask(title = "Same task", recurrenceType = RecurrenceType.DAILY)),

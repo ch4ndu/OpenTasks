@@ -6,6 +6,7 @@ import com.udnahc.opentasks.data.model.TaskPriority
 import com.udnahc.opentasks.data.model.TaskStatus
 import com.udnahc.opentasks.data.repository.TaskRepository
 import com.udnahc.opentasks.domain.time.LocalDaySignal
+import kotlinx.datetime.LocalDate
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.combine
@@ -18,7 +19,7 @@ enum class ShortlistSuggestion { IMPORTANT_NOT_URGENT, DUE_TODAY, NO_DATE }
 data class ShortlistSnapshot(
     val shortlisted: List<Task> = emptyList(),
     val candidates: List<Task> = emptyList(),
-    val suggestions: Map<ShortlistSuggestion, List<Task>> = emptyMap(),
+    val today: LocalDate,
     val dueOutsideCount: Int = 0,
     val overdueIds: Set<String> = emptySet(),
 )
@@ -32,13 +33,10 @@ class ObserveShortlistUseCase(
             val day = TaskFilterDay(today)
             val unfinished = tasks.filter { it.status != TaskStatus.DONE }
             val (shortlisted, candidates) = unfinished.partition { it.isShortlisted }
-            val grouped = candidates.groupBy { suggestionFor(it, day) }
             ShortlistSnapshot(
                 shortlisted = shortlisted,
                 candidates = candidates,
-                suggestions = ShortlistSuggestion.entries
-                    .mapNotNull { suggestion -> grouped[suggestion]?.let { suggestion to it } }
-                    .toMap(),
+                today = today,
                 dueOutsideCount = candidates.count { TaskListFilter.Today.includes(it, day) },
                 overdueIds = unfinished
                     .filter { TaskListFilter.Overdue.includes(it, day) }
@@ -47,6 +45,14 @@ class ObserveShortlistUseCase(
         }
             .distinctUntilChanged()
             .flowOn(Dispatchers.Default)
+
+    fun suggestions(snapshot: ShortlistSnapshot): Map<ShortlistSuggestion, List<Task>> {
+        val day = TaskFilterDay(snapshot.today)
+        val grouped = snapshot.candidates.groupBy { suggestionFor(it, day) }
+        return ShortlistSuggestion.entries
+            .mapNotNull { suggestion -> grouped[suggestion]?.let { suggestion to it } }
+            .toMap()
+    }
 
     private fun suggestionFor(task: Task, day: TaskFilterDay): ShortlistSuggestion? = when {
         task.priority == TaskPriority.MEDIUM -> ShortlistSuggestion.IMPORTANT_NOT_URGENT

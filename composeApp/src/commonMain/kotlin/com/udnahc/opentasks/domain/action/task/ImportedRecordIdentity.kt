@@ -11,15 +11,28 @@ internal data class ImportedExternalIdentity(
 
 internal class ImportedIdentityBatch {
     private val missingUidOrdinals = mutableMapOf<String, Int>()
+    private val newlyAcceptedOrdinals = mutableMapOf<String, Int>()
     private val csvOrdinals = mutableMapOf<String, Int>()
 
-    fun nextCalendar(event: CalendarEvent): ImportedExternalIdentity {
+    inline fun nextCalendar(
+        event: CalendarEvent,
+        onSkipped: (ImportedExternalIdentity) -> Unit = {},
+    ): ImportedExternalIdentity {
+        if (event.sourceKind != CalendarEventSourceKind.ICS) return calendarIdentity(event)
+        val source = event.icsIdentity ?: return calendarIdentity(event)
+        source.precedingSkippedEvents.forEach { onSkipped(calendarIdentity(it)) }
+        return source.historicalEvent?.let { calendarIdentity(it) } ?: calendarIdentity(event, newlyAccepted = true)
+    }
+
+    private fun calendarIdentity(event: CalendarEvent, newlyAccepted: Boolean = false): ImportedExternalIdentity {
         if (event.sourceKind == CalendarEventSourceKind.LEGACY) {
             return ImportedExternalIdentity(event.externalId, event.externalId)
         }
 
         val encoder = BinaryIdentityEncoder()
         val rawUid = event.rawUid?.takeIf { it.isNotBlank() }
+        // Newly accepted rows have no historical alias and must not consume a historical ordinal.
+        if (newlyAccepted) encoder.writeString("ics-newly-accepted-v1")
         if (rawUid != null) {
             encoder.writeString("calendar-uid-v1")
             encoder.writeString(event.sourceKind.name)
@@ -29,17 +42,16 @@ internal class ImportedIdentityBatch {
         } else {
             val record = calendarRecordBytes(event)
             val fingerprint = sha256(record).toCanonicalHex()
-            val ordinal = missingUidOrdinals[fingerprint] ?: 0
-            missingUidOrdinals[fingerprint] = ordinal + 1
+            val ordinals = if (newlyAccepted) newlyAcceptedOrdinals else missingUidOrdinals
+            val ordinal = ordinals[fingerprint] ?: 0
+            ordinals[fingerprint] = ordinal + 1
             encoder.writeString("calendar-record-v1")
             encoder.writeBytes(record)
             encoder.writeInt(ordinal)
         }
 
-        return ImportedExternalIdentity(
-            canonicalId = "calendar_v2_${sha256(encoder.toByteArray()).toCanonicalHex()}",
-            legacyAlias = event.externalId,
-        )
+        val canonicalId = "calendar_v2_${sha256(encoder.toByteArray()).toCanonicalHex()}"
+        return ImportedExternalIdentity(canonicalId, if (newlyAccepted) canonicalId else event.externalId)
     }
 
     fun nextCsv(task: CsvTask): ImportedExternalIdentity {
@@ -86,7 +98,7 @@ internal class ImportedIdentityBatch {
         writeString(task.priority.name)
         writeBoolean(task.isCompleted)
         writeNullableLong(task.completedAt)
-        writeString(task.durationReminders)
+        writeString(task.identityDurationReminders)
         writeString(task.identityRecurrenceType.name)
         writeLong(task.createdAt)
     }.toByteArray()

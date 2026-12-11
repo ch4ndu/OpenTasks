@@ -8,6 +8,9 @@ import com.udnahc.opentasks.data.extensions.extractMonth
 import com.udnahc.opentasks.data.extensions.extractYear
 import com.udnahc.opentasks.data.extensions.localMillisToLocalDate
 import com.udnahc.opentasks.data.extensions.localMillisToLocalDateTime
+import com.udnahc.opentasks.data.extensions.localToUtc
+import com.udnahc.opentasks.data.extensions.utcToLocal
+import com.udnahc.opentasks.data.model.StoredTaskRange
 import com.udnahc.opentasks.data.model.TaskFormData
 import com.udnahc.opentasks.data.model.TaskStatus
 import kotlinx.datetime.DateTimeUnit
@@ -95,12 +98,21 @@ internal data class TaskEditorDateState(
     val endYear: Int get() = endDeadline?.let(::extractYear) ?: 0
     val endHour: Int get() = endDeadline?.let(::extractHour) ?: pendingEndHour
     val endMinute: Int get() = endDeadline?.let(::extractMinute) ?: pendingEndMinute
-    val isValidRange: Boolean
-        get() = when {
-            deadline == null -> endDeadline == null
-            endDeadline == null -> true
-            else -> endDeadline >= deadline
-        }
+    fun isValidRange(storedRange: StoredTaskRange? = null): Boolean {
+        val start = deadline ?: return endDeadline == null
+        val end = endDeadline ?: return true
+        if (storedRange == null) return end >= start
+
+        val originalStart = start == utcToLocal(storedRange.startUtc)
+        val originalEndUtc = storedRange.endUtc?.takeIf { end == utcToLocal(it) }
+        if (originalStart && originalEndUtc != null) return originalEndUtc >= storedRange.startUtc
+        if (end < start) return false
+
+        // The writer retains each unchanged endpoint's exact instant, even in a repeated hour.
+        val startUtc = if (originalStart) storedRange.startUtc else localToUtc(start)
+        return (originalEndUtc ?: localToUtc(end)) >= startUtc
+    }
+
     val civilDaySpan: Int
         get() = if (deadline != null && endDeadline != null) {
             localMillisToLocalDate(deadline).until(
@@ -223,8 +235,9 @@ internal fun buildTaskFormDataForSave(
     draft: TaskFormData,
     dateState: TaskEditorDateState,
     status: TaskStatus,
+    storedRange: StoredTaskRange? = null,
 ): TaskFormBuildResult {
-    if (!dateState.isValidRange) return TaskFormBuildResult.InvalidDateRange
+    if (!dateState.isValidRange(storedRange)) return TaskFormBuildResult.InvalidDateRange
     return TaskFormBuildResult.Ready(
         draft.copy(
             deadline = dateState.deadline,

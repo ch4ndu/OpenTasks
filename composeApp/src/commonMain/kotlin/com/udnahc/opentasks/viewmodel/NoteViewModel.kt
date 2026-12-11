@@ -39,6 +39,8 @@ import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.onStart
+import kotlinx.coroutines.flow.catch
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import org.lighthousegames.logging.logging
@@ -62,7 +64,8 @@ sealed interface NoteSelectionState {
     }
     data class Loading(override val noteId: String) : NoteSelectionState
     data class Missing(override val noteId: String) : NoteSelectionState
-    data class Ready(val note: Note) : NoteSelectionState {
+    data class ReadError(override val noteId: String) : NoteSelectionState
+    data class Ready(val note: Note, val readFailed: Boolean = false) : NoteSelectionState {
         override val noteId: String = note.id
     }
 }
@@ -222,18 +225,33 @@ class NoteViewModel(
         }
     }
 
+    private val readGeneration = MutableStateFlow(0L)
+
     @OptIn(ExperimentalCoroutinesApi::class)
-    val selectedNoteState: StateFlow<NoteSelectionState> = _selectedNoteId
-        .flatMapLatest { id ->
-            if (id == null) flowOf(NoteSelectionState.Unselected)
-            else observeNoteById(id)
+    val selectedNoteState: StateFlow<NoteSelectionState> = _selectedNoteId.flatMapLatest { id ->
+        if (id == null) return@flatMapLatest flowOf(NoteSelectionState.Unselected)
+        var retained: Note? = null
+        readGeneration.flatMapLatest {
+            flow { emitAll(observeNoteById(id)) }
+                .flowOn(Dispatchers.Default)
                 .map<Note?, NoteSelectionState> { note ->
+                    retained = note
                     if (note == null) NoteSelectionState.Missing(id) else NoteSelectionState.Ready(note)
                 }
-                .onStart { emit(NoteSelectionState.Loading(id)) }
+                .onStart {
+                    emit(retained?.let { NoteSelectionState.Ready(it) } ?: NoteSelectionState.Loading(id))
+                }
+                .catch { error ->
+                    if (error is CancellationException) throw error
+                    emit(retained?.let { NoteSelectionState.Ready(it, readFailed = true) }
+                        ?: NoteSelectionState.ReadError(id))
+                }
         }
-        .flowOn(Dispatchers.Default)
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), NoteSelectionState.Unselected)
+    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), NoteSelectionState.Unselected)
+
+    fun retryLoad() {
+        readGeneration.update { it + 1 }
+    }
 
     val linkedTasks = combine(_selectedNoteId, allTasks) { id, tasks ->
         if (id == null) emptyList() else tasks.filter { it.sourceNoteId == id }

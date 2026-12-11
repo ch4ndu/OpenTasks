@@ -11,7 +11,6 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -58,7 +57,6 @@ import opentasks.composeapp.generated.resources.ic_arrow_back
 import opentasks.composeapp.generated.resources.ic_delete
 import opentasks.composeapp.generated.resources.note
 import opentasks.composeapp.generated.resources.note_title_hint
-import opentasks.composeapp.generated.resources.loading
 import opentasks.composeapp.generated.resources.save
 import org.jetbrains.compose.resources.painterResource
 import org.jetbrains.compose.resources.stringResource
@@ -72,6 +70,7 @@ fun CreateNoteBottomSheet(
     requestToken: Long = 0L,
     mutationState: NoteMutationState = NoteMutationState.Idle,
     errorMessage: String? = null,
+    onRetryRead: (() -> Unit)? = null,
     isMissing: Boolean = false,
     onSaveAsNew: ((String, String, NoteOrganization) -> Unit)? = null,
     onSave: (title: String, content: String, organization: NoteOrganization) -> Unit,
@@ -108,6 +107,7 @@ fun CreateNoteBottomSheet(
             onSaveAndOpenTasks = onSaveAndOpenTasks,
             isBusy = isBusy,
             errorMessage = errorMessage,
+            onRetryRead = onRetryRead,
             isMissing = isMissing,
             onSaveAsNew = onSaveAsNew,
             onDiscardMissingDraft = onDismiss,
@@ -131,6 +131,7 @@ internal fun LoadingNoteBottomSheet(
     isBusy: Boolean,
     onDismiss: () -> Unit,
     onBackHandler: (Any, (() -> Unit)?) -> Unit,
+    onRetryRead: (() -> Unit)? = null,
 ) {
     var confirmDiscard by rememberSaveable(requestToken) { mutableStateOf(false) }
     fun requestDismiss() {
@@ -163,10 +164,7 @@ internal fun LoadingNoteBottomSheet(
                 canSave = false,
             )
             Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
-                Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                    CircularProgressIndicator()
-                    Text(stringResource(Res.string.loading), modifier = Modifier.padding(OpenTasksTheme.dimens.paddingLarge))
-                }
+                ReimaginedReadStatus(loading = onRetryRead == null, onRetry = { onRetryRead?.invoke() })
             }
         }
     }
@@ -188,6 +186,7 @@ internal fun CreateNoteBottomSheetContent(
     onSaveAndOpenTasks: ((String, String, NoteOrganization) -> Unit)? = null,
     isBusy: Boolean = false,
     errorMessage: String? = null,
+    onRetryRead: (() -> Unit)? = null,
     isMissing: Boolean = false,
     onSaveAsNew: ((String, String, NoteOrganization) -> Unit)? = null,
     onDiscardMissingDraft: () -> Unit = onDismiss,
@@ -263,6 +262,7 @@ internal fun CreateNoteBottomSheetContent(
 
         val dimens = OpenTasksTheme.dimens
 
+        if (onRetryRead != null) EditorReadRetry(onRetryRead)
         if (errorMessage != null) {
             Text(
                 errorMessage,

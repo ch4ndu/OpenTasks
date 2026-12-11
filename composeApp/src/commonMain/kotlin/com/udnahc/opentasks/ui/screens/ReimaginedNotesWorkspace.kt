@@ -95,6 +95,7 @@ internal fun ReimaginedNotesLibrary(
 @OptIn(ExperimentalMaterial3Api::class)
 internal fun ReimaginedNotesWorkspace(
     active: Boolean,
+    onRetryRead: (() -> Unit)? = null,
     loading: Boolean,
     requestToken: Long,
     note: Note?,
@@ -133,10 +134,7 @@ internal fun ReimaginedNotesWorkspace(
             Column(Modifier.fillMaxSize().navigationBarsPadding()) {
                 OpenTasksTopBar(titleContent = {}, navigationIcon = { OpenTasksBackButton(onClick = { loadingBack() }) })
                 Box(Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
-                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                        CircularProgressIndicator()
-                        Text(stringResource(Res.string.loading), modifier = Modifier.padding(OpenTasksTheme.dimens.paddingLarge))
-                    }
+                    ReimaginedReadStatus(loading = onRetryRead == null, onRetry = { onRetryRead?.invoke() })
                 }
             }
         }
@@ -209,6 +207,7 @@ internal fun ReimaginedNotesWorkspace(
                         if (onDelete != null && !isMissing) IconButton(onClick = { confirmDelete = true }, enabled = !isBusy) { Icon(painterResource(Res.drawable.ic_delete), stringResource(Res.string.delete_note), tint = MaterialTheme.colorScheme.onSurfaceVariant) }
                     },
                 )
+                if (onRetryRead != null) EditorReadRetry(onRetryRead)
                 if (errorMessage != null) Text(errorMessage, color = MaterialTheme.colorScheme.error, modifier = Modifier.padding(d.paddingMedium))
                 if (isMissing) MissingNoteDraftNotice(
                     isBusy = isBusy,

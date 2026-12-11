@@ -4,6 +4,7 @@ import com.udnahc.opentasks.data.extensions.MILLIS_PER_HOUR
 import com.udnahc.opentasks.data.extensions.computeNextDeadlineUtc
 import com.udnahc.opentasks.data.model.NotifyBeforeUnit
 import com.udnahc.opentasks.data.model.RecurrenceType
+import com.udnahc.opentasks.data.model.TaskFormData
 import com.udnahc.opentasks.data.model.TaskStatus
 import com.udnahc.opentasks.data.notification.AllDayNotificationDismissalStore
 import com.udnahc.opentasks.data.notification.ReminderKind
@@ -25,6 +26,40 @@ import kotlinx.datetime.toInstant
 import kotlinx.datetime.toLocalDateTime
 
 class ScheduleTaskRemindersActionTest {
+    @Test
+    fun titleEditPreservesStoredRemindersAndFutureRequestKindsAndTimes() = runTest {
+        val deadline = LocalDateTime(2026, 3, 31, 9, 0)
+            .toInstant(TimeZone.currentSystemDefault()).toEpochMilliseconds()
+        val base = testTask(id = "rename", deadline = deadline)
+        val action = ScheduleTaskRemindersAction(
+            scheduler = FakeReminderScheduler(),
+            taskRepository = FakeTaskRepository(),
+            nowUtcMillisProvider = { 0L },
+        )
+        val cases = listOf(
+            base,
+            base.copy(notifyBeforeValue = 1, notifyBeforeUnit = NotifyBeforeUnit.DAYS),
+            base.copy(notifyBeforeValue = 2, notifyBeforeUnit = NotifyBeforeUnit.WEEKS),
+            base.copy(notifyBeforeValue = 1, notifyBeforeUnit = NotifyBeforeUnit.MONTHS),
+            base.copy(dateReminders = "37, 60", durationReminders = " -1,5 ", endDeadline = deadline + MILLIS_PER_HOUR),
+        )
+        for (stored in cases) {
+            val form = TaskFormData(
+                title = "Renamed", content = stored.content, deadline = deadline, endDeadline = stored.endDeadline,
+                remindersEdited = false,
+            )
+            val edited = TaskWriteNormalizer().overlayForm(stored, form)
+            assertEquals(stored.dateReminders, edited.dateReminders)
+            assertEquals(stored.durationReminders, edited.durationReminders)
+            assertEquals(stored.notifyBeforeValue, edited.notifyBeforeValue)
+            assertEquals(stored.notifyBeforeUnit, edited.notifyBeforeUnit)
+            val before = action.buildFutureRequests(stored, 1).map { it.identity.kind to it.triggerAtUtcMillis }
+            val after = action.buildFutureRequests(edited, 1).map { it.identity.kind to it.triggerAtUtcMillis }
+            assertEquals(before, after)
+            if (stored == base) assertEquals(listOf(ReminderKind.OVERDUE to deadline), after)
+        }
+    }
+
     @Test
     fun occurrenceValidationAcceptsOnlyTheExactOneOffRawUtcDeadline() {
         val deadline = LocalDateTime(2026, 5, 8, 13, 0)
@@ -419,7 +454,7 @@ class ScheduleTaskRemindersActionTest {
     }
 }
 
-private class FakeReminderScheduler : ReminderScheduler {
+internal class FakeReminderScheduler : ReminderScheduler {
     data class ScheduledReminder(
         val body: String,
         val triggerAtMillis: Long,

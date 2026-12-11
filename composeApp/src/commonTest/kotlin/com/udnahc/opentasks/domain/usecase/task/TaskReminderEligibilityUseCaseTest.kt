@@ -1,76 +1,88 @@
 package com.udnahc.opentasks.domain.usecase.task
 
-import com.udnahc.opentasks.data.extensions.MILLIS_PER_DAY
 import com.udnahc.opentasks.data.extensions.MILLIS_PER_MINUTE
-import com.udnahc.opentasks.data.model.TaskFormData
+import com.udnahc.opentasks.data.extensions.computeLocalMillis
+import com.udnahc.opentasks.data.extensions.localToUtc
+import com.udnahc.opentasks.data.model.NotifyBeforeUnit
+import com.udnahc.opentasks.data.model.RecurrenceType
+import com.udnahc.opentasks.data.model.TaskStatus
+import com.udnahc.opentasks.domain.action.task.FakeReminderScheduler
+import com.udnahc.opentasks.domain.action.task.ScheduleTaskRemindersAction
+import com.udnahc.opentasks.testutil.FakeTaskRepository
+import com.udnahc.opentasks.testutil.testTask
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.test.runTest
 import kotlin.test.Test
+import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
+import kotlin.time.Instant
 
 class TaskReminderEligibilityUseCaseTest {
-    private val now = 1_000_000L
+    private val repository = FakeTaskRepository()
+    private var nowUtc = 0L
+    private val eligible = TaskReminderEligibilityUseCase(
+        repository,
+        ScheduleTaskRemindersAction(FakeReminderScheduler(), repository, nowUtcMillisProvider = { nowUtc }),
+    )
 
     @Test
-    fun dateReminderIsEligibleOnlyWhenItsTriggerIsFuture() {
-        val useCase = TaskReminderEligibilityUseCase(nowProvider = { now })
-        val future = TaskFormData(
-            title = "task",
-            content = "",
-            deadline = now + MILLIS_PER_DAY,
-            dateReminders = "0",
+    fun legacyTriggersUseCivilTimeAndExcludeCompletedTasks() = runTest {
+        val task = testTask(deadline = localToUtc(computeLocalMillis(2026, 3, 31, 9))).copy(notifyBeforeValue = 1)
+        val triggers = mapOf(
+            NotifyBeforeUnit.DAYS to computeLocalMillis(2026, 3, 30, 9),
+            NotifyBeforeUnit.WEEKS to computeLocalMillis(2026, 3, 24, 9),
+            NotifyBeforeUnit.MONTHS to computeLocalMillis(2026, 2, 28, 9),
         )
-        val past = future.copy(deadline = now - MILLIS_PER_MINUTE)
-
-        assertTrue(useCase(future))
-        assertFalse(useCase(past))
+        for ((unit, trigger) in triggers) {
+            val stored = task.copy(notifyBeforeUnit = unit)
+            repository.replaceTasks(listOf(stored))
+            nowUtc = localToUtc(trigger) - 1
+            assertTrue(eligible(task.id))
+            nowUtc++
+            assertFalse(eligible(task.id))
+            nowUtc--
+            repository.replaceTasks(listOf(stored.copy(status = TaskStatus.DONE)))
+            assertFalse(eligible(task.id))
+        }
     }
 
     @Test
-    fun endDeadlineSentinelUsesTheDurationEndDeadline() {
-        val useCase = TaskReminderEligibilityUseCase(nowProvider = { now })
-        val futureEnd = TaskFormData(
-            title = "task",
-            content = "",
-            deadline = now - MILLIS_PER_MINUTE,
-            endDeadline = now + MILLIS_PER_MINUTE,
-            durationReminders = "-1",
-        )
-        val pastEnd = futureEnd.copy(endDeadline = now - MILLIS_PER_MINUTE)
-
-        assertTrue(useCase(futureEnd))
-        assertFalse(useCase(pastEnd))
+    fun repeatedHourUsesTheStoredStartAndEndAtTheActualUtcNow() = runTest {
+        nowUtc = Instant.parse("2026-11-01T06:45:00Z").toEpochMilliseconds()
+        val end = Instant.parse("2026-11-01T07:15:00Z").toEpochMilliseconds()
+        val task = testTask(deadline = end, dateReminders = "0")
+        repository.replaceTasks(listOf(task))
+        assertTrue(eligible(task.id))
+        repository.replaceTasks(listOf(task.copy(
+            deadline = nowUtc - MILLIS_PER_MINUTE, endDeadline = end, dateReminders = "", durationReminders = "-1",
+        )))
+        assertTrue(eligible(task.id))
+        nowUtc = end
+        assertFalse(eligible(task.id))
     }
 
     @Test
-    fun legacyReminderIsUsedOnlyWhenExplicitReminderSetsAreEmpty() {
-        val useCase = TaskReminderEligibilityUseCase(nowProvider = { now })
-        val legacy = TaskFormData(
-            title = "task",
-            content = "",
-            deadline = now + 2 * MILLIS_PER_DAY,
-            reminderDays = 1,
+    fun yesterdayAnchorUsesTodaysOccurrenceAndOnlyConfiguredTriggersPrompt() = runTest {
+        nowUtc = localToUtc(computeLocalMillis(2026, 11, 2, 8))
+        val task = testTask(
+            deadline = localToUtc(computeLocalMillis(2026, 11, 1, 9)),
+            recurrenceType = RecurrenceType.DAILY, dateReminders = "0",
         )
-        val explicitPast = legacy.copy(
-            deadline = now - MILLIS_PER_MINUTE,
-            dateReminders = "0",
-        )
-
-        assertTrue(useCase(legacy))
-        assertFalse(useCase(explicitPast))
+        repository.replaceTasks(listOf(task))
+        assertTrue(eligible(task.id))
+        repository.replaceTasks(listOf(task.copy(dateReminders = "")))
+        assertFalse(eligible(task.id))
+        repository.replaceTasks(listOf(task.copy(dateReminders = "invalid", notifyBeforeValue = 1, notifyBeforeUnit = NotifyBeforeUnit.DAYS)))
+        assertFalse(eligible(task.id))
     }
 
     @Test
-    fun malformedReminderValuesAreIgnoredWithoutThrowing() {
-        val useCase = TaskReminderEligibilityUseCase(nowProvider = { now })
-        val malformed = TaskFormData(
-            title = "task",
-            content = "",
-            deadline = now - MILLIS_PER_MINUTE,
-            dateReminders = "not-a-minute,??",
-            durationReminders = "invalid",
-            reminderDays = 0,
-        )
-
-        assertFalse(useCase(malformed))
+    fun missingOrFailedReadSkipsThePromptAndCancellationPropagates() = runTest {
+        assertFalse(eligible("missing"))
+        repository.getTaskByIdUtcError = IllegalStateException("read failed")
+        assertFalse(eligible("missing"))
+        repository.getTaskByIdUtcError = CancellationException("closed")
+        assertFailsWith<CancellationException> { eligible("missing") }
     }
 }

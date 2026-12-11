@@ -166,7 +166,7 @@ External boundaries are validated before expensive work. File/share inputs use b
 
 ## 10. Persistence and Offline Data
 
-Room database `opentasks.db` is currently schema version 14. Its entities are `Task`, `Category`, `Note`, `Tag`, `TaskTag`, `AppSettings`, `Countdown`, `Attachment`, and `AttachmentFileCleanup`. Exported schemas live under `composeApp/schemas/`, and explicit migrations cover each version from 1 through 14. Tasks include an `(isDeleted, deadline)` index for active deadline queries. Destructive migration fallback is not part of the design.
+Room database `opentasks.db` is currently schema version 17. Its entities are `TaskCompletion` (task completion history), `Task`, `Category`, `Note`, `Tag`, `TaskTag`, `AppSettings`, `Countdown`, `Attachment`, and `AttachmentFileCleanup`. Exported schemas live under `composeApp/schemas/`, and explicit migrations cover each version from 1 through 17. Tasks include an `(isDeleted, deadline)` index for active deadline queries. Destructive migration fallback is not part of the design.
 
 DAOs expose observable reads and suspend writes. Repository implementations:
 

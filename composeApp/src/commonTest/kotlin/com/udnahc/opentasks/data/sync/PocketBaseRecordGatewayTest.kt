@@ -22,6 +22,7 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.test.runTest
+import kotlinx.serialization.SerializationException
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
@@ -114,6 +115,54 @@ class PocketBaseRecordGatewayTest {
                 }
                 .all { it.contains("sort=id") },
         )
+    }
+
+    @Test
+    fun localIdLookupRequiresItemsAndPaginationBeforeConfirmingAbsence() = runTest {
+        var envelope = ""
+        val client = HttpClient(MockEngine { respond(envelope, HttpStatusCode.OK) })
+        try {
+            val gateway = PocketBaseRecordGateway(client, "https://example.test")
+            for (incomplete in listOf(
+                """{"page":1,"totalPages":0}""",
+                """{"items":[],"totalPages":0}""",
+                """{"page":1,"items":[]}""",
+            )) {
+                envelope = incomplete
+                assertFailsWith<SerializationException> { gateway.findByLocalId("notes", "note") }
+            }
+
+            envelope = """{"page":1,"totalPages":2,"items":[]}"""
+            assertFailsWith<PocketBaseConnectionException> { gateway.findByLocalId("notes", "note") }
+
+            for (invalid in listOf(
+                """{"page":1,"perPage":1,"totalPages":1,"totalItems":1,"items":[]}""",
+                """{"page":1,"totalPages":0,"totalItems":-1,"items":[]}""",
+                """{"page":1,"totalPages":0,"totalItems":"0","items":[]}""",
+                """{"page":1,"perPage":0,"totalPages":0,"items":[]}""",
+            )) {
+                envelope = invalid
+                assertFailsWith<PocketBaseConnectionException> { gateway.findByLocalId("notes", "note") }
+            }
+
+            for (emptyPage in listOf(
+                """{"page":1,"totalPages":0,"items":[]}""",
+                """{"page":1,"totalPages":1,"items":[]}""",
+                """{"page":1,"perPage":1,"totalPages":0,"totalItems":0,"items":[]}""",
+                """{"page":1,"perPage":1,"totalPages":1,"totalItems":0,"items":[]}""",
+            )) {
+                envelope = emptyPage
+                val result = gateway.findByLocalId("notes", "note")
+                assertTrue(result.isSuccess)
+                assertEquals(null, result.body)
+            }
+
+            envelope = """{"page":1,"perPage":1,"totalPages":1,"totalItems":1,"items":[{"id":"found"}]}"""
+            val found = gateway.findByLocalId("notes", "note")
+            assertEquals(buildJsonObject { put("id", "found") }, found.body)
+        } finally {
+            client.close()
+        }
     }
 
     @Test

@@ -2,6 +2,7 @@ package com.udnahc.opentasks.data.calendar
 
 import com.udnahc.opentasks.data.model.CalendarEvent
 import com.udnahc.opentasks.data.model.CalendarEventSourceKind
+import com.udnahc.opentasks.data.model.IcsImportIdentity
 import kotlinx.datetime.DateTimeUnit
 import kotlinx.datetime.LocalDate
 import kotlinx.datetime.LocalDateTime
@@ -24,7 +25,11 @@ object IcsParser {
 
     fun parse(icsContent: String): List<CalendarEvent> {
         val unfoldedLines = unfold(icsContent)
-        val calendarName = extractCalendarName(unfoldedLines)
+        val historicalName = extractCalendarName(unfoldedLines)
+        val calendarName = extractCalendarName(directProperties(unfoldedLines.filterNot {
+            it.trim().equals("BEGIN:VCALENDAR", true) || it.trim().equals("END:VCALENDAR", true)
+        }))
+        val precedingSkipped = mutableListOf<CalendarEvent>()
         val events = mutableListOf<CalendarEvent>()
         var i = 0
 
@@ -38,12 +43,44 @@ object IcsParser {
                     eventLines.add(unfoldedLines[i])
                     i++
                 }
-                parseVEvent(eventLines, calendarName)?.let { events.add(it) }
+                val direct = directProperties(eventLines)
+                val event = parseVEvent(direct, calendarName)
+                val historical = if (direct.size == eventLines.size && calendarName == historicalName) {
+                    event
+                } else {
+                    parseVEvent(eventLines, historicalName)
+                }
+                if (event == null) {
+                    // A nested alarm could supply a formerly required title or start.
+                    if (historical != null) precedingSkipped.add(historical)
+                } else if (historical == event && precedingSkipped.isEmpty()) {
+                    events.add(event)
+                } else {
+                    events.add(event.copy(icsIdentity = IcsImportIdentity(historical, precedingSkipped.toList())))
+                    precedingSkipped.clear()
+                }
             }
             i++
         }
 
         return events
+    }
+
+    private fun directProperties(lines: List<String>): List<String> {
+        var depth = 0
+        return lines.filter { line ->
+            when {
+                line.trimStart().startsWith("BEGIN:", ignoreCase = true) -> {
+                    depth++
+                    false
+                }
+                line.trimStart().startsWith("END:", ignoreCase = true) -> {
+                    if (depth > 0) depth--
+                    false
+                }
+                else -> depth == 0
+            }
+        }
     }
 
     private fun unfold(content: String): List<String> {

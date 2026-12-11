@@ -24,4 +24,11 @@ data class CalendarEvent(
     val sourceKind: CalendarEventSourceKind = CalendarEventSourceKind.LEGACY,
     val rawUid: String? = null,
     val occurrenceToken: Long? = null,
+    val icsIdentity: IcsImportIdentity? = null,
+)
+
+/** Source projections used by earlier ICS imports, before nested properties were excluded. */
+data class IcsImportIdentity(
+    val historicalEvent: CalendarEvent?,
+    val precedingSkippedEvents: List<CalendarEvent>,
 )

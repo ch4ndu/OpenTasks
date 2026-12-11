@@ -24,6 +24,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
+import androidx.compose.runtime.key
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
@@ -260,44 +261,53 @@ internal fun ThreeDayColumn(
         )
 
         // ── Scrollable timeline ───
-        BoxWithConstraints(
-            modifier = Modifier
-                .fillMaxSize()
-                .background(MaterialTheme.colorScheme.surface)
-                .verticalScroll(scrollState),
-        ) {
-            // Hour grid lines
-            Column(modifier = Modifier.fillMaxWidth()) {
-                for (hour in 0..23) {
-                    Box(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(hourHeight),
-                    ) {
-                        HorizontalDivider(
-                            color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f),
-                            thickness = dimens.dividerThin,
-                            modifier = Modifier.align(Alignment.TopStart),
+        BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
+            val columnWidth = maxWidth
+            val visibleRows = rememberVisibleTimedRows(
+                timedRows, scrollState, constraints.maxHeight, hourHeight, dimens.threeDayEventMinHeight, isReimagined,
+            )
+            Box(
+                modifier = Modifier.fillMaxSize()
+                    .background(MaterialTheme.colorScheme.surface)
+                    .verticalScroll(scrollState),
+            ) {
+                // Hour grid lines
+                Column(modifier = Modifier.fillMaxWidth()) {
+                    for (hour in 0..23) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(hourHeight),
+                        ) {
+                            HorizontalDivider(
+                                color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f),
+                                thickness = dimens.dividerThin,
+                                modifier = Modifier.align(Alignment.TopStart),
+                            )
+                        }
+                    }
+                    // Offset bars do not increase measured size. Reserve their final minimum-height footprint.
+                    if (isReimagined) Spacer(Modifier.height(hourHeight * CALENDAR_MIN_EVENT_DISPLAY_MINUTES / 60f))
+                }
+
+                // Positioned timed events
+                visibleRows.forEach { row ->
+                    key(row.task.id) {
+                        TimelineEventBar(
+                            row = row,
+                            modifier = Modifier
+                                .fillMaxWidth(if (isReimagined) 1f / row.laneCount else 1f)
+                                .height(row.timelineHeight(hourHeight, dimens.threeDayEventMinHeight, isReimagined))
+                                .offset(
+                                    x = if (isReimagined) columnWidth * row.laneIndex / row.laneCount else 0.dp,
+                                    y = row.timelineOffset(hourHeight, isReimagined),
+                                )
+                                .padding(horizontal = 1.dp),
+                            onClick = { onTaskClick(row.task) },
+                            onToggleComplete = { onToggleComplete(row.task) },
                         )
                     }
                 }
-                // Offset bars do not increase measured size. Reserve their final minimum-height footprint.
-                if (isReimagined) Spacer(Modifier.height(hourHeight * CALENDAR_MIN_EVENT_DISPLAY_MINUTES / 60f))
-            }
-
-            // Positioned timed events
-            timedRows.forEach { row ->
-                val yOffset = hourHeight * (if (isReimagined) row.layoutStartMinutes else row.startMinutes) / 60f
-                TimelineEventBar(
-                    row = row,
-                    modifier = Modifier
-                        .fillMaxWidth(if (isReimagined) 1f / row.laneCount else 1f)
-                        .height(if (isReimagined) hourHeight * (row.displayEndMinutes - row.layoutStartMinutes) / 60f else dimens.threeDayEventMinHeight)
-                        .offset(x = if (isReimagined) maxWidth * row.laneIndex / row.laneCount else 0.dp, y = yOffset)
-                        .padding(horizontal = 1.dp),
-                    onClick = { onTaskClick(row.task) },
-                    onToggleComplete = { onToggleComplete(row.task) },
-                )
             }
         }
     }

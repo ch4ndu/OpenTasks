@@ -11,6 +11,9 @@ import com.udnahc.opentasks.data.extensions.utcNow
 import com.udnahc.opentasks.data.extensions.utcToLocal
 import com.udnahc.opentasks.data.extensions.uuid4
 import com.udnahc.opentasks.data.model.RecurrenceType
+import com.udnahc.opentasks.data.model.TaskEditorSnapshot
+import com.udnahc.opentasks.data.model.StoredTaskRange
+import com.udnahc.opentasks.data.model.TaskTag
 import com.udnahc.opentasks.data.model.TaskStatus
 import com.udnahc.opentasks.data.model.TaskCompletion
 import com.udnahc.opentasks.data.model.Task
@@ -54,36 +57,66 @@ class TaskRepositoryImpl(
             .distinctUntilChanged()
             .flowOn(Dispatchers.Default)
 
+    override fun observeTaskForEditor(id: String): Flow<TaskEditorSnapshot?> =
+        taskDao.observeTaskById(id)
+            .map { stored ->
+                stored?.let { task ->
+                    val range = task.deadline?.let { start -> StoredTaskRange(start, task.endDeadline) }
+                    TaskEditorSnapshot(task.withLocalTimestamps(), range)
+                }
+            }
+            .distinctUntilChanged()
+            .flowOn(Dispatchers.Default)
+
     override suspend fun getTaskByExternalId(externalId: String): Task? =
         withContext(ioDispatcher) { taskDao.getTaskByExternalId(externalId)?.withLocalTimestamps() }
 
-    override suspend fun insert(task: Task): CommittedMutation<Long> = mutationGate.withExclusive {
-        log.v { "Inserting task: ${task.id}" }
-        val result = withContext(ioDispatcher) {
-            database.useWriterConnection { connection ->
-                connection.immediateTransaction {
-                    val prepared = task.withDefaultTimestamps()
-                    if (prepared.sourceNoteId != null) {
-                        require(database.noteDao().getNoteById(prepared.sourceNoteId) != null)
+    override suspend fun insert(task: Task): CommittedMutation<Long> = insertTask(task, null, null)
+
+    override suspend fun insertImported(task: Task, times: ImportedTaskTimes, tagId: String?): CommittedMutation<Long> =
+        insertTask(task, times, tagId)
+
+    private suspend fun insertTask(task: Task, times: ImportedTaskTimes?, tagId: String?): CommittedMutation<Long> =
+        mutationGate.withExclusive {
+            log.v { "Inserting task: ${task.id}" }
+            val result = withContext(ioDispatcher) {
+                database.useWriterConnection { connection ->
+                    connection.immediateTransaction {
+                        val prepared = task.withDefaultTimestamps()
+                        if (prepared.sourceNoteId != null) {
+                            require(database.noteDao().getNoteById(prepared.sourceNoteId) != null)
+                        }
+                        val utc = prepared.withUtcTimestamps()
+                        val stored = if (times == null) utc else utc.copy(
+                            deadline = times.deadlineUtc ?: utc.deadline,
+                            endDeadline = times.endDeadlineUtc ?: utc.endDeadline,
+                            completedAt = times.completedAtUtc ?: utc.completedAt,
+                            createdAt = times.createdAtUtc ?: utc.createdAt,
+                        )
+                        val rowId = taskDao.insert(stored)
+                        if (tagId != null) {
+                            val now = utcNow()
+                            database.tagDao().restoreTaskTagPreservingCreatedAt(
+                                TaskTag(taskId = stored.id, tagId = tagId, createdAt = now, updatedAt = now)
+                            )
+                        }
+                        if (stored.status == TaskStatus.DONE) {
+                            val time = stored.completedAt ?: stored.updatedAt
+                            insertCompletionUtc(TaskCompletion(
+                                id = uuid4(), taskId = prepared.id,
+                                title = prepared.title, categoryId = prepared.categoryId,
+                                completedAt = time, createdAt = time, updatedAt = time,
+                            ))
+                        }
+                        rowId
                     }
-                    val rowId = taskDao.insert(prepared.withUtcTimestamps())
-                    if (prepared.status == TaskStatus.DONE) {
-                        val time = prepared.completedAt ?: prepared.updatedAt
-                        recordCompletion(TaskCompletion(
-                            id = uuid4(), taskId = prepared.id,
-                            title = prepared.title, categoryId = prepared.categoryId,
-                            completedAt = time, createdAt = time, updatedAt = time,
-                        ))
-                    }
-                    rowId
                 }
             }
+            CommittedMutation(result).withPostCommitWarning(
+                triggerSyncAfterCommit(),
+                PostCommitWarningPhase.SYNC,
+            )
         }
-        CommittedMutation(result).withPostCommitWarning(
-            triggerSyncAfterCommit(),
-            PostCommitWarningPhase.SYNC,
-        )
-    }
 
     override suspend fun mutateExisting(
         id: String,
@@ -210,14 +243,18 @@ class TaskRepositoryImpl(
 
     /** Called only inside the task writer transaction. */
     private suspend fun recordCompletion(event: TaskCompletion, occurrenceUtc: Long? = null) {
-        val stored = event.copy(
-            categoryName = database.categoryDao().getCategoryById(event.categoryId)?.name.orEmpty(),
+        insertCompletionUtc(event.copy(
             completedAt = localToUtc(event.completedAt), occurrenceAt = occurrenceUtc,
             createdAt = localToUtc(event.createdAt), updatedAt = localToUtc(event.updatedAt),
-        )
+        ))
+    }
+
+    private suspend fun insertCompletionUtc(event: TaskCompletion) {
         // A recurring occurrence can only contribute one entry, even after a repeated notification.
-        if (database.taskCompletionDao().findTaskCompletionByIdAnyState(stored.id) == null) {
-            database.taskCompletionDao().insert(stored)
+        if (database.taskCompletionDao().findTaskCompletionByIdAnyState(event.id) == null) {
+            database.taskCompletionDao().insert(event.copy(
+                categoryName = database.categoryDao().getCategoryById(event.categoryId)?.name.orEmpty(),
+            ))
         }
     }
 

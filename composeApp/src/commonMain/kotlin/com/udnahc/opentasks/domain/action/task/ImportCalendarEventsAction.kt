@@ -8,7 +8,7 @@ import com.udnahc.opentasks.data.extensions.utcToLocal
 import com.udnahc.opentasks.data.model.CalendarEvent
 import com.udnahc.opentasks.data.model.Category
 import com.udnahc.opentasks.data.model.Task
-import com.udnahc.opentasks.data.model.TaskTag
+import com.udnahc.opentasks.data.repository.ImportedTaskTimes
 import com.udnahc.opentasks.data.repository.CategoryRepository
 import com.udnahc.opentasks.data.repository.TagRepository
 import com.udnahc.opentasks.data.repository.TaskRepository
@@ -20,6 +20,9 @@ import opentasks.composeapp.generated.resources.Res
 import opentasks.composeapp.generated.resources.calendar_import_all_day_event
 import opentasks.composeapp.generated.resources.calendar_import_calendar_name
 import org.jetbrains.compose.resources.getString
+import com.udnahc.opentasks.data.auth.AccountBoundaryRejectedException
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlin.coroutines.cancellation.CancellationException
 import org.lighthousegames.logging.logging
 
@@ -60,72 +63,55 @@ class ImportCalendarEventsAction(
                 }
 
             val now = localNow()
-            var importedCount = 0
-            val importedTaskIds = mutableListOf<String>()
             val identityBatch = ImportedIdentityBatch()
             val consumedLegacyAliases = mutableSetOf<String>()
 
-            for (event in events) {
-                val identity = identityBatch.nextCalendar(event)
-                if (taskRepository.getTaskByExternalId(identity.canonicalId) != null) {
-                    log.v { "Skipping duplicate calendar event" }
-                    continue
-                }
-                val legacyMatch = identity.legacyAlias != identity.canonicalId &&
-                        identity.legacyAlias !in consumedLegacyAliases &&
-                        taskRepository.getTaskByExternalId(identity.legacyAlias) != null
-                if (legacyMatch) {
-                    consumedLegacyAliases.add(identity.legacyAlias)
-                    log.v { "Skipping legacy calendar event duplicate" }
-                    continue
-                }
-
-                // Build content with time range (format from local millis already available)
-                val content = buildEventContent(event)
-
-                // Convert external UTC timestamps to local millis for repository
-                val task = Task(
-                    title = event.title,
-                    content = content,
-                    deadline = utcToLocal(event.startTimeUtcMillis),
-                    endDeadline = calendarTaskEndUtcMillis(event)?.let { utcToLocal(it) },
-                    isAllDay = event.isAllDay,
-                    sourceExternalId = identity.canonicalId,
-                    categoryId = category.id,
-                    location = event.location,
-                    url = event.url,
-                    organizer = event.organizer,
-                    eventStatus = event.status,
-                    attendees = event.attendees.joinToString(", "),
-                    createdAt = now,
-                    updatedAt = now,
-                )
-                taskWriteCoordinator.create(task)
-                importedTaskIds += task.id
-
-                // Tag the task
-                tagRepository.insertTaskTag(TaskTag(taskId = task.id, tagId = tag.id))
-                importedCount++
+            suspend fun alreadyImported(identity: ImportedExternalIdentity): Boolean {
+                if (taskRepository.getTaskByExternalId(identity.canonicalId) != null) return true
+                val alias = identity.legacyAlias
+                if (alias == identity.canonicalId || alias in consumedLegacyAliases) return false
+                if (taskRepository.getTaskByExternalId(alias) == null) return false
+                consumedLegacyAliases.add(alias)
+                return true
             }
 
-            val scheduleImported: suspend () -> Unit = {
-                for (id in importedTaskIds) {
-                    try {
-                        scheduleTaskRemindersAction(id)
-                    } catch (error: CancellationException) {
-                        throw error
-                    } catch (error: Exception) {
-                        log.w(error) { "Reminder scheduling failed after import" }
+            importWithReminderMaintenance(
+                accountBoundaryExecutor, scheduleTaskRemindersAction, rebuildReminderQueueAction,
+            ) { committedIds ->
+                for (event in events) {
+                    val identity = identityBatch.nextCalendar(event) { skipped ->
+                        // A skipped historical row still gets its original turn to claim a legacy alias.
+                        alreadyImported(skipped)
                     }
+                    if (alreadyImported(identity)) {
+                        log.v { "Skipping duplicate calendar event" }
+                        continue
+                    }
+
+                    // Build content with time range (format from local millis already available)
+                    val content = buildEventContent(event)
+
+                    val times = ImportedTaskTimes(event.startTimeUtcMillis, calendarTaskEndUtcMillis(event))
+                    val task = Task(
+                        title = event.title,
+                        content = content,
+                        deadline = utcToLocal(event.startTimeUtcMillis),
+                        endDeadline = times.endDeadlineUtc?.let { utcToLocal(it) },
+                        isAllDay = event.isAllDay,
+                        sourceExternalId = identity.canonicalId,
+                        categoryId = category.id,
+                        location = event.location,
+                        url = event.url,
+                        organizer = event.organizer,
+                        eventStatus = event.status,
+                        attendees = event.attendees.joinToString(", "),
+                        createdAt = now,
+                        updatedAt = now,
+                    )
+                    taskWriteCoordinator.createImported(task, times, tag.id)
+                    committedIds += task.id
                 }
             }
-            if (rebuildReminderQueueAction != null) {
-                rebuildReminderQueueAction.afterRecordChangeResult(scheduleImported)
-            } else {
-                scheduleImported()
-            }
-            log.d { "Imported $importedCount calendar events" }
-            importedCount
         }
 
     private suspend fun buildEventContent(event: CalendarEvent): String {
@@ -168,4 +154,50 @@ class ImportCalendarEventsAction(
         const val CATEGORY_NAME = "Calendar Imports"
         const val TAG_NAME = "Imported"
     }
+}
+
+/** Called inside the original foreground boundary, which holds the mutation gate across the batch. */
+internal suspend fun importWithReminderMaintenance(
+    boundaryExecutor: AccountBoundaryExecutor?,
+    schedule: ScheduleTaskRemindersAction,
+    rebuild: RebuildReminderQueueAction?,
+    importRows: suspend (MutableList<String>) -> Unit,
+): Int {
+    val owner = boundaryExecutor?.captureForegroundBoundary()
+    val committed = mutableListOf<String>()
+    suspend fun maintainReminders() {
+        val direct: suspend () -> Unit = {
+            for (id in committed) {
+                try {
+                    schedule(id)
+                } catch (error: CancellationException) {
+                    throw error
+                } catch (error: Exception) {
+                    log.w(error) { "Reminder scheduling failed after import" }
+                }
+            }
+        }
+        if (rebuild == null) direct() else rebuild.afterRecordChangeResult(direct)
+    }
+
+    try {
+        importRows(committed)
+    } catch (error: CancellationException) {
+        throw error
+    } catch (error: AccountBoundaryRejectedException) {
+        throw error
+    } catch (error: Exception) {
+        currentCoroutineContext().ensureActive()
+        if (committed.isNotEmpty()) {
+            try {
+                boundaryExecutor.withForegroundActionBoundary(owner) { maintainReminders() }
+            } catch (stale: AccountBoundaryRejectedException) {
+                error.addSuppressed(stale)
+            }
+        }
+        throw error
+    }
+    currentCoroutineContext().ensureActive()
+    maintainReminders()
+    return committed.size
 }

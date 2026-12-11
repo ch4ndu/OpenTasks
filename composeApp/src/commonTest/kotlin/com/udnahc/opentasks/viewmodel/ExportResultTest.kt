@@ -1,5 +1,6 @@
 package com.udnahc.opentasks.viewmodel
 
+import com.udnahc.opentasks.data.calendar.CsvReminderOmission
 import com.udnahc.opentasks.ui.util.FileExportResult
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -14,6 +15,7 @@ class ExportResultTest {
 
     @Test
     fun retainedExportCountSurvivesSettingsViewModelRecreation() {
-        assertEquals(ExportResult.Success(17), FileExportResult.Completed(itemCount = 17).toUiResult(count = 0))
+        val omissions = setOf(CsvReminderOmission.END_RELATIVE)
+        assertEquals(ExportResult.Success(17, omissions), FileExportResult.Completed(17, omissions).toUiResult(count = 0))
     }
 }

@@ -19,6 +19,12 @@ internal object WidgetBoundaryMarker {
         val boundaryEpoch: Long?,
     )
 
+    internal fun filterOrigin(accountId: String?, epoch: Long): Value? =
+        if (accountId.isNullOrBlank() || epoch <= 0L) null else Value(accountId, epoch)
+
+    internal inline fun <T> Value.ifCurrent(boundary: AccountBoundary?, block: () -> T): T? =
+        if (boundary != null && matches(this, boundary)) block() else null
+
     internal fun read(preferences: Preferences): Value = Value(
         accountId = preferences[ACCOUNT_ID_KEY],
         boundaryEpoch = preferences[BOUNDARY_EPOCH_KEY],

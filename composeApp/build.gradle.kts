@@ -29,10 +29,7 @@ abstract class GenerateLocalSyncDefaultsTask : DefaultTask() {
     @TaskAction
     fun generate() {
         val props = Properties()
-        val localPropertiesFile = localProperties.asFile.get()
-        if (localPropertiesFile.isFile) {
-            localPropertiesFile.inputStream().use(props::load)
-        }
+        localProperties.asFile.orNull?.inputStream()?.use(props::load)
         val url = props.getProperty("opentasks.pocketbase.url")
             ?: pocketBaseUrl.get()
         val packageDir = outputDir.file("com/udnahc/opentasks").get().asFile
@@ -55,6 +52,7 @@ abstract class GenerateLocalSyncDefaultsTask : DefaultTask() {
                 when (char) {
                     '\\' -> append("\\\\")
                     '"' -> append("\\\"")
+                    '$' -> append("\\\$")
                     '\n' -> append("\\n")
                     '\r' -> append("\\r")
                     '\t' -> append("\\t")
@@ -66,7 +64,10 @@ abstract class GenerateLocalSyncDefaultsTask : DefaultTask() {
 }
 
 val generateLocalSyncDefaults by tasks.registering(GenerateLocalSyncDefaultsTask::class) {
-    localProperties.set(rootProject.layout.projectDirectory.file("local.properties"))
+    val localPropertiesFile = rootProject.layout.projectDirectory.file("local.properties")
+    if (localPropertiesFile.asFile.isFile) {
+        localProperties.set(localPropertiesFile)
+    }
     pocketBaseUrl.set(
         providers.gradleProperty("opentasks.pocketbase.url")
             .orElse(providers.environmentVariable("OPENTASKS_POCKETBASE_URL"))

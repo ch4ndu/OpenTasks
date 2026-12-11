@@ -66,7 +66,21 @@ import com.udnahc.opentasks.testutil.testNote
 import com.udnahc.opentasks.testutil.testTag
 import com.udnahc.opentasks.testutil.testTask
 import com.udnahc.opentasks.testutil.testTaskTag
+import com.udnahc.opentasks.data.calendar.CsvParser
+import com.udnahc.opentasks.data.calendar.IcsParser
+import com.udnahc.opentasks.domain.action.tag.AddTagAction
+import com.udnahc.opentasks.domain.action.task.ImportCalendarEventsAction
+import com.udnahc.opentasks.domain.action.task.ImportCsvTasksAction
+import com.udnahc.opentasks.testutil.testCalendarEvent
 import java.io.File
+import com.udnahc.opentasks.domain.action.task.TaskWriteCoordinator
+import com.udnahc.opentasks.domain.action.task.TaskWriteIntent
+import com.udnahc.opentasks.domain.action.task.TaskWriteResult
+import com.udnahc.opentasks.domain.usecase.task.ObserveTaskByIdUseCase
+import com.udnahc.opentasks.domain.usecase.task.TaskReminderEligibilityUseCase
+import com.udnahc.opentasks.ui.screens.tapTaskFormDone
+import com.udnahc.opentasks.ui.screens.toTaskFormData
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.test.runTest
 import kotlin.test.AfterTest
 import kotlin.test.BeforeTest
@@ -111,6 +125,152 @@ class PersistenceTest {
     fun closeDatabase() {
         database.close()
         databaseFile.delete()
+    }
+
+    @Test
+    fun importsKeepSourceInstantsAcrossTheFoldAndNormalizeRecurrenceInCivilTime() = runTest {
+        val previousZone = java.util.TimeZone.getDefault()
+        java.util.TimeZone.setDefault(java.util.TimeZone.getTimeZone("America/Chicago"))
+        try {
+            fun utc(text: String) = java.time.Instant.parse(text).toEpochMilli()
+            val start = "2026-11-01T06:45:00Z"
+            val end = "2026-11-01T07:15:00Z"
+            val created = "2026-11-01T07:05:00Z"
+            val anchor = "2026-11-01T04:30:00Z" // October 31 at 23:30 in Chicago
+            val tasks = TaskRepositoryImpl(database.taskDao(), NoOpSyncTrigger, database, mutationGate = mutationGate)
+            val categories = CategoryRepositoryImpl(database.categoryDao(), NoOpSyncTrigger, mutationGate = mutationGate)
+            val reminders = ScheduleTaskRemindersAction(NotificationScheduler(), tasks)
+            val csv = ImportCsvTasksAction(tasks, categories, reminders)
+            val rows = CsvParser.parse(
+                """
+                Title,Start Date,Due Date,Status,Completed Time,Created Time,Repeat
+                Fold,$start,$end,2,$end,$created,
+                Monthly,,$anchor,0,,,FREQ=MONTHLY
+                Yearly,,$anchor,0,,,FREQ=YEARLY
+                Ordinary,,2026-11-09T15:00:00Z,0,,,
+                Defaults,,,2,,,
+                """.trimIndent()
+            )
+            assertEquals(5, csv(rows))
+            val byTitle = tasks.getAllTasksOnceUtc().associateBy { it.title }
+            val fold = byTitle.getValue("Fold")
+            assertEquals(utc(start), fold.deadline)
+            assertEquals(utc(end), fold.endDeadline)
+            assertEquals(utc(end), fold.completedAt)
+            assertEquals(utc(created), fold.createdAt)
+            val completions = database.taskCompletionDao().getAllTaskCompletionsOnce().associateBy { it.taskId }
+            val history = completions.getValue(fold.id)
+            assertEquals(utc(end), history.completedAt)
+            assertEquals(utc(end), history.createdAt)
+            assertEquals(utc(end), history.updatedAt)
+            for (title in listOf("Monthly", "Yearly")) {
+                assertEquals(31, byTitle.getValue(title).recurrenceAnchorDay)
+                assertEquals(utc(anchor), byTitle.getValue(title).deadline)
+                assertNull(byTitle.getValue(title).endDeadline)
+            }
+            assertEquals(utc("2026-11-09T15:00:00Z"), byTitle.getValue("Ordinary").deadline)
+            val defaults = byTitle.getValue("Defaults")
+            assertNull(defaults.deadline)
+            assertTrue(defaults.createdAt > 0)
+            assertEquals(defaults.createdAt, defaults.completedAt)
+            assertEquals(defaults.completedAt, completions.getValue(defaults.id).completedAt)
+
+            val tags = TagRepositoryImpl(database.tagDao(), NoOpSyncTrigger, mutationGate = mutationGate)
+            val calendar = ImportCalendarEventsAction(tasks, categories, tags, AddTagAction(tags), reminders)
+            val timed = testCalendarEvent(calendarName = "", startTimeUtcMillis = utc(start), endTimeUtcMillis = utc(end))
+            val allDay = IcsParser.parse(
+                "BEGIN:VEVENT\nSUMMARY:All day\nDTSTART;VALUE=DATE:20261101\nDTEND;VALUE=DATE:20261102\nEND:VEVENT"
+            ).single()
+            assertEquals(2, calendar(listOf(timed, allDay)))
+            val calendarTasks = tasks.getAllTasksOnceUtc().associateBy { it.title }
+            assertEquals(utc(start), calendarTasks.getValue(timed.title).deadline)
+            assertEquals(utc(end), calendarTasks.getValue(timed.title).endDeadline)
+            assertEquals(utc("2026-11-01T05:00:00Z"), calendarTasks.getValue("All day").deadline)
+            assertEquals(utc("2026-11-02T06:00:00Z") - 1, calendarTasks.getValue("All day").endDeadline)
+        } finally {
+            java.util.TimeZone.setDefault(previousZone)
+        }
+    }
+
+    @Test
+    fun editorDonePreservesStoredFoldRangeAndPermissionUsesItsLaterInstant() = runTest {
+        val previousZone = java.util.TimeZone.getDefault()
+        java.util.TimeZone.setDefault(java.util.TimeZone.getTimeZone("America/Chicago"))
+        try {
+            val start = java.time.Instant.parse("2026-11-01T06:45:00Z").toEpochMilli()
+            val end = java.time.Instant.parse("2026-11-01T07:15:00Z").toEpochMilli()
+            val repository = TaskRepositoryImpl(database.taskDao(), NoOpSyncTrigger, database, mutationGate = mutationGate)
+            val raw = testTask(deadline = start, endDeadline = end, durationReminders = "-1")
+            database.taskDao().insert(raw)
+            val snapshot = assertNotNull(ObserveTaskByIdUseCase(repository).forEditor(raw.id).first())
+            val draft = snapshot.task.toTaskFormData().copy(title = "Renamed")
+            assertTrue(utcToLocal(end) < utcToLocal(start))
+
+            val invalidEdit = draft.copy(endDeadline = utcToLocal(end) - 60_000)
+            assertNull(tapTaskFormDone(snapshot.task, invalidEdit, snapshot.storedRange))
+            val submitted = assertNotNull(tapTaskFormDone(snapshot.task, draft, snapshot.storedRange))
+            val result = TaskWriteCoordinator(repository).write(raw.id, TaskWriteIntent.FormUpdate(submitted))
+            val committed = assertIs<TaskWriteResult.Updated>(result.value).task
+            val stored = assertNotNull(repository.getTaskByIdUtc(committed.id))
+            assertEquals("Renamed", stored.title)
+            assertEquals(start, stored.deadline)
+            assertEquals(end, stored.endDeadline)
+
+            val scheduler = ScheduleTaskRemindersAction(NotificationScheduler(), repository, nowUtcMillisProvider = { start })
+            val eligible = TaskReminderEligibilityUseCase(repository, scheduler)
+            assertTrue(eligible(committed.id))
+            database.taskDao().update(stored.copy(deadline = end, endDeadline = null, dateReminders = "0", durationReminders = ""))
+            assertTrue(eligible(committed.id))
+            database.taskDao().update(stored.copy(deadline = end, endDeadline = null, durationReminders = ""))
+            assertFalse(eligible(committed.id))
+        } finally {
+            java.util.TimeZone.setDefault(previousZone)
+        }
+    }
+
+    @Test
+    fun calendarLinkFailureRollsBackAndOnlyTheTaggedCommitTriggersSync() = runTest {
+        val observedLinks = mutableListOf<Pair<String?, String?>>()
+        val sync = object : SyncTrigger {
+            override suspend fun triggerSync() {
+                val task = database.taskDao().getActiveTasksOnce().singleOrNull()
+                val link = database.tagDao().getAllTaskTagsOnce().singleOrNull()
+                observedLinks.add(task?.id to link?.taskId)
+            }
+        }
+        val tasks = TaskRepositoryImpl(database.taskDao(), sync, database, mutationGate = mutationGate)
+        val tags = TagRepositoryImpl(database.tagDao(), NoOpSyncTrigger, mutationGate = mutationGate)
+        val categories = CategoryRepositoryImpl(database.categoryDao(), NoOpSyncTrigger, mutationGate = mutationGate)
+        val calendar = ImportCalendarEventsAction(
+            tasks, categories, tags, AddTagAction(tags), ScheduleTaskRemindersAction(NotificationScheduler(), tasks)
+        )
+        val events = listOf(testCalendarEvent(calendarName = ""))
+        database.useWriterConnection { connection ->
+            connection.usePrepared(
+                "CREATE TRIGGER reject_link BEFORE INSERT ON task_tags BEGIN SELECT RAISE(ABORT, 'rejected link'); END"
+            ) { it.step() }
+        }
+        assertFailsWith<Exception> { calendar(events) }
+        assertTrue(database.taskDao().getAllTasksOnce().isEmpty())
+        assertTrue(database.tagDao().getAllTaskTagsOnce().isEmpty())
+        assertTrue(observedLinks.isEmpty())
+
+        database.useWriterConnection { connection ->
+            connection.usePrepared("DROP TRIGGER reject_link") { it.step() }
+        }
+        assertEquals(1, calendar(events))
+        val task = database.taskDao().getActiveTasksOnce().single()
+        val link = database.tagDao().getAllTaskTagsOnce().single()
+        assertEquals(task.id, link.taskId)
+        assertEquals(ImportCalendarEventsAction.TAG_NAME, database.tagDao().getTagById(link.tagId)?.name)
+        val (observedTaskId, observedLinkTaskId) = observedLinks.single()
+        assertEquals(task.id, observedTaskId)
+        assertEquals(task.id, observedLinkTaskId)
+
+        tags.deleteTaskTag(link)
+        assertEquals(0, calendar(events))
+        assertTrue(database.tagDao().getTaskTagsForTaskAnyState(task.id).single().isDeleted)
+        assertEquals(1, observedLinks.size)
     }
 
     @Test

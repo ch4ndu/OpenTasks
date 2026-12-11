@@ -3,8 +3,17 @@ package com.udnahc.opentasks.viewmodel
 import app.cash.turbine.test
 import com.udnahc.opentasks.data.attachment.AttachmentFilePolicy
 import com.udnahc.opentasks.data.attachment.PickedImage
+import com.udnahc.opentasks.data.model.StoredTaskRange
+import com.udnahc.opentasks.data.model.TaskEditorSnapshot
+import com.udnahc.opentasks.data.extensions.localToUtc
+import com.udnahc.opentasks.data.extensions.computeLocalMillis
+import com.udnahc.opentasks.data.model.NotifyBeforeUnit
+import com.udnahc.opentasks.domain.usecase.task.TaskReminderEligibilityUseCase
+import com.udnahc.opentasks.ui.screens.toTaskFormData
 import com.udnahc.opentasks.data.model.Countdown
 import com.udnahc.opentasks.data.repository.CountdownRepository
+import com.udnahc.opentasks.data.model.Task
+import com.udnahc.opentasks.data.repository.TaskRepository
 import com.udnahc.opentasks.data.model.TaskFormData
 import com.udnahc.opentasks.data.model.TaskPriority
 import com.udnahc.opentasks.data.model.TaskStatus
@@ -38,6 +47,8 @@ import com.udnahc.opentasks.testutil.FakeTaskRepository
 import com.udnahc.opentasks.testutil.testCategory
 import com.udnahc.opentasks.testutil.testCountdown
 import com.udnahc.opentasks.testutil.testTask
+import kotlinx.coroutines.flow.collect
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.emitAll
@@ -50,12 +61,54 @@ import kotlinx.coroutines.test.runTest
 import kotlin.coroutines.cancellation.CancellationException
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertNotNull
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 import kotlin.time.Duration
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class FormViewModelTest : MainDispatcherRule() {
+    @Test
+    fun editUsesSyncedReminderUntilExplicitlyReplacedOrCleared() = runTest(dispatcher) {
+        val deadline = localToUtc(computeLocalMillis(2026, 3, 12, 9))
+        val original = testTask(id = "legacy", deadline = deadline).copy(
+            notifyBeforeValue = 1, notifyBeforeUnit = NotifyBeforeUnit.DAYS,
+        )
+        val repository = FakeTaskRepository(listOf(original))
+        val viewModel = taskFormViewModel(taskRepository = repository)
+        val draft = original.toTaskFormData().copy(title = "Renamed")
+        var nowUtc = localToUtc(computeLocalMillis(2026, 3, 5, 9))
+        val eligibility = TaskReminderEligibilityUseCase(
+            repository, ScheduleTaskRemindersAction(NotificationScheduler(), repository, nowUtcMillisProvider = { nowUtc }),
+        )
+        assertTrue(eligibility(original.id))
+        val synced = original.copy(notifyBeforeUnit = NotifyBeforeUnit.WEEKS)
+        repository.replaceTasks(listOf(synced))
+        val warning = IllegalStateException("post-commit sync")
+        repository.mutationPostCommitWarning = warning
+        viewModel.saveExistingTask(original.id, draft)
+        advanceUntilIdle()
+
+        val event = viewModel.saveEvent.value as TaskFormSaveEvent.Saved
+        val committed = assertNotNull(event.committedTask)
+        assertEquals(repository.tasks.single(), committed)
+        assertEquals(warning, event.postCommitWarning?.cause)
+        assertEquals(NotifyBeforeUnit.WEEKS, committed.notifyBeforeUnit)
+        assertFalse(eligibility(committed.id))
+        nowUtc--
+        assertTrue(eligibility(committed.id))
+
+        val changed = draft.copy(dateReminders = "5", reminderDays = 0, remindersEdited = true)
+        viewModel.saveExistingTask(original.id, changed)
+        advanceUntilIdle()
+        assertEquals("5", repository.tasks.single().dateReminders)
+        assertEquals(NotifyBeforeUnit.NONE, repository.tasks.single().notifyBeforeUnit)
+        viewModel.saveExistingTask(original.id, changed.copy(dateReminders = ""))
+        advanceUntilIdle()
+        assertEquals("", repository.tasks.single().dateReminders)
+        assertEquals(0, repository.tasks.single().notifyBeforeValue)
+    }
+
     @Test
     fun taskFormViewModelLoadsEditTaskAndEmitsSaveEvents() = runTest(dispatcher) {
         val taskRepository = FakeTaskRepository(listOf(testTask(id = "task", title = "Old")))
@@ -148,6 +201,7 @@ class FormViewModelTest : MainDispatcherRule() {
             val event = awaitItem()
             assertTrue(event is TaskFormSaveEvent.TaskCreatedWithImageError)
             assertEquals(taskRepository.inserted.single().id, event.taskId)
+            assertEquals(taskRepository.inserted.single(), event.committedTask)
             assertEquals(listOf("large"), event.failedImages.map { it.id })
             assertEquals(1, attachmentRepository.inserted.size)
             assertEquals(listOf("large"), viewModel.pendingImages.value.map { it.id })
@@ -231,6 +285,7 @@ class FormViewModelTest : MainDispatcherRule() {
 
             val event = awaitItem()
             assertTrue(event is TaskFormSaveEvent.ImagesFailed)
+            assertEquals(taskRepository.updated.single(), event.committedTask)
             assertEquals(listOf("large"), event.failedImages.map { it.id })
             assertEquals("Updated", taskRepository.updated.single().title)
             assertEquals(1, attachmentRepository.inserted.size)
@@ -455,6 +510,7 @@ class FormViewModelTest : MainDispatcherRule() {
     fun recurringFormCompletionRetainsFailedImagesAndDraftAfterCoreMutation() = runTest(dispatcher) {
         val deadline = 1_778_918_400_000L
         val task = testTask(id = "recurring-image", deadline = deadline, recurrenceType = RecurrenceType.DAILY)
+            .copy(dateReminders = " 37,60 ", notifyBeforeValue = 2, notifyBeforeUnit = NotifyBeforeUnit.MONTHS)
         val repository = FakeTaskRepository(listOf(task))
         val storage = FakeAttachmentFileStorage().apply {
             storePickedImageError = IllegalStateException("image storage unavailable")
@@ -466,6 +522,7 @@ class FormViewModelTest : MainDispatcherRule() {
             deadline = deadline,
             recurrence = RecurrenceType.DAILY,
             status = TaskStatus.DONE,
+            remindersEdited = false,
         )
         val image = PickedImage("retry.jpg", ByteArray(16), id = "retry")
         viewModel.addPendingImage(image)
@@ -475,6 +532,10 @@ class FormViewModelTest : MainDispatcherRule() {
         viewModel.confirmPendingFormOccurrence()
         advanceUntilIdle()
 
+        val committed = assertNotNull((viewModel.saveEvent.value as TaskFormSaveEvent.ImagesFailed).committedTask)
+        assertEquals(repository.tasks.single(), committed)
+        assertEquals(task.dateReminders, committed.dateReminders)
+        assertEquals(task.notifyBeforeUnit, committed.notifyBeforeUnit)
         assertEquals(null, viewModel.pendingFormCompletion.value)
         assertEquals(form, viewModel.retainedFormDraft.value)
         assertEquals(listOf(image), viewModel.pendingImages.value)
@@ -504,6 +565,7 @@ class FormViewModelTest : MainDispatcherRule() {
     fun recurringFormCompletionReplaysAcrossCollectorRecreationAndSeriesConfirmationIsIdempotent() = runTest(dispatcher) {
         val deadline = 1_778_918_400_000L
         val task = testTask(id = "series-form", deadline = deadline, recurrenceType = RecurrenceType.DAILY)
+            .copy(durationReminders = " -1,37 ", notifyBeforeValue = 4, notifyBeforeUnit = NotifyBeforeUnit.WEEKS)
         val repository = FakeTaskRepository(listOf(task))
         val viewModel = taskFormViewModel(taskRepository = repository)
         val form = TaskFormData(
@@ -512,6 +574,7 @@ class FormViewModelTest : MainDispatcherRule() {
             deadline = deadline,
             recurrence = RecurrenceType.DAILY,
             status = TaskStatus.DONE,
+            remindersEdited = false,
         )
         val expected = PendingFormCompletion(task.id, form, deadline)
 
@@ -532,7 +595,12 @@ class FormViewModelTest : MainDispatcherRule() {
         advanceUntilIdle()
 
         assertEquals(null, viewModel.pendingFormCompletion.value)
-        assertEquals(TaskStatus.DONE, repository.tasks.single().status)
+        val committed = assertNotNull((viewModel.saveEvent.value as TaskFormSaveEvent.Saved).committedTask)
+        assertEquals(repository.tasks.single(), committed)
+        assertEquals(task.durationReminders, committed.durationReminders)
+        assertEquals(task.notifyBeforeValue, committed.notifyBeforeValue)
+        assertEquals(task.notifyBeforeUnit, committed.notifyBeforeUnit)
+        assertEquals(TaskStatus.DONE, committed.status)
         assertEquals(1, repository.updated.size)
     }
 
@@ -598,6 +666,57 @@ class FormViewModelTest : MainDispatcherRule() {
         assertEquals(1, repository.updated.size)
         assertEquals("countdown", repository.deleted.single().id)
         assertTrue(repository.deleted.single().isDeleted)
+    }
+
+    @Test
+    fun taskReadRetriesCurrentIdAndKeepsTheEditorUntilSuccessfulNull() = runTest(dispatcher) {
+        val task = testTask(id = "first", deadline = computeLocalMillis(2026, 3, 12, 9))
+        val range = StoredTaskRange(localToUtc(requireNotNull(task.deadline)), null)
+        val ready = TaskFormDestinationState.Ready(task, storedRange = range)
+        val reads = MutableSharedFlow<Result<Task?>>()
+        val nextReads = MutableSharedFlow<Result<Task?>>()
+        val repository = object : TaskRepository by FakeTaskRepository() {
+            override fun observeTaskForEditor(id: String) =
+                (if (id == task.id) reads else nextReads).map { result ->
+                    result.getOrThrow()?.let { TaskEditorSnapshot(it, range) }
+                }
+        }
+        val model = taskFormViewModel(taskRepository = repository)
+        backgroundScope.launch { model.destinationState.collect() }
+        model.setTaskId(task.id)
+        runCurrent()
+        reads.emit(Result.failure(IllegalStateException("first read")))
+        runCurrent()
+        assertEquals(TaskFormDestinationState.ReadError, model.destinationState.value)
+        model.retryLoad()
+        runCurrent()
+        reads.emit(Result.success(task))
+        runCurrent()
+        assertEquals(ready, model.destinationState.value)
+        reads.emit(Result.failure(IllegalStateException("refresh")))
+        runCurrent()
+        assertEquals(ready.copy(readFailed = true), model.destinationState.value)
+        model.retryLoad()
+        runCurrent()
+        assertEquals(ready, model.destinationState.value)
+        reads.emit(Result.success(null))
+        runCurrent()
+        assertEquals(TaskFormDestinationState.Missing, model.destinationState.value)
+
+        model.setTaskId("next")
+        runCurrent()
+        assertEquals(0, reads.subscriptionCount.value)
+        reads.emit(Result.success(task))
+        assertEquals(TaskFormDestinationState.Loading, model.destinationState.value)
+        nextReads.emit(Result.failure(CancellationException("cancelled read")))
+        runCurrent()
+        assertEquals(TaskFormDestinationState.Loading, model.destinationState.value)
+        assertEquals(0, nextReads.subscriptionCount.value)
+        model.setTaskId(task.id)
+        runCurrent()
+        reads.emit(Result.success(task))
+        runCurrent()
+        assertEquals(ready, model.destinationState.value)
     }
 
     @Test
@@ -890,7 +1009,7 @@ class FormViewModelTest : MainDispatcherRule() {
     }
 
     private fun taskFormViewModel(
-        taskRepository: FakeTaskRepository = FakeTaskRepository(),
+        taskRepository: TaskRepository = FakeTaskRepository(),
         categoryRepository: FakeCategoryRepository = FakeCategoryRepository(),
         attachmentRepository: FakeAttachmentRepository = FakeAttachmentRepository(),
         attachmentFileStorage: FakeAttachmentFileStorage = FakeAttachmentFileStorage(),

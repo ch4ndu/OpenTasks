@@ -26,6 +26,7 @@ import kotlinx.io.Buffer
 import kotlinx.io.readByteArray
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.contentOrNull
@@ -64,7 +65,7 @@ class PocketBaseRecordGateway(
         }
         val response: GatewayResponse<PocketBaseRecordPage<JsonObject>> = decode(
             client.prepareGet("$baseUrl/api/collections/$collection/records?page=$page&perPage=$perPage&sort=id" + ownerFilter()),
-        ) { text -> json.decodeFromString<PocketBaseRecordPage<JsonObject>>(text) }
+        ) { text -> json.decodeFromString<RecordListEnvelope>(text).toPage() }
         val pageBody = response.body?.let { body ->
             validatePocketBasePage(page, perPage, body)
             body.copy(items = body.items.map(::requireOwnedRecord))
@@ -72,8 +73,8 @@ class PocketBaseRecordGateway(
         return response.copy(body = pageBody)
     }
 
-    suspend fun findByLocalId(collection: String, localId: String): GatewayResponse<JsonObject?> {
-        val response: GatewayResponse<PocketBaseRecordPage<JsonObject>> = decode(
+    suspend fun findByLocalId(collection: String, localId: String): GatewayResponse<JsonObject?> =
+        decode(
             client.prepareGet(
                 "$baseUrl/api/collections/$collection/records?perPage=1&filter=" +
                     encodeQuery(
@@ -83,15 +84,26 @@ class PocketBaseRecordGateway(
                     )
             )
         ) { text ->
-            json.decodeFromString<PocketBaseRecordPage<JsonObject>>(text).also { page ->
-                validatePocketBasePage(requestedPage = 1, perPage = 1, response = page)
+            val envelope = json.decodeFromString<RecordListEnvelope>(text)
+            validatePocketBasePage(requestedPage = 1, perPage = 1, response = envelope.toPage())
+            if (envelope.items.isEmpty() &&
+                (envelope.totalItems != JsonPrimitive(0) || envelope.perPage != JsonPrimitive(1))
+            ) {
+                throw PocketBaseConnectionException("PocketBase lookup counts did not confirm absence")
             }
+            envelope.items.firstOrNull()?.let(::requireOwnedRecord)
         }
-        return GatewayResponse(
-            status = response.status,
-            body = response.body?.items?.firstOrNull()?.let(::requireOwnedRecord),
-            rawBody = response.rawBody,
-        )
+
+    @Serializable
+    private data class RecordListEnvelope(
+        val items: List<JsonObject>,
+        val page: Int,
+        val totalPages: Int,
+        // Older envelopes omit these counts. Preserve supplied JSON types for the empty lookup check.
+        val totalItems: JsonElement = JsonPrimitive(0),
+        val perPage: JsonElement = JsonPrimitive(1),
+    ) {
+        fun toPage() = PocketBaseRecordPage(items, page, totalPages)
     }
 
     suspend fun getRecord(collection: String, recordId: String): GatewayResponse<JsonObject> =
@@ -413,6 +425,7 @@ internal fun validatePocketBasePage(
 ) {
     if (response.page != requestedPage ||
         response.items.size > perPage ||
+        response.items.isEmpty() && requestedPage < response.totalPages ||
         response.totalPages !in 0..POCKETBASE_MAX_TOTAL_PAGES ||
         response.totalPages == 0 && (requestedPage != 1 || response.items.isNotEmpty()) ||
         response.totalPages > 0 && requestedPage > response.totalPages

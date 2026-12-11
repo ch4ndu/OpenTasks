@@ -18,13 +18,15 @@ New all-day calendar and ICS imports store the final included millisecond as the
 
 ## ICS Import and Export
 
-ICS import parses calendar data and creates tasks through the same calendar import action path. ICS export generates calendar text from tasks and saves it with the platform file saver.
+ICS import creates tasks from the event's own properties. A nested alarm's summary, description, recipients, or UID cannot overwrite the event's fields. For previously importable events, duplicate detection retains the historical identity and source-order ordinal. Reimport skips existing tasks, including user edits. ICS export generates calendar text from tasks and saves it with the platform file saver.
 
 ## CSV Import and Export
 
 CSV import supports TickTick-style task CSV files. Header matching is locale-independent, and parsed rows become tasks through `ImportCsvTasksAction` with canonical SHA-256 identities and the same one-use legacy-alias compatibility rule.
 
-CSV export writes task data using `GenerateCsvExportAction` and the platform file saver.
+The CSV `Reminder` column stores whole minutes before the task start, including zero for an alert at the start. Export keeps representable date and duration reminders and legacy calendar reminders with an equivalent fixed offset. After a successful save, Settings shows the exported task count and a separate warning if it omitted end-relative reminders, recurring calendar reminders with a variable offset, or other offsets the column cannot express. The warning belongs to that save and appears once, even if Settings was recreated.
+
+On fresh import, the exact token `-PT-1M` from older OpenTasks exports restores an at-end reminder. `-PT1M` means one minute before the start. Duplicate detection uses the historically parsed reminder sequence and repeated-row ordinal, so importing the same file again preserves existing tasks.
 
 The supported weekday recurrence (`FREQ=DAILY;BYDAY=MO,TU,WE,TH,FR`) round-trips as weekdays only, preserving the Friday-to-Monday transition. Import identities retain the historical recurrence interpretation, separately from corrected task behavior, so previously imported rows and repeated-row ordinals still deduplicate. This also preserves identity for lowercase or spaced recurrence keys newly recognized by the parser. Reimport does not rewrite an existing task's recurrence.
 

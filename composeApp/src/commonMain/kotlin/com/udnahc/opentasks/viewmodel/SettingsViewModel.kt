@@ -21,6 +21,7 @@ import com.udnahc.opentasks.domain.usecase.settings.ObserveTextSizePreferenceUse
 import com.udnahc.opentasks.domain.usecase.settings.ObserveThemePreferenceUseCase
 import com.udnahc.opentasks.domain.usecase.task.GenerateCsvExportUseCase
 import com.udnahc.opentasks.domain.usecase.task.GenerateIcsExportUseCase
+import com.udnahc.opentasks.data.calendar.CsvReminderOmission
 import com.udnahc.opentasks.ui.util.FileExportLauncher
 import com.udnahc.opentasks.ui.util.FileExportRequest
 import com.udnahc.opentasks.ui.util.FileExportResult
@@ -34,7 +35,9 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.getAndUpdate
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -46,10 +49,12 @@ enum class SyncStatus { IDLE, CHECKING, SYNCING, SUCCESS, ERROR, SYNC_ERROR }
 
 sealed class ExportResult {
     data object Idle : ExportResult()
-    data class Success(val count: Int) : ExportResult()
+    data class Success(val count: Int, val omissions: Set<CsvReminderOmission> = emptySet()) : ExportResult()
     data object Error : ExportResult()
 }
 
+/** Each save owns a distinct notification, even when its result matches the previous one. */
+internal class ExportNotification(val result: ExportResult)
 
 enum class SettingsLaunchTarget {
     NOTIFICATION_SETTINGS,
@@ -107,6 +112,8 @@ class SettingsViewModel(
 
     private val _exportResult = MutableStateFlow<ExportResult>(ExportResult.Idle)
     val exportResult: StateFlow<ExportResult> = _exportResult.asStateFlow()
+    private val _pendingExportNotifications = MutableStateFlow(emptyList<ExportNotification>())
+    internal val pendingExportNotifications = _pendingExportNotifications.asStateFlow()
     private val _exportInProgress = MutableStateFlow(false)
     val exportInProgress: StateFlow<Boolean> = _exportInProgress.asStateFlow()
     private var pendingExportCount = 0
@@ -191,30 +198,35 @@ class SettingsViewModel(
     }
 
     fun prepareCsvExport(launcher: FileExportLauncher) {
-        prepareExport(launcher, "opentasks_export.csv", "text/csv", generateCsvExport::invoke)
+        prepareExport(launcher) {
+            val csv = generateCsvExport.generateWithDetails()
+            FileExportRequest("opentasks_export.csv", csv.content, "text/csv", csv.itemCount, csv.omissions)
+        }
     }
 
     fun prepareIcsExport(launcher: FileExportLauncher) {
-        prepareExport(launcher, "opentasks_export.ics", "text/calendar", generateIcsExport::invoke)
+        prepareExport(launcher) {
+            val (content, count) = generateIcsExport()
+            FileExportRequest("opentasks_export.ics", content, "text/calendar", count)
+        }
     }
 
     private fun prepareExport(
         launcher: FileExportLauncher,
-        fileName: String,
-        mimeType: String,
-        generate: suspend () -> Pair<String, Int>,
+        generate: suspend () -> FileExportRequest,
     ) {
         if (launcher.isBusy || !_exportInProgress.compareAndSet(expect = false, update = true)) return
+        clearExportResult()
         val generation = ++exportGeneration
         val job = viewModelScope.launch(start = CoroutineStart.LAZY) {
             var handedOff = false
             try {
-                val (content, count) = withContext(ioDispatcher) { generate() }
+                val request = withContext(ioDispatcher) { generate() }
                 if (generation != exportGeneration) return@launch
-                pendingExportCount = count
-                handedOff = launcher.launch(FileExportRequest(fileName, content, mimeType, count))
+                pendingExportCount = request.itemCount ?: 0
+                handedOff = launcher.launch(request)
                 if (!handedOff) {
-                    _exportResult.value = ExportResult.Error
+                    publishExportResult(ExportResult.Error)
                     resetExportPreparation()
                 }
             } catch (e: CancellationException) {
@@ -223,7 +235,7 @@ class SettingsViewModel(
             } catch (_: Exception) {
                 if (handedOff || generation != exportGeneration) return@launch
                 log.e { "Export preparation failed" }
-                _exportResult.value = ExportResult.Error
+                publishExportResult(ExportResult.Error)
                 resetExportPreparation()
             } finally {
                 if (generation == exportGeneration) exportPreparationJob = null
@@ -235,6 +247,7 @@ class SettingsViewModel(
 
     /** Native launchers call this only for nonconfiguration caller abandonment. */
     fun abandonExport() {
+        clearExportResult()
         exportGeneration += 1
         val preparation = exportPreparationJob
         exportPreparationJob = null
@@ -243,13 +256,27 @@ class SettingsViewModel(
     }
 
     fun onExportResult(result: FileExportResult) {
-        _exportResult.value = result.toUiResult(pendingExportCount)
+        publishExportResult(result.toUiResult(pendingExportCount))
         pendingExportCount = 0
         _exportInProgress.value = false
     }
 
     fun clearExportResult() {
-        _exportResult.value = ExportResult.Idle
+        publishExportResult(ExportResult.Idle)
+    }
+
+    private fun publishExportResult(result: ExportResult) {
+        _exportResult.value = result
+        if (result != ExportResult.Idle) {
+            _pendingExportNotifications.update { it + ExportNotification(result) }
+        }
+    }
+
+    internal fun consumeExportNotification(notification: ExportNotification): Boolean {
+        val previous = _pendingExportNotifications.getAndUpdate { pending ->
+            if (pending.firstOrNull() === notification) pending.drop(1) else pending
+        }
+        return previous.firstOrNull() === notification
     }
 
     private fun resetExportPreparation() {
@@ -271,7 +298,7 @@ class SettingsViewModel(
 }
 
 internal fun FileExportResult.toUiResult(count: Int): ExportResult = when (this) {
-    is FileExportResult.Completed -> ExportResult.Success(itemCount ?: count)
+    is FileExportResult.Completed -> ExportResult.Success(itemCount ?: count, omissions)
     FileExportResult.Cancelled -> ExportResult.Idle
     is FileExportResult.Error -> ExportResult.Error
 }

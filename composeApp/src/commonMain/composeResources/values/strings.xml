@@ -448,6 +448,9 @@
     <string name="export_csv">Export to CSV</string>
     <string name="export_ics">Export to ICS</string>
     <string name="export_success">Exported %1$d tasks</string>
+    <string name="export_omitted_end_reminders">End-relative reminders were omitted because CSV measures reminders from the task start.</string>
+    <string name="export_omitted_recurring_civil_reminders">Recurring calendar reminders were omitted because their offset from the task start can vary.</string>
+    <string name="export_omitted_offset_reminders">Some reminders were omitted because their timing could not be expressed in whole minutes before the task start.</string>
     <string name="export_error">Export failed</string>
 
     <!-- Widget -->

@@ -8,6 +8,8 @@ Reminders are shared scheduling behavior used by tasks and countdowns. The app s
 
 Tasks support deadline-based reminders. The task model includes legacy/simple reminder fields (`notifyBeforeValue`, `notifyBeforeUnit`) and richer reminder strings for duration-based and date-based reminder options.
 
+Saving an edit with reminder settings untouched preserves all four reminder fields exactly as currently stored, including changes synced while the editor was open. Selecting or clearing reminders replaces those settings. The post-save permission check uses the committed task's reminder settings.
+
 Task reminder scheduling is handled by `ScheduleTaskRemindersAction`. Broad rescheduling is handled by `RescheduleAllRemindersAction`, including app startup, sync/background flows, and platform events that require rebuilding alarms.
 
 All-day task notifications can use ongoing notification behavior on Android so users can mark the task done or dismiss the notification.

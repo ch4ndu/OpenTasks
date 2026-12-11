@@ -1,5 +1,8 @@
 package com.udnahc.opentasks.ui.screens
 
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.saveable.LocalSaveableStateRegistry
+import androidx.compose.runtime.saveable.SaveableStateRegistry
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.ImageComposeScene
 import androidx.compose.ui.input.pointer.PointerEventType
@@ -10,6 +13,14 @@ import androidx.compose.ui.semantics.getOrNull
 import androidx.compose.ui.use
 import com.udnahc.opentasks.ui.theme.OpenTasksTheme
 import opentasks.composeapp.generated.resources.Res
+import kotlinx.datetime.LocalDate
+import com.udnahc.opentasks.data.model.UiExperience
+import opentasks.composeapp.generated.resources.close
+import opentasks.composeapp.generated.resources.confirm
+import opentasks.composeapp.generated.resources.date
+import opentasks.composeapp.generated.resources.duration
+import opentasks.composeapp.generated.resources.done
+import opentasks.composeapp.generated.resources.clear_reminder
 import opentasks.composeapp.generated.resources.clear_date
 import opentasks.composeapp.generated.resources.task_mark_complete
 import opentasks.composeapp.generated.resources.task_mark_incomplete
@@ -19,6 +30,8 @@ import com.udnahc.opentasks.data.extensions.MILLIS_PER_MINUTE
 import com.udnahc.opentasks.data.extensions.startOfDayLocalMillis
 import com.udnahc.opentasks.data.model.RecurrenceType
 import com.udnahc.opentasks.data.model.TaskFormData
+import com.udnahc.opentasks.data.model.Task
+import com.udnahc.opentasks.data.model.StoredTaskRange
 import com.udnahc.opentasks.data.model.TaskPriority
 import com.udnahc.opentasks.data.model.TaskStatus
 import com.udnahc.opentasks.testutil.testTask
@@ -30,6 +43,137 @@ import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 class CreateTaskScreenTest {
+    @Test
+    fun dateSheetCloseAndConfirmApplyOnlyTheSelectedTabInBothExperiences() {
+        for (experience in UiExperience.entries) {
+            val today = LocalDate(2026, 3, 10)
+            val original = initialTaskEditorDateState(null, 11, 3, 2026)
+            var committed = original
+            var reminderEdited = false
+            var durationOffsets = "5"
+            var duration = false
+            var allDay = false
+            var confirmations = 0
+            val open = mutableStateOf(true)
+            var closeLabel = ""
+            var clearReminderLabel = ""
+            var confirmLabel = ""
+            var durationLabel = ""
+            var dateLabel = ""
+            ImageComposeScene(width = 480, height = 850) {
+                OpenTasksTheme(uiExperience = experience) {
+                    clearReminderLabel = stringResource(Res.string.clear_reminder)
+                    closeLabel = stringResource(Res.string.close)
+                    confirmLabel = stringResource(Res.string.confirm)
+                    durationLabel = stringResource(Res.string.duration)
+                    dateLabel = stringResource(Res.string.date)
+                    if (open.value) DateReminderEditor(
+                        currentDate = today,
+                        initialDate = committed,
+                        initialIsAllDay = allDay,
+                        initialRecurrence = RecurrenceType.NONE,
+                        dateReminders = "",
+                        durationReminders = durationOffsets,
+                        initialDuration = duration,
+                        onDismiss = { open.value = false },
+                        onConfirm = { selection, isDuration ->
+                            confirmations++
+                            reminderEdited = selection.remindersEdited
+                            if (isDuration && reminderEdited) durationOffsets = selection.reminders.toRemindersString()
+                            committed = selection.date
+                            allDay = selection.isAllDay
+                            duration = isDuration
+                            open.value = false
+                        },
+                    )
+                }
+            }.use { scene ->
+                scene.render().close()
+                fun nodes() = scene.semanticsOwners.flatMap { it.rootSemanticsNode.descendants() }
+                fun tapText(label: String) = scene.tap(nodes().first { node ->
+                    node.boundsInRoot.width > 0 && node.config.getOrNull(SemanticsProperties.Text).orEmpty().any { it.text == label }
+                })
+                fun tapIcon(label: String) = scene.tap(nodes().single {
+                    label in it.config.getOrNull(SemanticsProperties.ContentDescription).orEmpty()
+                })
+                fun toggleAllDay() = scene.tap(nodes().single {
+                    it.config.getOrNull(SemanticsProperties.ToggleableState) != null
+                })
+                fun reopen() {
+                    open.value = true
+                    scene.render().close()
+                }
+
+                tapText("12")
+                tapText(durationLabel)
+                toggleAllDay()
+                tapIcon(clearReminderLabel)
+                tapIcon(closeLabel)
+                assertEquals(0, confirmations)
+                assertEquals(original, committed)
+                reopen()
+
+                tapIcon(confirmLabel)
+                assertEquals(original, committed)
+                assertFalse(reminderEdited)
+                reopen()
+
+                tapText("13")
+                tapText(durationLabel)
+                toggleAllDay()
+                tapIcon(clearReminderLabel)
+                tapIcon(confirmLabel)
+                assertEquals(2, confirmations)
+                assertTrue(reminderEdited)
+                assertEquals("", durationOffsets)
+                assertTrue(allDay)
+                assertTrue(duration)
+                assertEquals(10, committed.selectedDay)
+                assertEquals(0, committed.selectedHour)
+                assertEquals(17, committed.endHour)
+
+                reopen()
+                toggleAllDay()
+                tapText(dateLabel)
+                tapText("14")
+                tapIcon(confirmLabel)
+                assertEquals(3, confirmations)
+                assertFalse(reminderEdited)
+                assertFalse(duration)
+                assertFalse(allDay)
+                assertEquals(14, committed.selectedDay)
+                assertNull(committed.endDeadline)
+            }
+        }
+    }
+
+    @Test
+    fun restoredFormRetainsReminderIntentAndNewTaskUsesOnTimeDefault() {
+        val task = testTask(id = "restore", title = "Old", deadline = startOfDayLocalMillis(2026, 3, 10))
+        val untouched = task.toTaskFormData()
+        val edited = untouched.copy(dateReminders = "5", remindersEdited = true)
+        var savedValues: Map<String, List<Any?>> = emptyMap()
+        fun submit(
+            existing: Boolean,
+            seed: TaskFormData?,
+            registry: SaveableStateRegistry,
+        ): TaskFormData {
+            return requireNotNull(tapTaskFormDone(task.takeIf { existing }, seed, registry = registry) {
+                savedValues = registry.performSave()
+            })
+        }
+
+        val fresh = submit(false, null, SaveableStateRegistry(null) { true })
+        assertEquals("0", fresh.dateReminders)
+        for (draft in listOf(untouched, edited)) {
+            submit(true, draft, SaveableStateRegistry(null) { true })
+            val opposite = if (draft.remindersEdited) untouched else edited
+            val restored = submit(true, opposite, SaveableStateRegistry(savedValues) { true })
+            assertEquals(draft.remindersEdited, restored.remindersEdited)
+            assertEquals(draft.dateReminders, restored.dateReminders)
+        }
+    }
+
     @Test
     fun datedRowDispatchesCompletionDateSheetAndClearIndependently() {
         val completed = mutableStateOf(false)
@@ -61,23 +205,16 @@ class CreateTaskScreenTest {
             fun labeled(label: String) = nodes().single {
                 label in it.config.getOrNull(SemanticsProperties.ContentDescription).orEmpty()
             }
-            fun tap(node: SemanticsNode) {
-                val center = node.boundsInRoot.center
-                scene.sendPointerEvent(PointerEventType.Press, center, type = PointerType.Touch)
-                scene.sendPointerEvent(PointerEventType.Release, center, type = PointerType.Touch)
-                scene.render().close()
-            }
-            tap(labeled(completeLabel))
-            tap(labeled(incompleteLabel))
-            tap(nodes().single { node ->
+            scene.tap(labeled(completeLabel))
+            scene.tap(labeled(incompleteLabel))
+            scene.tap(nodes().single { node ->
                 node.config.getOrNull(SemanticsProperties.Text).orEmpty().any { "16" in it.text }
             })
-            tap(labeled(clearLabel))
+            scene.tap(labeled(clearLabel))
             assertEquals(listOf("toggle", "toggle", "open", "clear"), actions)
         }
     }
 
-    private fun SemanticsNode.descendants(): List<SemanticsNode> = listOf(this) + children.flatMap { it.descendants() }
 
     @Test
     fun reopeningAnEditorSeedsEveryPersistedFormField() {
@@ -179,7 +316,7 @@ class CreateTaskScreenTest {
             startOfDayLocalMillis(2027, 1, 1) + MILLIS_PER_HOUR + 45 * MILLIS_PER_MINUTE + 987L,
             moved.endDeadline,
         )
-        assertTrue(moved.isValidRange)
+        assertTrue(moved.isValidRange())
 
         val confirmedWithoutTimeChanges = moved
             .selectStartTime(moved.selectedHour, moved.selectedMinute)
@@ -249,11 +386,11 @@ class CreateTaskScreenTest {
         val sameDay = initialTaskEditorDateState(null, 4, 5, 2026)
             .selectStartTime(hour = 16, minute = 0)
             .selectEndTime(hour = 17, minute = 0)
-        assertTrue(sameDay.isValidRange)
+        assertTrue(sameDay.isValidRange())
         assertEquals(startOfDayLocalMillis(2026, 5, 4) + 17 * MILLIS_PER_HOUR, sameDay.endDeadline)
 
         val invalid = sameDay.selectEndTime(hour = 15, minute = 0)
-        assertFalse(invalid.isValidRange)
+        assertFalse(invalid.isValidRange())
         assertIs<TaskFormBuildResult.InvalidDateRange>(
             buildTaskFormDataForSave(TaskFormData(title = "Invalid", content = ""), invalid, TaskStatus.TODO),
         )
@@ -329,3 +466,42 @@ class CreateTaskScreenTest {
         assertEquals(original, restored)
     }
 }
+
+internal fun tapTaskFormDone(
+    task: Task?,
+    seed: TaskFormData?,
+    storedRange: StoredTaskRange? = null,
+    registry: SaveableStateRegistry = SaveableStateRegistry(null) { true },
+    afterTap: () -> Unit = {},
+): TaskFormData? {
+    var done = ""
+    var submitted: TaskFormData? = null
+    ImageComposeScene(width = 480, height = 850) {
+        CompositionLocalProvider(LocalSaveableStateRegistry provides registry) {
+            OpenTasksTheme {
+                done = stringResource(Res.string.done)
+                CreateTaskScreen(
+                    onBack = {}, currentDate = LocalDate(2026, 3, 10),
+                    initialTitle = "New", editTask = task, storedRange = storedRange,
+                    retainedFormData = seed, onSave = { submitted = it },
+                )
+            }
+        }
+    }.use { scene ->
+        scene.render().close()
+        scene.tap(scene.semanticsOwners.flatMap { it.rootSemanticsNode.descendants() }.single {
+            done in it.config.getOrNull(SemanticsProperties.ContentDescription).orEmpty()
+        })
+        afterTap()
+    }
+    return submitted
+}
+
+private fun ImageComposeScene.tap(node: SemanticsNode) {
+    val center = node.boundsInRoot.center
+    sendPointerEvent(PointerEventType.Press, center, type = PointerType.Touch)
+    sendPointerEvent(PointerEventType.Release, center, type = PointerType.Touch)
+    render().close()
+}
+
+private fun SemanticsNode.descendants(): List<SemanticsNode> = listOf(this) + children.flatMap { it.descendants() }

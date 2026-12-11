@@ -837,7 +837,7 @@ class AttachmentSyncAdapterTest {
             val body = when {
                 request.method == HttpMethod.Post && request.url.encodedPath.endsWith("attachments/records") ->
                     """{"id":"remote-id","localId":"seed-tombstone","ownerType":"task","ownerId":"missing-parent","kind":"image","file":"","mimeType":"image/jpeg","fileName":"seed-tombstone.jpg","fileSizeBytes":100,"width":100,"height":100,"sortOrder":0,"isDeleted":true,"localCreatedAt":100,"localUpdatedAt":100}"""
-                else -> """{"items":[]}"""
+                else -> """{"page":1,"totalPages":0,"items":[]}"""
             }
             respond(
                 content = body,

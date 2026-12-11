@@ -29,12 +29,16 @@ import androidx.compose.material3.Icon
 import androidx.compose.foundation.shape.RoundedCornerShape
 import org.jetbrains.compose.resources.painterResource
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Snackbar
+import androidx.compose.material3.SnackbarDuration
+import androidx.compose.material3.SnackbarVisuals
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.SnackbarResult
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -67,6 +71,8 @@ import com.udnahc.opentasks.ui.util.rememberFileExportLauncher
 import com.udnahc.opentasks.ui.util.rememberNotificationPermissionLauncher
 import com.udnahc.opentasks.viewmodel.AccountOperation
 import com.udnahc.opentasks.viewmodel.AccountUiError
+import com.udnahc.opentasks.data.calendar.CsvReminderOmission
+import com.udnahc.opentasks.viewmodel.ExportNotification
 import com.udnahc.opentasks.viewmodel.ExportResult
 import com.udnahc.opentasks.viewmodel.SettingsViewModel
 import com.udnahc.opentasks.viewmodel.SettingsLaunchFailureEvent
@@ -103,6 +109,9 @@ import opentasks.composeapp.generated.resources.exact_reminder_not_required
 import opentasks.composeapp.generated.resources.exact_reminder_permission_needed
 import opentasks.composeapp.generated.resources.exact_reminder_timing
 import opentasks.composeapp.generated.resources.export_csv
+import opentasks.composeapp.generated.resources.export_omitted_end_reminders
+import opentasks.composeapp.generated.resources.export_omitted_recurring_civil_reminders
+import opentasks.composeapp.generated.resources.export_omitted_offset_reminders
 import opentasks.composeapp.generated.resources.export_error
 import opentasks.composeapp.generated.resources.export_header
 import opentasks.composeapp.generated.resources.export_ics
@@ -160,6 +169,7 @@ import opentasks.composeapp.generated.resources.notes
 import org.jetbrains.compose.resources.getString
 import org.jetbrains.compose.resources.stringResource
 import org.koin.compose.viewmodel.koinViewModel
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.launch
 
 @Composable
@@ -194,7 +204,7 @@ fun SettingsScreen(
     val settingsLaunchFailure by viewModel.settingsLaunchFailure.collectAsState()
     val notificationCapability = viewModel.notificationCapability
 
-    val exportResult by viewModel.exportResult.collectAsState()
+    val pendingExports by viewModel.pendingExportNotifications.collectAsState()
     val exportInProgress by viewModel.exportInProgress.collectAsState()
 
     val requestNotification = rememberNotificationPermissionLauncher {
@@ -225,7 +235,7 @@ fun SettingsScreen(
         exactReminderStatus = exactReminderStatus,
         calendarGranted = calendarGranted,
         settingsLaunchFailure = settingsLaunchFailure,
-        exportResult = exportResult,
+        exportNotification = pendingExports.firstOrNull(),
         exportInProgress = exportInProgress || exportFile.isBusy,
         currentAccount = currentAccount,
         isLocalOnly = isLocalOnly,
@@ -258,7 +268,7 @@ fun SettingsScreen(
         onExportIcs = {
             viewModel.prepareIcsExport(exportFile)
         },
-        onClearExportResult = { viewModel.clearExportResult() },
+        onExportNotificationConsumed = viewModel::consumeExportNotification,
         onClearLocalData = onClearLocalData,
         onSwitchAccount = onSwitchAccount,
         onClearAccountError = onClearAccountError,
@@ -269,6 +279,15 @@ fun SettingsScreen(
         onCancelReplacementPreparation = onCancelReplacementPreparation,
         onModalBusyChanged = onModalBusyChanged,
     )
+}
+
+private class ExportSnackbarVisuals(
+    val notification: ExportNotification,
+    override val message: String,
+) : SnackbarVisuals {
+    override val actionLabel: String? = null
+    override val withDismissAction = false
+    override val duration = SnackbarDuration.Short
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -285,7 +304,7 @@ internal fun SettingsContent(
     exactReminderStatus: ExactReminderPermissionStatus = ExactReminderPermissionStatus.NOT_REQUIRED,
     calendarGranted: Boolean = false,
     settingsLaunchFailure: SettingsLaunchFailureEvent? = null,
-    exportResult: ExportResult = ExportResult.Idle,
+    exportNotification: ExportNotification? = null,
     exportInProgress: Boolean = false,
     currentAccount: AuthenticatedAccount? = null,
     isLocalOnly: Boolean = false,
@@ -305,7 +324,7 @@ internal fun SettingsContent(
     onImportCsv: () -> Unit = {},
     onExportCsv: () -> Unit = {},
     onExportIcs: () -> Unit = {},
-    onClearExportResult: () -> Unit = {},
+    onExportNotificationConsumed: (ExportNotification) -> Boolean = { true },
     onClearLocalData: () -> Unit = {},
     onSwitchAccount: (email: String, password: String) -> Unit = { _, _ -> },
     onClearAccountError: () -> Unit = {},
@@ -341,22 +360,26 @@ internal fun SettingsContent(
         if (replacementPreview != null) showConnectToPocketBase = false
     }
 
-    LaunchedEffect(exportResult) {
-        when (val result = exportResult) {
-            is ExportResult.Success -> {
-                val msg = getString(Res.string.export_success, result.count)
-                snackbarHostState.showSnackbar(msg)
-                onClearExportResult()
-            }
-
-            is ExportResult.Error -> {
-                val msg = getString(Res.string.export_error)
-                snackbarHostState.showSnackbar(msg)
-                onClearExportResult()
-            }
-
-            ExportResult.Idle -> { /* no-op */
-            }
+    LaunchedEffect(exportNotification) {
+        val notification = exportNotification ?: return@LaunchedEffect
+        val message = when (val result = notification.result) {
+            is ExportResult.Success -> buildList {
+                add(getString(Res.string.export_success, result.count))
+                for (reason in result.omissions) {
+                    val resource = when (reason) {
+                        CsvReminderOmission.END_RELATIVE -> Res.string.export_omitted_end_reminders
+                        CsvReminderOmission.RECURRING_CIVIL -> Res.string.export_omitted_recurring_civil_reminders
+                        CsvReminderOmission.UNREPRESENTABLE_OFFSET -> Res.string.export_omitted_offset_reminders
+                    }
+                    add(getString(resource))
+                }
+            }.joinToString("\n")
+            ExportResult.Error -> getString(Res.string.export_error)
+            ExportResult.Idle -> return@LaunchedEffect
+        }
+        // Acknowledgement advances the pending list while this snackbar is still visible.
+        snackbarScope.launch(start = CoroutineStart.UNDISPATCHED) {
+            snackbarHostState.showSnackbar(ExportSnackbarVisuals(notification, message))
         }
     }
 
@@ -375,7 +398,17 @@ internal fun SettingsContent(
     }
 
     Scaffold(
-        snackbarHost = { SnackbarHost(snackbarHostState) },
+        snackbarHost = {
+            SnackbarHost(snackbarHostState) { data ->
+                Snackbar(data)
+                val visuals = data.visuals as? ExportSnackbarVisuals
+                if (visuals != null && visuals.notification === exportNotification &&
+                    data === snackbarHostState.currentSnackbarData
+                ) {
+                    SideEffect { onExportNotificationConsumed(visuals.notification) }
+                }
+            }
+        },
         topBar = {
             OpenTasksTopBar(
                 title = stringResource(Res.string.settings),

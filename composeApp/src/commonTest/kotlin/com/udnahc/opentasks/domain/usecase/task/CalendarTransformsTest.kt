@@ -1,25 +1,112 @@
 package com.udnahc.opentasks.domain.usecase.task
 
 import app.cash.turbine.test
+import com.udnahc.opentasks.data.calendar.CalendarProviderException
+import com.udnahc.opentasks.data.calendar.CalendarProviderFailure
+import com.udnahc.opentasks.data.calendar.EVENTKIT_WINDOW_MILLIS
+import com.udnahc.opentasks.data.calendar.MAX_CALENDAR_PROVIDER_EVENTS
+import com.udnahc.opentasks.data.calendar.collectEventKitWindows
+import com.udnahc.opentasks.data.extensions.MILLIS_PER_DAY
 import com.udnahc.opentasks.data.extensions.MILLIS_PER_HOUR
 import com.udnahc.opentasks.data.extensions.MILLIS_PER_MINUTE
 import com.udnahc.opentasks.data.extensions.dayKey
 import com.udnahc.opentasks.data.extensions.startOfDayLocalMillis
 import com.udnahc.opentasks.data.model.COUNTDOWN_ID_PREFIX
+import com.udnahc.opentasks.data.model.CalendarEvent
 import com.udnahc.opentasks.data.model.CalendarListDisplayModePreference
 import com.udnahc.opentasks.data.model.CalendarViewPreference
 import com.udnahc.opentasks.data.model.TaskPriority
 import com.udnahc.opentasks.domain.time.DateTimeTextFormatter
 import com.udnahc.opentasks.domain.time.EnglishDateTimeFormatter
 import com.udnahc.opentasks.testutil.testTask
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
 import kotlinx.datetime.LocalDate
+import kotlin.coroutines.EmptyCoroutineContext
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 
 class CalendarTransformsTest {
     private val dayStart = startOfDayLocalMillis(2026, 5, 4)
+
+    private fun occurrence(start: Long, end: Long = start + 1) = CalendarEvent(
+        externalId = "series_$start", title = "Event", description = "",
+        startTimeUtcMillis = start, endTimeUtcMillis = end, calendarName = "Work",
+        isAllDay = false, rawUid = "series", occurrenceToken = start,
+    )
+
+    @Test
+    fun eventKitWindowsReachBothTenYearTailsAndKeepEachOverlappingOccurrenceOnce() {
+        val start = startOfDayLocalMillis(2016, 5, 4)
+        val end = startOfDayLocalMillis(2036, 5, 4)
+        val seam = start + EVENTKIT_WINDOW_MILLIS
+        val ongoing = occurrence(start - MILLIS_PER_DAY, seam + MILLIS_PER_DAY)
+        val allDay = occurrence(seam - MILLIS_PER_HOUR, seam + 23 * MILLIS_PER_HOUR)
+            .copy(isAllDay = true, occurrenceToken = seam / MILLIS_PER_DAY)
+        val recurrence = occurrence(seam)
+        val tail = occurrence(end)
+        val windows = mutableListOf<LongRange>()
+        val rows = collectEventKitWindows(start, end, EmptyCoroutineContext) { first, endExclusive, visit ->
+            windows += first until endExclusive
+            for (event in listOf(tail, recurrence, allDay, ongoing)) {
+                val eventEnd = event.endTimeUtcMillis ?: event.startTimeUtcMillis
+                if (event.startTimeUtcMillis < endExclusive && eventEnd > first) {
+                    assertTrue(visit("local-item", event))
+                }
+            }
+        }
+
+        assertEquals(start, windows.first().first)
+        assertEquals(end, windows.last().last)
+        assertTrue(windows.all { it.last - it.first < 4 * 365 * MILLIS_PER_DAY })
+        assertTrue(windows.zipWithNext().all { (previous, next) -> previous.last + 1 == next.first })
+        assertEquals(listOf(ongoing, allDay, recurrence, tail), rows)
+    }
+
+    @Test
+    fun eventKitLimitCountsDistinctOccurrencesAcrossTheFinalSingleMillisecondWindow() {
+        val end = EVENTKIT_WINDOW_MILLIS
+        val lastOccurrence = occurrence(MAX_CALENDAR_PROVIDER_EVENTS.toLong() - 1, end + 1)
+        fun fetch(extra: Boolean) = collectEventKitWindows(0, end, EmptyCoroutineContext) { start, endExclusive, visit ->
+            if (start == 0L) {
+                for (index in 0 until MAX_CALENDAR_PROVIDER_EVENTS - 1) {
+                    assertTrue(visit("series", occurrence(index.toLong())))
+                }
+                assertTrue(visit("series", lastOccurrence))
+            } else {
+                assertEquals(end, start)
+                assertEquals(end + 1, endExclusive)
+                assertTrue(visit("series", lastOccurrence))
+                if (extra) assertFalse(visit("separate-source-item", lastOccurrence))
+            }
+        }
+
+        assertEquals(MAX_CALENDAR_PROVIDER_EVENTS, fetch(extra = false).size)
+        val failure = assertFailsWith<CalendarProviderException> { fetch(extra = true) }
+        assertEquals(CalendarProviderFailure.TOO_MANY_EVENTS, failure.failure)
+    }
+
+    @Test
+    fun eventKitCancellationStopsEnumerationAndPreventsOpeningAnotherWindow() {
+        val job = Job()
+        var opened = 0
+        assertFailsWith<CancellationException> {
+            collectEventKitWindows(0, EVENTKIT_WINDOW_MILLIS, job) { _, _, visit ->
+                opened++
+                job.cancel()
+                assertFalse(visit("series", occurrence(0)))
+            }
+        }
+        assertEquals(1, opened)
+        assertFailsWith<CancellationException> {
+            collectEventKitWindows(0, EVENTKIT_WINDOW_MILLIS, job) { _, _, _ ->
+                error("Cancelled query opened a window")
+            }
+        }
+    }
 
     @Test
     fun sortCalendarTasksForDayOrdersAllDayBeforeTimedAndCountdownsLastWithinSameTime() {

@@ -71,7 +71,7 @@ actual fun rememberFileExportLauncher(
                                         File(directory, selectedFile).writeText(request.content)
                                     }
                                     currentCoroutineContext().ensureActive()
-                                    finish(request, FileExportResult.Completed(request.itemCount))
+                                    finish(request, request.completed())
                                 } catch (e: CancellationException) {
                                     throw e
                                 } catch (_: Exception) {

@@ -1,5 +1,8 @@
 package com.udnahc.opentasks.viewmodel
 
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.flow.receiveAsFlow
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.first
 import com.udnahc.opentasks.data.model.TaskStatus
 import com.udnahc.opentasks.data.model.RecurrenceType
@@ -78,6 +81,44 @@ class NoteSelectionStateTest : MainDispatcherRule() {
             assertEquals(NoteSelectionState.Ready(note), awaitItem())
             read.emit(null)
             assertEquals(NoteSelectionState.Missing(note.id), awaitItem())
+            cancelAndIgnoreRemainingEvents()
+        }
+    }
+
+    @Test
+    fun readFailureRetriesSameNoteAndRetainsReadyUntilSuccessfulNull() = runTest(dispatcher) {
+        val note = testNote(id = "selected")
+        val reads = Channel<Result<Note?>>()
+        val repository = object : NoteRepository by FakeNoteRepository() {
+            override fun observeNoteById(id: String) = reads.receiveAsFlow().map {
+                assertEquals(note.id, id)
+                it.getOrThrow()
+            }
+        }
+        val model = viewModel(repository)
+        model.selectedNoteState.test {
+            assertEquals(NoteSelectionState.Unselected, awaitItem())
+            model.selectNote(note.id)
+            assertEquals(NoteSelectionState.Loading(note.id), awaitItem())
+            reads.send(Result.failure(IllegalStateException("first read")))
+            assertEquals(NoteSelectionState.ReadError(note.id), awaitItem())
+            model.retryLoad()
+            assertEquals(NoteSelectionState.Loading(note.id), awaitItem())
+            reads.send(Result.success(note))
+            assertEquals(NoteSelectionState.Ready(note), awaitItem())
+            reads.send(Result.failure(IllegalStateException("refresh")))
+            assertEquals(NoteSelectionState.Ready(note, readFailed = true), awaitItem())
+            model.retryLoad()
+            assertEquals(NoteSelectionState.Ready(note), awaitItem())
+            val refreshed = note.copy(title = "New persisted title")
+            reads.send(Result.success(refreshed))
+            assertEquals(NoteSelectionState.Ready(refreshed), awaitItem())
+            reads.send(Result.success(null))
+            assertEquals(NoteSelectionState.Missing(note.id), awaitItem())
+            reads.send(Result.failure(CancellationException("cancelled read")))
+            reads.close()
+            model.selectNote(null)
+            assertEquals(NoteSelectionState.Unselected, awaitItem())
             cancelAndIgnoreRemainingEvents()
         }
     }

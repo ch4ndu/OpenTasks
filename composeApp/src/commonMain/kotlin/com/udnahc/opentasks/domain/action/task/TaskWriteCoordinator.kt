@@ -12,6 +12,7 @@ import com.udnahc.opentasks.data.repository.CommittedMutation
 import com.udnahc.opentasks.data.repository.mapValue
 import com.udnahc.opentasks.data.repository.TaskGraphDeletionResult
 import com.udnahc.opentasks.data.repository.TaskMutationResult
+import com.udnahc.opentasks.data.repository.ImportedTaskTimes
 import com.udnahc.opentasks.data.repository.TaskRepository
 
 private const val MAX_OCCURRENCE_ADVANCES_PER_LOOKUP = 4096
@@ -35,6 +36,11 @@ class TaskWriteCoordinator(
     suspend fun create(task: Task): CommittedMutation<Task> {
         val normalized = normalizer.create(task, localNow())
         return repository.insert(normalized).mapValue { normalized }
+    }
+
+    suspend fun createImported(task: Task, times: ImportedTaskTimes, tagId: String? = null): CommittedMutation<Long> {
+        val normalized = normalizer.create(task, localNow())
+        return repository.insertImported(normalized, times, tagId)
     }
 
     suspend fun deleteGraph(id: String): CommittedMutation<TaskGraphDeletionResult> =
