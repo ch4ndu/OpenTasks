@@ -11,10 +11,11 @@ import kotlin.test.assertTrue
 
 class AccountBoundaryGuardTest {
     private val binding = CacheBinding(
-        canonicalEndpoint = "https://tasks.example.com",
-        serverInstanceId = "server",
+        canonicalEndpoint = "test-project",
+        serverInstanceId = "test-project",
         accountId = "account-a",
-        capabilityVersion = 2,
+        capabilityVersion = 1,
+        mode = CacheMode.FIREBASE,
         boundaryEpoch = 7,
     )
 
@@ -48,6 +49,31 @@ class AccountBoundaryGuardTest {
     }
 
     @Test
+    fun legacyModeAndMismatchedProjectNeverAuthorizeACallback() = runTest {
+        val store = FakeAccountStateStore(binding, settings = BackendSettings())
+        val guard = AccountBoundaryGuard(store)
+        assertNull(guard.activeBoundary())
+        store.settings = BackendSettings(active = BackendConfig.Firebase("another", "key", "another.appspot.com"))
+        assertNull(guard.activeBoundary())
+        for (invalid in listOf(binding.copy(mode = CacheMode.POCKETBASE), binding.copy(serverInstanceId = "another"))) {
+            assertNull(AccountBoundaryGuard(FakeAccountStateStore(invalid)).activeBoundary())
+        }
+    }
+
+    @Test
+    fun matchingUidAndEpochNeverAuthorizeAnotherServerOrInstance() = runTest {
+        val config = BackendConfig.PocketBase("https://tasks.example", "one")
+        val remote = config.binding(binding.accountId, binding.boundaryEpoch)
+        val store = FakeAccountStateStore(remote)
+        val guard = AccountBoundaryGuard(store)
+        assertEquals(remote.asAccountBoundary(), guard.activeBoundary())
+        for (other in listOf(config.copy(instanceId = "two"), config.copy(origin = "https://other.example"), testFirebaseConfig)) {
+            store.settings = BackendSettings(active = other)
+            assertFalse(guard.matches(binding.accountId, binding.boundaryEpoch))
+        }
+    }
+
+    @Test
     fun localBindingUsesTheSameOwnerEpochBoundaryWithoutRemoteIdentity() = runTest {
         val local = CacheBinding(
             canonicalEndpoint = "",
@@ -65,23 +91,37 @@ class AccountBoundaryGuardTest {
     }
 }
 
-private class FakeAccountStateStore(
-    private var binding: CacheBinding? = null,
-    private var transition: AccountTransition? = null,
+internal val testFirebaseConfig = BackendConfig.Firebase("test-project", "test-api-key", "test-project.firebasestorage.app")
+
+internal fun testBackendSettings(binding: CacheBinding?) = BackendSettings(active = when {
+    binding?.isValidPocketBaseBinding() == true -> BackendConfig.PocketBase(binding.canonicalEndpoint, binding.serverInstanceId)
+    binding?.mode == CacheMode.FIREBASE -> testFirebaseConfig
+    else -> null
+})
+
+internal class FakeAccountStateStore(
+    var binding: CacheBinding? = null,
+    var transition: AccountTransition? = null,
+    var settings: BackendSettings = testBackendSettings(binding),
 ) : AccountStateStore {
+    private var epoch = maxOf(binding?.boundaryEpoch ?: 0L, transition?.boundaryEpoch ?: 0L)
     override suspend fun readCacheBinding(): CacheBinding? = binding
-    override suspend fun writeCacheBinding(binding: CacheBinding) { this.binding = binding }
+    override suspend fun writeCacheBinding(binding: CacheBinding) = persistBindingAndTransition(binding, transition)
     override suspend fun clearCacheBinding() { binding = null }
     override suspend fun readTransition(): AccountTransition? = transition
-    override suspend fun writeTransition(transition: AccountTransition) { this.transition = transition }
+    override suspend fun writeTransition(transition: AccountTransition) = persistBindingAndTransition(binding, transition)
     override suspend fun clearTransition() { transition = null }
+    override suspend fun readBackendSettings() = settings
 
     override suspend fun persistBindingAndTransition(
         binding: CacheBinding?,
         transition: AccountTransition?,
+        backendSettings: BackendSettings?,
     ) {
         this.binding = binding
         this.transition = transition
+        if (backendSettings != null) settings = backendSettings
+        epoch = maxOf(epoch, binding?.boundaryEpoch ?: 0L, transition?.boundaryEpoch ?: 0L)
     }
 
     override suspend fun <T> replaceCacheAndPersist(
@@ -95,5 +135,5 @@ private class FakeAccountStateStore(
     }
 
     override suspend fun readLegacyCacheIdentity(): LegacyCacheIdentity = LegacyCacheIdentity(null, null)
-    override suspend fun readLastBoundaryEpoch(): Long = binding?.boundaryEpoch ?: transition?.boundaryEpoch ?: 0
+    override suspend fun readLastBoundaryEpoch(): Long = epoch
 }

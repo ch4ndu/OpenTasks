@@ -1,0 +1,27 @@
+rules_version = '2';
+service firebase.storage {
+  match /b/{bucket}/o {
+    // Checkpoint B only. Use the task ID as the single test attachment ID.
+    function enabled(uid) {
+      let account = firestore.get(/databases/(default)/documents/users/$(uid)).data;
+      return account.checkpoint == true && account.state == 'ready';
+    }
+
+    match /users/{uid}/attachments/{taskId}/{version} {
+      function owner() {
+        return request.auth != null && request.auth.uid == uid && enabled(uid)
+          && taskId.matches('[a-zA-Z0-9_-]{1,128}') && version.matches('[a-zA-Z0-9_-]{1,128}');
+      }
+
+      function task() {
+        return firestore.get(/databases/(default)/documents/users/$(uid)/tasks/$(taskId)).data;
+      }
+
+      allow create: if owner() && task().isDeleted == false
+        && request.resource.size > 0 && request.resource.size <= 5 * 1024 * 1024
+        && request.resource.contentType.matches('image/(jpeg|png|webp)');
+      allow get: if owner() && task().isDeleted == false;
+      allow delete: if owner() && task().isDeleted == true;
+    }
+  }
+}

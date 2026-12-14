@@ -1,0 +1,35 @@
+rules_version = '2';
+service firebase.storage {
+  match /b/{bucket}/o {
+    match /users/{uid}/attachments/{attachmentId}/{version} {
+      function owner() {
+        return request.auth != null && request.auth.uid == uid
+          && attachmentId.matches('[A-Za-z0-9_-]+') && version.matches('[A-Za-z0-9_-]+');
+      }
+
+      function writable(metadata) {
+        let account = firestore.get(/databases/(default)/documents/users/$(uid)).data;
+        return account.schemaVersion == 1
+          && ((account.state == 'ready' && !('importId' in metadata))
+            || (account.state == 'importing' && metadata.importId == account.importId));
+      }
+
+      function active(taskId) {
+        return taskId.matches('[A-Za-z0-9_-]+')
+          && firestore.get(/databases/(default)/documents/users/$(uid)/tasks/$(taskId)).data.isDeleted == false;
+      }
+
+      function tombstone() {
+        let record = firestore.get(/databases/(default)/documents/users/$(uid)/attachments/$(attachmentId)).data;
+        return record.isDeleted == true && record.ownerId == resource.metadata.taskId;
+      }
+
+      allow create: if owner() && writable(request.resource.metadata)
+        && active(request.resource.metadata.taskId)
+        && request.resource.size > 0 && request.resource.size <= 5 * 1024 * 1024
+        && request.resource.contentType.matches('image/(jpeg|png|webp)');
+      allow get: if owner();
+      allow delete: if owner() && tombstone();
+    }
+  }
+}

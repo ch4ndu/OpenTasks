@@ -1,141 +1,110 @@
 package com.udnahc.opentasks.data.sync
 
-import androidx.room.immediateTransaction
-import androidx.room.useWriterConnection
-import com.udnahc.opentasks.data.database.AppDatabase
-import com.udnahc.opentasks.data.model.AppSettings
-import com.udnahc.opentasks.data.settings.AccountStateStore
-import io.github.agrevster.pocketbaseKotlin.PocketbaseClient
+import com.udnahc.opentasks.data.auth.AccountFailure
+import com.udnahc.opentasks.data.auth.BackendException
+import com.udnahc.opentasks.data.auth.BackendFailure
+import com.udnahc.opentasks.data.auth.CacheMode
+import com.udnahc.opentasks.data.auth.accountFailure
+import com.udnahc.opentasks.data.sync.adapters.AttachmentSyncAdapter
+import com.udnahc.opentasks.domain.action.task.sha256
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.withContext
+import kotlinx.serialization.json.Json
 
-/**
- * Resumable one-way migration for a committed empty replacement server.
- *
- * The marker is intentionally retained on every failure.  Each adapter uses
- * the guarded gateway and conditional local acknowledgement, which makes a
- * process death after create safe to resume through `localId` recovery.
- */
-class ServerSeedExecutor(
-    private val database: AppDatabase,
-    private val adapters: List<BaseSyncAdapter<*, *>>,
-    private val inventoryReader: suspend (PocketbaseClient) -> PocketBaseServerInventory = { client ->
-        PocketBaseServerInventoryReader(PocketBaseRecordGatewayFactory().create(client)).read()
-    },
-    private val accountStateStore: AccountStateStore? = null,
-    private val passContextFactory: SyncPassContextFactory = SyncPassContextFactory(),
-    private val passInventoryReader: suspend (SyncPassContext) -> PocketBaseServerInventory = { pass ->
-        PocketBaseServerInventoryReader(
-            pass.gateway ?: error("Seed pass requires an owner-scoped gateway"),
-        ).read()
-    },
-) {
-    suspend fun isPending(): Boolean =
-        database.appSettingsDao().getValue(SyncSettingsKeys.MODE) == SyncMode.EMPTY_SERVER_SEED_PENDING.name
-
-    suspend fun isAuthoritativePending(): Boolean =
-        database.appSettingsDao().getValue(SyncSettingsKeys.MODE) == SyncMode.AUTHORITATIVE_REPLACE_PENDING.name
-
-    suspend fun resume(client: PocketbaseClient) {
-        if (PocketBaseClientProvider.bindingFor(client) == null) {
-            resumeSeed(client, pass = null, authoritative = false)
-        } else {
-            resume(passContextFactory.create(client))
-        }
-    }
-
-    suspend fun resume(pass: SyncPassContext) {
-        if (!isPending()) return
-        resumeSeed(pass.client, pass, authoritative = false)
-    }
-
-    suspend fun resumeAuthoritative(client: PocketbaseClient) {
-        if (PocketBaseClientProvider.bindingFor(client) == null) {
-            resumeSeed(client, pass = null, authoritative = true)
-        } else {
-            resumeAuthoritative(passContextFactory.create(client))
-        }
-    }
-
-    suspend fun resumeAuthoritative(pass: SyncPassContext) {
-        if (!isAuthoritativePending()) {
-            throw SyncAdapterException("Authoritative seed resume rejected: replacement mode is not pending")
-        }
-        resumeSeed(pass.client, pass, authoritative = true)
-    }
-
-    private suspend fun resumeSeed(
-        client: PocketbaseClient,
-        pass: SyncPassContext?,
-        authoritative: Boolean,
-    ) {
-        val inventory = if (pass != null) passInventoryReader(pass) else inventoryReader(client)
-        val expectedIdentity = accountStateStore?.readCacheBinding()?.serverInstanceId
-            ?: database.appSettingsDao().getValue(SyncSettingsKeys.SERVER_INSTANCE_ID)
-        if (expectedIdentity.isNullOrBlank() || expectedIdentity != inventory.serverInstanceId) {
-            throw SyncAdapterException("Seed resume rejected: PocketBase identity changed")
-        }
-        val activeBinding = PocketBaseClientProvider.bindingFor(client)
-        if (activeBinding != null && inventory.accountId != activeBinding.accountId) {
-            throw SyncAdapterException("Seed resume rejected: PocketBase account boundary changed")
-        }
-
-        val ordered = adapters.sortedBy { it.order }
-        ordered.forEach { adapter ->
-            val rows = inventory.recordsByCollection[adapter.collectionName]
-                ?: throw SyncAdapterException("Seed resume inventory is missing ${adapter.collectionName}")
-            if (!adapter.validateSeedInventory(rows)) {
-                if (authoritative) {
-                    throw AuthoritativeSeedConflictException(
-                        "Authoritative seed diverged in ${adapter.collectionName}",
-                    )
-                }
-                throw SyncAdapterException("Seed resume rejected by ${adapter.collectionName} inventory")
-            }
-        }
-        ordered.forEach { adapter ->
-            if (pass == null) {
-                if (authoritative) adapter.seedAllAuthoritative(client) else adapter.seedAll(client)
-            } else {
-                if (authoritative) adapter.seedAllAuthoritative(pass) else adapter.seedAll(pass)
-            }
-        }
-
-        val finalInventory = if (pass != null) passInventoryReader(pass) else inventoryReader(client)
-        if (finalInventory.serverInstanceId != expectedIdentity ||
-            (activeBinding != null && finalInventory.accountId != activeBinding.accountId)
-        ) {
-            throw SyncAdapterException("Seed completion rejected: PocketBase identity changed")
-        }
-        database.useWriterConnection { connection ->
-            connection.immediateTransaction {
-                val expectedMode = if (authoritative) {
-                    SyncMode.AUTHORITATIVE_REPLACE_PENDING.name
-                } else {
-                    SyncMode.EMPTY_SERVER_SEED_PENDING.name
-                }
-                if (database.appSettingsDao().getValue(SyncSettingsKeys.MODE) != expectedMode) {
-                    return@immediateTransaction
-                }
-                val complete = ordered.all { adapter ->
-                    adapter.isSeedComplete(finalInventory.recordsByCollection[adapter.collectionName].orEmpty())
-                }
-                if (!complete) {
-                    if (authoritative) {
-                        throw AuthoritativeSeedConflictException(
-                            "Authoritative seed completion inventory diverged",
-                        )
-                    }
-                    throw SyncAdapterException("Seed completion invariant failed; migration remains pending")
-                }
-                if (!authoritative) {
-                    database.appSettingsDao().setValue(AppSettings(SyncSettingsKeys.MODE, SyncMode.NORMAL.name))
-                }
-            }
-        }
-    }
+internal fun List<FirebaseSyncAdapter>.inDependencyOrder(): List<FirebaseSyncAdapter> {
+    val byName = associateBy { it.collectionName }
+    require(size == firebaseCollections.size && byName.keys == firebaseCollections.toSet())
+    return firebaseCollections.map(byName::getValue)
 }
 
-class AuthoritativeSeedConflictException(message: String) : IllegalStateException(message)
+internal data class UploadInventory(val counts: Map<String, Int>, val digest: String)
 
-class AuthoritativeLocalSeedSourceException : IllegalStateException(
-    "The local authoritative seed source is not uploadable",
-)
+internal fun requirePocketBaseSeedSize(payload: String) {
+    if (payload.length > POCKETBASE_SERIALIZED_LIMIT) throw BackendException(BackendFailure.TOO_LARGE)
+}
+
+internal class ServerSeedExecutor(adapters: List<FirebaseSyncAdapter>) {
+    private val ordered = adapters.inDependencyOrder()
+
+    suspend fun inventory(mode: CacheMode? = null): UploadInventory = withContext(Dispatchers.Default) {
+        val counts = mutableMapOf<String, Int>()
+        val digests = ordered.map { adapter ->
+            val rows = try {
+                when {
+                    mode != CacheMode.POCKETBASE_V1 -> adapter.localInventory()
+                    adapter is BaseSyncAdapter<*> -> adapter.localInventory(pocketBase = true)
+                    adapter is AttachmentSyncAdapter -> adapter.localInventory(checkPocketBasePayload = true)
+                    else -> adapter.localInventory().also { it.values.forEach(::requirePocketBaseSeedSize) }
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                accountFailure(when {
+                    error.hasBackendFailure(BackendFailure.TOO_LARGE) -> AccountFailure.TOO_LARGE
+                    adapter.collectionName == "attachments" -> AccountFailure.INVALID_FILE
+                    else -> AccountFailure.SOURCE_CHANGED
+                })
+            }
+            counts[adapter.collectionName] = rows.size
+            val entries = rows.entries.sortedBy { it.key }.associate { it.key to it.value }
+            sha256(Json.encodeToString(entries).encodeToByteArray()).toHexString()
+        }
+        UploadInventory(counts, sha256(digests.joinToString("").encodeToByteArray()).toHexString())
+    }
+
+    suspend fun requireSource(digest: String, mode: CacheMode? = null) {
+        if (inventory(mode).digest != digest) accountFailure(AccountFailure.SOURCE_CHANGED)
+    }
+
+    // A ready marker can be the lost reply to finish. It never authorizes another write.
+    suspend fun resume(
+        pass: SyncPassContext,
+        digest: String,
+        verifiedImportId: String? = null,
+        onVerified: suspend () -> Unit = {},
+    ) {
+        val operation = requireNotNull(pass.importId)
+        require(pass.boundary.matches(pass.session.binding))
+        if (verifiedImportId != null && verifiedImportId != operation) accountFailure(AccountFailure.SETUP_IN_PROGRESS)
+        val namespace = pass.namespace
+        val marker = namespace.read()
+        if (marker == null || marker.importId != operation) accountFailure(AccountFailure.SETUP_IN_PROGRESS)
+        requireSource(digest, pass.boundary.mode)
+        if (marker.state == FirebaseNamespaceState.READY) {
+            // A verified import already has durable acknowledgements. Later edits belong to normal sync.
+            if (verifiedImportId == null) {
+                verify(pass, digest)
+                if (namespace.read() != marker) accountFailure(AccountFailure.RETRY)
+            }
+            return
+        }
+        for (adapter in ordered) {
+            currentCoroutineContext().ensureActive()
+            adapter.seed(pass)
+        }
+        // Finish must compare against the sequence observed before verification.
+        val seeded = namespace.read()
+        if (seeded?.state != FirebaseNamespaceState.IMPORTING || seeded.importId != operation) {
+            accountFailure(AccountFailure.SETUP_IN_PROGRESS)
+        }
+        verify(pass, digest)
+        onVerified()
+        namespace.finish(operation)
+        val ready = namespace.read()
+        if (ready == null || ready.state != FirebaseNamespaceState.READY || ready.importId != operation) {
+            accountFailure(AccountFailure.SETUP_IN_PROGRESS)
+        }
+        requireSource(digest, pass.boundary.mode)
+    }
+
+    private suspend fun verify(pass: SyncPassContext, digest: String) {
+        for (adapter in ordered) {
+            currentCoroutineContext().ensureActive()
+            adapter.verifySeed(pass)
+        }
+        requireSource(digest, pass.boundary.mode)
+    }
+}

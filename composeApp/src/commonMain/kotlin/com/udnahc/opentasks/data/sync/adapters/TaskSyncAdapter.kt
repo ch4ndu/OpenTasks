@@ -1,106 +1,199 @@
 package com.udnahc.opentasks.data.sync.adapters
 
-import com.udnahc.opentasks.data.dao.TaskDao
-import com.udnahc.opentasks.data.dao.AttachmentDao
-import com.udnahc.opentasks.data.dao.TagDao
-import com.udnahc.opentasks.data.model.Task
-import com.udnahc.opentasks.data.sync.BaseSyncAdapter
-import com.udnahc.opentasks.data.sync.RemoteMergeResult
-import com.udnahc.opentasks.data.sync.PocketBaseFilter
-import com.udnahc.opentasks.data.sync.syncRecordJson
-import com.udnahc.opentasks.data.sync.taskRecordPayloadSchema
-import com.udnahc.opentasks.data.sync.records.TaskRecord
-import com.udnahc.opentasks.data.sync.records.toTask
-import com.udnahc.opentasks.data.sync.records.toTaskRecord
-import io.github.agrevster.pocketbaseKotlin.PocketbaseClient
-import io.github.agrevster.pocketbaseKotlin.dsl.query.Filter
-import kotlinx.serialization.json.Json
-import kotlinx.serialization.json.JsonObject
-import kotlinx.serialization.json.decodeFromJsonElement
+import com.udnahc.opentasks.data.auth.FirebaseException
+import com.udnahc.opentasks.data.auth.FirebaseFailure
+import com.udnahc.opentasks.data.auth.malformed
+import com.udnahc.opentasks.data.database.AppDatabase
+import com.udnahc.opentasks.data.model.RecordSyncState
+import com.udnahc.opentasks.data.model.RecurrenceType
+import com.udnahc.opentasks.data.model.TaskStatus
+import com.udnahc.opentasks.data.sync.*
+import com.udnahc.opentasks.data.sync.records.*
+import com.udnahc.opentasks.domain.action.task.CompletionDisposition
+import kotlinx.serialization.json.JsonPrimitive
 
-class TaskSyncAdapter(
-    private val dao: TaskDao,
-    private val attachmentDao: AttachmentDao? = null,
-    private val tagDao: TagDao? = null,
-) : BaseSyncAdapter<Task, TaskRecord>() {
+internal class TaskSyncAdapter(database: AppDatabase) :
+    BaseSyncAdapter<TaskRecord>(database, "tasks", TaskRecord.serializer()) {
+    private val dao = database.taskDao()
+    private val journal = TaskSyncJournal(database)
 
-    override val collectionName = "tasks"
-    override val recordPayloadSchema = taskRecordPayloadSchema
+    override suspend fun all() = dao.getAllTasksOnce().map { it.toTaskRecord() }
+    override suspend fun pending() = dao.getUnsynced().map { it.toTaskRecord() }
+    override suspend fun find(id: String) = dao.findTaskByIdAnyState(id)?.toTaskRecord()
+    override suspend fun store(row: TaskRecord, synced: Boolean) = dao.upsert(row.toTask().copy(isSynced = synced))
+    override suspend fun markSeeded(row: TaskRecord) = dao.markSyncedIfUnchanged(row.id, row.updatedAt, row.isDeleted)
+    override fun parents(row: TaskRecord) =
+        if (row.isDeleted) emptySet() else setOf(FirebaseKey("categories", row.categoryId))
 
-    override suspend fun getUnsynced() = dao.getUnsynced()
-    override suspend fun getAllOnce() = dao.getAllTasksOnce()
-    override suspend fun getById(localId: String) = dao.findTaskByIdAnyState(localId)
-    override suspend fun markSyncedIfUnchanged(
-        localId: String,
-        updatedAt: Long,
-        isDeleted: Boolean
-    ) =
-        dao.markSyncedIfUnchanged(localId, updatedAt, isDeleted)
-
-    override suspend fun updatePbId(
-        localId: String,
-        pbId: String
-    ) = dao.updatePbId(localId, pbId)
-
-    override suspend fun markUnsynced(localId: String) = dao.markUnsynced(localId)
-    override suspend fun shouldHardDeleteLocalNeverSynced(entity: Task): Boolean =
-        attachmentDao?.hasRemoteIdentityForTask(entity.id) != true &&
-            tagDao?.hasRemoteIdentityTaskTag(entity.id) != true
-
-    override suspend fun hardDeleteLocalNeverSynced(entity: Task) {
-        if (attachmentDao?.hasRemoteIdentityForTask(entity.id) == true ||
-            tagDao?.hasRemoteIdentityTaskTag(entity.id) == true) return
-        dao.delete(entity)
-    }
-    override suspend fun upsert(entity: Task) = dao.upsert(entity)
-    override suspend fun mergeRemoteIfNewer(entity: Task): RemoteMergeResult = dao.mergeRemoteIfNewer(entity)
-    override fun copyForSyncRecovery(entity: Task, remoteId: String, updatedAt: Long) =
-        entity.copy(pbId = remoteId, updatedAt = updatedAt, isSynced = false)
-
-    override fun localId(entity: Task) = entity.id
-    override fun pbId(entity: Task) = entity.pbId
-    override fun isDeleted(entity: Task) = entity.isDeleted
-    override fun isSynced(entity: Task) = entity.isSynced
-    override fun updatedAt(entity: Task) = entity.updatedAt
-
-    override fun recordLocalId(record: TaskRecord) = record.localId
-    override fun recordIsDeleted(record: TaskRecord) = record.isDeleted
-    override fun recordUpdatedAt(record: TaskRecord) = record.updatedAtUtc
-
-    override fun toRecord(entity: Task) = entity.toTaskRecord()
-    override fun toEntity(record: TaskRecord) = record.toTask()
-    override fun recordFromJson(json: JsonObject): TaskRecord = gatewayJson.decodeFromJsonElement(json)
-    override fun toJsonBody(entity: Task) = syncRecordJson.encodeToString(entity.toTaskRecord())
-
-    override suspend fun fetchAllRecords(client: PocketbaseClient) =
-        client.records.getFullList<TaskRecord>(collectionName, 200)
-
-    override suspend fun verifyCollection(client: PocketbaseClient) {
-        client.records.getList<TaskRecord>(collectionName, 1, 1, skipTotal = true)
+    override suspend fun prepareMerge(
+        pass: SyncPassContext, row: TaskRecord, remote: FirebaseRecord,
+    ): suspend (RecordSyncState?) -> Unit {
+        fun overtaken(state: RecordSyncState?) = state?.takeIf {
+            !row.isDeleted && it.uncertainOperationId != remote.operationId &&
+                it.uncertainRevision?.let { revision -> remote.revision > revision } == true
+        }
+        val attempt = if (!row.isDeleted && remote.revision > 1) {
+            overtaken(states.record(pass.owner, collectionName, row.id))
+        } else null
+        val credit = if (attempt != null) {
+            val id = local(pass) {
+                if (states.record(pass.owner, collectionName, row.id) != attempt) throw FirebaseException(FirebaseFailure.STALE)
+                journal.comparisonCreditId(attempt, row, remote.revision)
+            }
+            id?.let { pass.gateway.read("task_completions", it) }
+        } else null
+        return { old ->
+            if (overtaken(old) != attempt) throw FirebaseException(FirebaseFailure.STALE)
+            if (!row.isDeleted && database.categoryDao().getCategoryById(row.categoryId) == null) malformed()
+            journal.remote(pass.owner, old, row, remote, credit)
+        }
     }
 
-    override suspend fun createRecord(
-        client: PocketbaseClient,
-        body: String
-    ) =
-        client.records.create<TaskRecord>(collectionName, body)
+    override suspend fun push(pass: SyncPassContext) {
+        ensureOwner(pass)
+        for (task in dao.getUnsynced()) {
+            val key = FirebaseKey(collectionName, task.id)
+            var races = 0
+            while (true) {
+                val previous = states.record(pass.owner, collectionName, task.id) ?: malformed()
+                val edit = previous.taskEdit() ?: break
+                if (previous.uncertainOperationId != null) {
+                    val current = pass.gateway.read(collectionName, task.id)
+                    if ((current?.revision ?: 0L) < previous.acknowledgedRevision) malformed()
+                    if (current != null && current.revision > previous.acknowledgedRevision) {
+                        receive(pass, current)
+                        continue
+                    }
+                }
+                val prepared = local(pass) {
+                    if (states.record(pass.owner, collectionName, task.id) != previous) return@local null
+                    val pending = journal.regroupPending(previous, edit)
+                    val current = if (pending === previous) edit else pending.taskEdit() ?: return@local null
+                    val ready = journal.preparePush(pending, current)
+                    val sent = journal.proposal(ready)
+                    // A superseded occurrence still needs one acknowledgement to restore the live schedule.
+                    if (!sent.needsWrite && sent.review?.choices.isNullOrEmpty() && sent.result.conflict != null &&
+                        sent.result.completion != CompletionDisposition.SUPERSEDED) {
+                        return@local null
+                    }
+                    val writes = if (sent.needsWrite) writes(key, sent) else emptyMap()
+                    // A review choice can change the event labels just before the first attempt.
+                    val state = if (sent.needsWrite && ready.uncertainOperationId == null) {
+                        val chosen = sent.result.edit
+                        if (chosen.completion == current.completion && chosen.following == current.following) ready.attempt()
+                        else ready.withEdit(chosen).attempt()
+                    } else ready
+                    check(states.replaceRecord(pending, state))
+                    Triple(state, sent, writes)
+                } ?: break
+                val (state, sent, writes) = prepared
+                val accepted = try {
+                    if (sent.needsWrite) commit(pass, key, state, sent, writes) else null
+                } catch (credit: ExistingCredit) {
+                    val applied = local(pass) {
+                        if (!isCurrent(state, sent)) return@local false
+                        journal.acceptCredit(state, sent, credit.row)
+                        true
+                    }
+                    if (!applied) break
+                    continue
+                }
+                if (accepted == null) {
+                    val current = pass.gateway.read(collectionName, task.id) ?: throw FirebaseException(FirebaseFailure.STALE)
+                    if (current.revision < state.acknowledgedRevision) malformed()
+                    if (current.revision != state.acknowledgedRevision) {
+                        receive(pass, current)
+                        if (++races >= 3) throw FirebaseException(FirebaseFailure.CONTENTION)
+                        continue
+                    }
+                    if (sent.needsWrite || current.decode(serializer) != sent.record) malformed()
+                }
+                val applied = local(pass) {
+                    if (!isCurrent(state, sent)) return@local false
+                    journal.accepted(state, sent, sent.record, accepted ?: state.acknowledgedRevision)
+                    true
+                }
+                if (!applied) break
+            }
+        }
+    }
 
-    override suspend fun updateRecord(
-        client: PocketbaseClient,
-        pbId: String,
-        body: String
-    ) =
-        client.records.update<TaskRecord>(collectionName, pbId, body)
+    private suspend fun isCurrent(state: RecordSyncState, sent: TaskProposal) =
+        states.record(state.owner, collectionName, state.id) == state &&
+            journal.activeReview(state.owner, state.id) == sent.review
 
-    override suspend fun findRecordByLocalId(
-        client: PocketbaseClient,
-        localId: String
-    ): TaskRecord? =
-        client.records.getList<TaskRecord>(
-            collectionName,
-            1,
-            1,
-            filterBy = Filter(PocketBaseFilter.localIdEquals(localId))
+    private fun writes(key: FirebaseKey, sent: TaskProposal): Map<FirebaseKey, Map<String, JsonPrimitive>> {
+        val writes = linkedMapOf<FirebaseKey, Map<String, JsonPrimitive>>(
+            key to sent.record.writeFields(serializer, sent.pocketBase),
         )
-            .items.firstOrNull()
+        sent.historyRecord?.let {
+            val eventKey = FirebaseKey("task_completions", it.id)
+            writes[eventKey] = it.writeFields(TaskCompletionRecord.serializer(), sent.pocketBase)
+        }
+        return writes
+    }
+
+    private fun eligibleCompletion(previous: TaskRecord, sent: TaskProposal): Boolean {
+        val event = sent.event ?: return false
+        if (previous.lifecycleId == event.id) return false
+        val deadline = previous.deadline
+        val occurrence = event.occurrenceAt
+        if (occurrence == null) return sent.record.status == TaskStatus.DONE &&
+            (previous.recurrenceType == RecurrenceType.NONE || deadline == null)
+        if (previous.recurrenceType == RecurrenceType.NONE || deadline == null ||
+            occurrence < deadline || sent.result.edit.storedBase?.deadline != deadline) return false
+        return when (sent.record.status) {
+            TaskStatus.DONE -> sent.record.recurrenceType == RecurrenceType.NONE
+            TaskStatus.TODO -> sent.record.advanceFrom != null
+            else -> false
+        }
+    }
+
+    // Abort the paired transaction without side effects in its retryable computation.
+    private class ExistingCredit(val row: TaskCompletionRecord) : Exception()
+
+    private suspend fun commit(
+        pass: SyncPassContext, key: FirebaseKey, state: RecordSyncState, sent: TaskProposal,
+        writes: Map<FirebaseKey, Map<String, JsonPrimitive>>,
+    ): Long? {
+        val event = sent.event?.let { FirebaseKey("task_completions", it.id) }
+        val dependencies = parents(sent.record)
+        val operation = checkNotNull(state.uncertainOperationId)
+        val revisions = pass.transaction.writeRecords(writes.keys, operation, dependencies) { rows ->
+            val current = rows[key]
+            // A changed head must go through the Room merge (including any deletion draft) before retrying.
+            if ((current?.revision ?: 0L) != state.acknowledgedRevision) return@writeRecords emptyMap()
+            val snapshot = current?.decode(serializer)
+            if (snapshot != state.taskHead()) malformed()
+            checkParents(rows, dependencies)
+            if (event != null) {
+                val head = sent.result.head ?: malformed()
+                val paired = if (sent.record.isDeleted) {
+                    sent.record.status == TaskStatus.DONE && sent.record.completionId == null &&
+                        sent.record.advanceFrom == null
+                } else sent.record.completionId == event.id
+                if (head.lifecycleId != sent.result.edit.base.lifecycleId || head.task.status == TaskStatus.DONE ||
+                    head.task.isDeleted || sent.record.lifecycleId != event.id || !paired) malformed()
+                rows[event]?.let { remote ->
+                    val credit = remote.decode(TaskCompletionRecord.serializer())
+                    val deadline = snapshot?.deadline ?: malformed()
+                    val edit = sent.result.edit
+                    val endsSeries = edit.mine.status == TaskStatus.DONE &&
+                        edit.mine.recurrenceType == RecurrenceType.NONE && credit.occurrenceAt == deadline
+                    val advanced = sent.record.advanceFrom != null ||
+                        sent.record.isDeleted && edit.advanceFrom != null
+                    if (remote.revision != 1L || credit.isDeleted || snapshot.recurrenceType == RecurrenceType.NONE ||
+                        credit.taskId != key.id || credit.id != event.id || credit.occurrenceAt == null ||
+                        credit.occurrenceAt != sent.event?.occurrenceAt || (!endsSeries && !advanced) ||
+                        credit.occurrenceAt < deadline || edit.storedBase?.deadline != deadline) malformed()
+                    throw ExistingCredit(credit)
+                }
+                if (snapshot != null && !eligibleCompletion(snapshot, sent)) malformed()
+            }
+            writes
+        }
+        if (revisions.isEmpty()) return null
+        if (revisions[key.path] != state.uncertainRevision || event != null && revisions[event.path] != 1L) malformed()
+        return revisions.getValue(key.path)
+    }
 }

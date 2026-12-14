@@ -2,6 +2,7 @@ package com.udnahc.opentasks.domain.action.task
 
 import com.udnahc.opentasks.data.auth.AccountBoundaryExecutor
 import com.udnahc.opentasks.data.auth.withForegroundActionBoundary
+import com.udnahc.opentasks.data.model.TaskStatus
 import com.udnahc.opentasks.data.repository.TaskRepository
 import com.udnahc.opentasks.data.repository.CommittedMutation
 import com.udnahc.opentasks.data.repository.PostCommitWarningPhase
@@ -20,13 +21,16 @@ class ToggleTaskCompleteAction(
 
     suspend operator fun invoke(
         taskId: String,
+        completed: Boolean,
         completeSeries: Boolean = false,
         occurrenceDeadlineLocalMillis: Long? = null,
     ): CommittedMutation<TaskWriteResult> = accountBoundaryExecutor.withForegroundActionBoundary {
+        require(completed || (!completeSeries && occurrenceDeadlineLocalMillis == null))
         val intent = when {
             completeSeries -> TaskWriteIntent.CompleteSeries(occurrenceDeadlineLocalMillis)
             occurrenceDeadlineLocalMillis != null -> TaskWriteIntent.CompleteOccurrence(occurrenceDeadlineLocalMillis)
-            else -> TaskWriteIntent.ToggleCompletion
+            completed -> TaskWriteIntent.SetStatus(TaskStatus.DONE)
+            else -> TaskWriteIntent.Reopen
         }
         val result = coordinator.write(taskId, intent)
         val reminderWarning = if (result.value is TaskWriteResult.Updated) {

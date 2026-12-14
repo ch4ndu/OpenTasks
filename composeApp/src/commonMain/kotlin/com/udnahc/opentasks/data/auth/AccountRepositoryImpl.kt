@@ -1,1168 +1,795 @@
 package com.udnahc.opentasks.data.auth
 
-import com.udnahc.opentasks.LocalSyncDefaults
+import com.udnahc.opentasks.data.auth.AccountTransitionPhase.CLAIM_PENDING
+import com.udnahc.opentasks.data.auth.AccountTransitionPhase.EXACT_SEED_PENDING
+import com.udnahc.opentasks.data.auth.AccountTransitionPhase.FILES_PENDING
+import com.udnahc.opentasks.data.auth.AccountTransitionPhase.NEEDS_ACTIVATION
+import com.udnahc.opentasks.data.auth.AccountTransitionPhase.PRE_RESET
+import com.udnahc.opentasks.data.auth.AccountTransitionPurpose.FIREBASE_CHANGE
+import com.udnahc.opentasks.data.auth.AccountTransitionPurpose.LEGACY_RESET
+import com.udnahc.opentasks.data.auth.AccountTransitionPurpose.LOCAL_CLEAR
+import com.udnahc.opentasks.data.auth.AccountTransitionPurpose.LOCAL_UPLOAD
+import com.udnahc.opentasks.data.extensions.uuid4
+import com.udnahc.opentasks.data.model.SyncOwner
 import com.udnahc.opentasks.data.settings.AccountStateStore
-import com.udnahc.opentasks.data.sync.PocketBaseClientProvider
-import com.udnahc.opentasks.data.sync.AuthoritativeServerReplaceContract
-import com.udnahc.opentasks.data.sync.PocketBaseServerInventory
+import com.udnahc.opentasks.data.sync.FirebaseNamespaceState
+import com.udnahc.opentasks.data.sync.ServerSeedExecutor
+import com.udnahc.opentasks.data.sync.SyncPassContext
 import com.udnahc.opentasks.data.sync.SyncService
-import com.udnahc.opentasks.data.sync.canonicalUrl
-import com.udnahc.opentasks.data.notification.ReminderScheduler
+import com.udnahc.opentasks.data.sync.findSyncAuthenticationRejected
+import com.udnahc.opentasks.data.sync.hasBackendFailure
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.NonCancellable
-import kotlinx.coroutines.withContext
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
-import kotlin.coroutines.cancellation.CancellationException
-import org.lighthousegames.logging.logging
+import kotlinx.coroutines.withContext
+import kotlin.time.Clock
 
-private val log = logging("AccountRepository")
-private const val AUTHORITATIVE_REPLACE_VERSION = 1
-
-private data class PreparedReplacement(
-    val credential: AccountCredential,
-    val preview: LocalServerReplacementPreview,
+private class PreparedUpload(
+    val source: CacheBinding,
+    val destination: CacheBinding,
+    val config: BackendConfig,
+    val digest: String,
+    val provider: BackendSessionProvider,
 )
 
-private class UncertainReplacementAttempt(val sourceBinding: CacheBinding, val pendingToken: String)
+private class StoredAccount(
+    val binding: CacheBinding?,
+    val transition: AccountTransition?,
+    val active: SyncOwner?,
+    val pending: SyncOwner?,
+    val lastEpoch: Long,
+    val settings: BackendSettings,
+) {
+    val target = if (transition == null) binding?.takeIf { it.mode.isRemote } else transition.destination()
+
+    fun permits(config: BackendConfig): Boolean =
+        target != null && config.matches(target) &&
+            settings.active?.sameDestination(config) != false && settings.pending?.sameDestination(config) != false
+
+    fun config(): BackendConfig? = when {
+        transition != null -> settings.pending?.takeIf(::permits)
+        target != null -> settings.active?.takeIf { settings.pending == null && permits(it) }
+        else -> settings.remembered
+    }
+
+    fun requireConfig(): BackendConfig = config() ?: accountFailure(AccountFailure.UNCONFIGURED)
+
+    fun nextEpoch(): Long {
+        if (lastEpoch == Long.MAX_VALUE) accountFailure(AccountFailure.STORAGE)
+        return lastEpoch + 1
+    }
+}
+
+private fun AccountTransition.destination(): CacheBinding? {
+    if (destinationAccountId.isEmpty()) return null
+    return CacheBinding(canonicalEndpoint, serverInstanceId, destinationAccountId, capabilityVersion,
+        boundaryEpoch, remoteMode ?: return null)
+}
+
+private fun AccountTransition.remoteSource(): CacheBinding? {
+    if (purpose != FIREBASE_CHANGE || sourceAccountId.isEmpty()) return null
+    return CacheBinding(canonicalEndpoint, serverInstanceId, sourceAccountId, capabilityVersion,
+        sourceEpoch ?: return null, remoteMode ?: return null)
+}
+
+private fun Throwable.isDestinationChange(): Boolean =
+    this is BackendException && failure == BackendFailure.DENIED && destinationChanged
 
 internal class AccountRepositoryImpl(
     private val tokenStore: AuthTokenStore,
     private val stateStore: AccountStateStore,
-    private val authenticator: AccountAuthenticator,
     private val cacheInspector: AccountCacheInspectorContract,
     private val cacheResetter: AccountCacheResetterContract,
     private val mutationGate: AccountMutationGate,
-    private val pbProvider: PocketBaseClientProvider,
-    private val syncService: AccountSyncCoordinator,
-    private val reminderScheduler: ReminderScheduler,
-    private val buildTimePocketBaseUrl: String = LocalSyncDefaults.POCKETBASE_URL,
-    private val replacementExecutor: AuthoritativeServerReplaceContract? = null,
-    private val authenticationRejectionDispatcher: AccountAuthenticationRejectionDispatcher? = null,
-) : AccountRepository, AccountAuthenticationRejectionHandler {
-    private val _sessionState = MutableStateFlow<AccountSessionState>(AccountSessionState.Restoring)
+    private val syncService: SyncService,
+    private val seedExecutor: ServerSeedExecutor,
+    private val cancelAccountReminders: suspend () -> Unit,
+    private val sessionFactory: BackendSessionFactory,
+    private val backendSetup: BackendSetup,
+) : AccountRepository {
+    private val state = MutableStateFlow<AccountSessionState>(AccountSessionState.Restoring)
+    override val sessionState: StateFlow<AccountSessionState> = state.asStateFlow()
+    private val pass = MutableStateFlow<SyncPassContext?>(null)
+    private var active: BackendSessionProvider? = null
+    private var prepared: PreparedUpload? = null
 
-    override val sessionState: StateFlow<AccountSessionState> = _sessionState.asStateFlow()
-
-    private var preparedReplacement: PreparedReplacement? = null
-    private var uncertainReplacement: UncertainReplacementAttempt? = null
-
-    init {
-        authenticationRejectionDispatcher?.register(this)
+    internal fun activePass(): SyncPassContext? = pass.value?.takeIf {
+        val current = state.value as? AccountSessionState.Authenticated ?: return@takeIf false
+        it.boundary.matches(current.binding)
     }
 
-    override suspend fun onAuthenticationRejected(boundary: AccountBoundary): Boolean =
+    internal suspend fun onDestinationChanged(expected: SyncPassContext, changed: Boolean) {
         mutationGate.withExclusive {
-            val current = _sessionState.value as? AccountSessionState.Authenticated
-                ?: return@withExclusive false
-            val binding = current.binding
-            if (!binding.isValidPocketBaseBinding() ||
-                binding.asAccountBoundary() != boundary ||
-                current.account.accountId != binding.accountId ||
-                stateStore.readTransition() != null ||
-                stateStore.readCacheBinding() != binding ||
-                pbProvider.activeBoundary() != boundary
-            ) {
-                return@withExclusive false
-            }
-
-            tokenStore.clearAllTokens()
-            pbProvider.disconnect()
-            publish(
-                AccountSessionState.ReauthenticationRequired(
-                    account = current.account,
-                    reason = AccountReauthenticationReason.AUTHENTICATION_REJECTED,
-                    canonicalEndpoint = binding.canonicalEndpoint,
-                )
-            )
-            true
-        }
-
-    override suspend fun restoreSession(): AccountSessionState {
-        log.d { "Session restore waiting for the account mutation gate" }
-        return mutationGate.withExclusive {
-            log.d { "Session restore acquired the account mutation gate" }
-            val live = _sessionState.value.takeIf {
-                it.activeBindingOrNull()?.isValidActiveBinding() == true
-            }
-            if (live != null) {
-                log.d { "Session restore reused the active-cache session published by an earlier caller" }
-                return@withExclusive live
-            }
-            val previousTransition = _sessionState.value as? AccountSessionState.Transitioning
-            publish(AccountSessionState.Restoring)
-            try {
-                restoreWithinMutation()
-            } catch (error: SecureTokenStoreException) {
-                log.e(error) { "Session restore found unreadable secure credential state" }
-                pbProvider.disconnect()
-                publish(
-                    AccountSessionState.ReauthenticationRequired(
-                        account = null,
-                        reason = AccountReauthenticationReason.PERSISTED_STATE_INVALID,
-                    )
-                )
-            } catch (error: IllegalArgumentException) {
-                log.e(error) { "Session restore found invalid persisted account state" }
-                pbProvider.disconnect()
-                publish(
-                    AccountSessionState.ReauthenticationRequired(
-                        account = null,
-                        reason = AccountReauthenticationReason.PERSISTED_STATE_INVALID,
-                    )
-                )
-            } catch (error: CancellationException) {
-                log.d { "Session restore was cancelled" }
-                if (_sessionState.value == AccountSessionState.Restoring && previousTransition != null) {
-                    publish(previousTransition)
-                }
-                throw error
-            } catch (error: Throwable) {
-                log.e(error) { "Session restore failed" }
-                if (_sessionState.value == AccountSessionState.Restoring && previousTransition != null) {
-                    publish(previousTransition)
-                }
-                throw error
-            }
+            val current = state.value as? AccountSessionState.Authenticated ?: return@withExclusive
+            if (current.account.destinationChanged == changed || activePass() !== expected ||
+                stateStore.readCacheBinding() != current.binding || stateStore.readTransition() != null
+            ) return@withExclusive
+            state.value = current.copy(account = current.account.copy(destinationChanged = changed))
         }
     }
 
-    override suspend fun startLocalOnly(): AccountSessionState = mutationGate.withExclusive {
-        val transition = stateStore.readTransition()
-        if (transition != null) return@withExclusive publish(AccountSessionState.Transitioning(transition))
+    internal suspend fun onAuthenticationRejected(expected: SyncPassContext): Boolean = mutationGate.withExclusive {
+        val current = state.value as? AccountSessionState.Authenticated ?: return@withExclusive false
+        if (activePass() !== expected || stateStore.readCacheBinding() != current.binding ||
+            stateStore.readTransition() != null) return@withExclusive false
+        val credential = tokenStore.readActiveToken()
+        if (credential != null && !expected.session.ownsCredential(credential)) return@withExclusive false
+        reauthentication(current.binding, AccountReauthenticationReason.AUTHENTICATION_REJECTED)
+        if (credential != null) tokenStore.clearActiveToken()
+        true
+    }
 
-        val existingBinding = stateStore.readCacheBinding()
-        if (existingBinding?.mode == CacheMode.POCKETBASE) {
-            throw AccountTransitionBlockedException(
-                "A PocketBase-bound cache cannot be relabeled as local-only",
-            )
-        }
+    override suspend fun restoreSession(): AccountSessionState = accountAction {
+        val stored = classify() ?: return@accountAction blockLegacy()
+        restore(stored)
+    }
 
-        tokenStore.clearAllTokens()
-        pbProvider.disconnect()
-        val localBinding = existingBinding?.takeIf { it.isValidLocalBinding() } ?: CacheBinding(
-            canonicalEndpoint = "",
-            serverInstanceId = "",
-            accountId = LOCAL_CACHE_OWNER_ID,
-            capabilityVersion = 0,
-            boundaryEpoch = nextBoundaryEpoch(0L),
-            mode = CacheMode.LOCAL_ONLY,
+    override suspend fun restoreForBoundary(expected: AccountBoundary): AccountSessionState? = accountAction {
+        // Repeat inside the gate so a switch between callback validation and restoration cannot start recovery.
+        if (AccountBoundaryGuard(stateStore).activeBoundary() != expected) return@accountAction null
+        val stored = classify() ?: return@accountAction null
+        if (stored.transition != null || stored.binding?.asAccountBoundary() != expected) return@accountAction null
+        restore(stored)
+    }
+
+    override suspend fun startLocalOnly(): AccountSessionState = accountAction {
+        val stored = requireStable()
+        val binding = stored.binding
+        if (binding != null && !binding.isValidLocalBinding()) accountFailure(AccountFailure.PENDING_CHANGES)
+        if (binding != null) return@accountAction publish(AccountSessionState.LocalOnly(binding))
+        val local = CacheBinding("", "", LOCAL_CACHE_OWNER_ID, 0, stored.nextEpoch(), CacheMode.LOCAL_ONLY)
+        stateStore.writeCacheBinding(local)
+        publish(AccountSessionState.LocalOnly(local))
+    }
+
+    override suspend fun clearLocalData(): AccountSessionState = accountAction {
+        val stored = requireStable()
+        val local = requireLocal(stored)
+        val marker = AccountTransition(
+            LOCAL_CACHE_OWNER_ID, "", "", "", 0, stored.nextEpoch(), PRE_RESET, LOCAL_CLEAR, local.boundaryEpoch,
         )
-        stateStore.writeCacheBinding(localBinding)
-        publish(AccountSessionState.LocalOnly(localBinding))
+        begin(local, marker)
+        reset(marker)
     }
 
-    override suspend fun clearLocalData(): AccountSessionState = mutationGate.withExclusive {
-        val transition = stateStore.readTransition()
-        if (transition != null) return@withExclusive recoverTransitionWithinMutation(transition)
-
-        val binding = stateStore.readCacheBinding()
-            ?.takeIf { it.isValidLocalBinding() }
-            ?: throw AccountTransitionBlockedException("Clear Local Data requires an active local-only cache")
-        val preReset = AccountTransition(
-            sourceAccountId = binding.accountId,
-            destinationAccountId = "",
-            canonicalEndpoint = "",
-            serverInstanceId = "",
-            capabilityVersion = 0,
-            boundaryEpoch = nextBoundaryEpoch(binding.boundaryEpoch),
-            phase = AccountTransitionPhase.PRE_RESET,
-            purpose = AccountTransitionPurpose.LOCAL_CLEAR,
-        )
-        stateStore.writeTransition(preReset)
-        publish(AccountSessionState.Transitioning(preReset))
-        completeLocalClearWithinMutation(preReset)
-    }
-
-    override suspend fun prepareLocalServerReplacement(
-        endpoint: String,
-        email: String,
-        password: String,
-    ): LocalServerReplacementPreview {
-        val localBoundary = mutationGate.withExclusive {
-            requireLocalReplacementSource()
+    override suspend fun resetLegacyCache(): AccountSessionState = accountAction {
+        if (state.value !is AccountSessionState.LegacyBlocked || classify() != null) {
+            accountFailure(AccountFailure.SOURCE_CHANGED)
         }
-        val credential = authenticator.authenticate(canonicalizeAccountEndpoint(endpoint), email, password)
-        if (credential.capability.authoritativeReplaceVersion != AUTHORITATIVE_REPLACE_VERSION) {
-            throw AccountCapabilityRejectedException(
-                "PocketBase authoritative replacement capability is unsupported",
+        val epoch = try {
+            // A foreign credential cannot turn a known remote library or import into a resettable legacy cache.
+            val binding = stateStore.readCacheBinding()
+            if (binding?.isValidRemoteBinding() == true) accountFailure(AccountFailure.UNSUPPORTED)
+            val transition = stateStore.readTransition()
+            if (transition?.remoteMode != null) accountFailure(AccountFailure.UNSUPPORTED)
+            maxOf(
+                stateStore.readLastBoundaryEpoch(),
+                binding?.boundaryEpoch ?: 0L,
+                transition?.boundaryEpoch ?: 0L,
             )
+        } catch (_: SecureTokenStoreException) {
+            Clock.System.now().toEpochMilliseconds()
         }
-        val inventory = credential.capability.ownerInventory
-            ?: authenticator.readOwnerInventory(credential)
-        return mutationGate.withExclusive {
-            val current = requireLocalReplacementSource()
-            if (current != localBoundary) {
-                throw AccountTransitionBlockedException("The local cache boundary changed during replacement preflight")
+        if (epoch == Long.MAX_VALUE) accountFailure(AccountFailure.STORAGE)
+        val marker = AccountTransition("", "", "", "", 0, epoch + 1, PRE_RESET, LEGACY_RESET)
+        begin(null, marker, BackendSettings())
+        reset(marker)
+    }
+
+    override suspend fun getBackendConfig(): BackendConfig? = accountAction { classify()?.config() }
+
+    override suspend fun testBackend(origin: String): BackendConfig.PocketBase = accountAction {
+        val canonical = try {
+            canonicalPocketBaseOrigin(origin)
+        } catch (_: IllegalArgumentException) {
+            accountFailure(AccountFailure.UNSUPPORTED)
+        }
+        val stored = classify() ?: accountFailure(AccountFailure.UNSUPPORTED)
+        val target = stored.target
+        if (target != null && (!target.isValidPocketBaseBinding() || canonical != target.canonicalEndpoint)) {
+            accountFailure(AccountFailure.UNSUPPORTED)
+        }
+        val tested = backendSetup.testConnection(canonical)
+        if (tested.origin != canonical || target != null && !stored.permits(tested)) {
+            accountFailure(AccountFailure.UNSUPPORTED)
+        }
+        tested
+    }
+
+    override suspend fun login(email: String, password: String) = signInAccount(null, email, password)
+
+    override suspend fun login(config: BackendConfig, email: String, password: String) =
+        signInAccount(config, email, password)
+
+    private suspend fun signInAccount(requested: BackendConfig?, email: String, password: String) = accountAction {
+        val stored = requireStable()
+        if (stored.binding != null) accountFailure(AccountFailure.PENDING_CHANGES)
+        val config = requested ?: stored.requireConfig()
+        signIn(stored, config, email, password, stored.nextEpoch()) { candidate ->
+            checkNamespace(candidate.session)
+            val target = candidate.session.binding
+            val marker = change(null, target, target.boundaryEpoch, NEEDS_ACTIVATION)
+            begin(target, marker, stored.settings.copy(pending = config))
+            activateTransition(target, marker, candidate)
+        }
+    }
+
+    override suspend fun switchAccount(email: String, password: String): AccountSessionState = accountAction {
+        val stored = requireStable()
+        val source = requireAuthenticated(stored)
+        requireClean(source, final = false)
+        val config = stored.requireConfig()
+        signIn(stored, config, email, password, stored.nextEpoch()) { candidate ->
+            val target = candidate.session.binding
+            if (source.accountId == target.accountId) accountFailure(AccountFailure.INVALID_CREDENTIALS)
+            checkNamespace(candidate.session)
+            finalSync(source)
+            val marker = change(source, target, target.boundaryEpoch, PRE_RESET)
+            begin(source, marker, stored.settings.copy(pending = config))
+            reset(marker, candidate)
+        }
+    }
+
+    override suspend fun logout(): AccountSessionState = accountAction {
+        val stored = requireStable()
+        if (stored.binding == null) return@accountAction publish(AccountSessionState.SignedOut)
+        val source = requireAuthenticated(stored)
+        finalSync(source)
+        val marker = change(source, null, stored.nextEpoch(), PRE_RESET)
+        begin(source, marker)
+        reset(marker)
+    }
+
+    override suspend fun reauthenticate(email: String, password: String) = repair(null, email, password)
+
+    override suspend fun reauthenticate(config: BackendConfig, email: String, password: String) =
+        repair(config, email, password)
+
+    private suspend fun repair(
+        requested: BackendConfig?, email: String, password: String,
+    ): AccountSessionState = accountAction {
+        val stored = classify() ?: return@accountAction blockLegacy()
+        val marker = stored.transition
+        val target = stored.target ?: accountFailure(AccountFailure.UNAVAILABLE)
+        val config = requested ?: stored.requireConfig()
+        if (!stored.permits(config)) accountFailure(AccountFailure.UNSUPPORTED)
+        signIn(stored, config, email, password, target.boundaryEpoch, target.accountId) { candidate ->
+            if (marker == null) {
+                checkNamespace(candidate.session)
+                promote(target, null, candidate, config)
+            } else {
+                begin(stored.binding, marker, stateStore.readBackendSettings().copy(pending = config))
+                resume(stored.binding, marker, candidate)
             }
-            val preview = replacementPreview(credential, inventory)
-            preparedReplacement = PreparedReplacement(credential, preview)
-            preview
         }
     }
 
-    override suspend fun confirmLocalServerReplacement(): LocalServerReplacementConfirmation =
-        mutationGate.withExclusive {
-            val prepared = preparedReplacement
-                ?: throw AccountTransitionBlockedException("No authoritative replacement is prepared")
-            val localBinding = requireLocalReplacementSource()
-            val freshInventory = authenticator.readOwnerInventory(prepared.credential)
-            val freshPreview = replacementPreview(prepared.credential, freshInventory)
-            if (freshPreview.ownerInventoryFingerprint != prepared.preview.ownerInventoryFingerprint ||
-                freshPreview.localInventoryFingerprint != prepared.preview.localInventoryFingerprint ||
-                freshPreview.canonicalEndpoint != prepared.preview.canonicalEndpoint ||
-                freshPreview.serverInstanceId != prepared.preview.serverInstanceId ||
-                freshPreview.account.accountId != prepared.preview.account.accountId
-            ) {
-                preparedReplacement = prepared.copy(preview = freshPreview)
-                return@withExclusive LocalServerReplacementConfirmation.PreviewChanged(freshPreview)
-            }
+    override suspend fun prepareLocalUpload(email: String, password: String) = previewUpload(null, email, password)
 
-            val executor = replacementExecutor
-                ?: error("Authoritative replacement executor is unavailable")
-            executor.validateLocalSeedSource()
-            val destinationBinding = CacheBinding(
-                canonicalEndpoint = prepared.credential.endpoint.canonicalUrl,
-                serverInstanceId = prepared.credential.capability.serverInstanceId,
-                accountId = prepared.credential.account.accountId,
-                capabilityVersion = prepared.credential.capability.capabilityVersion,
-                boundaryEpoch = nextBoundaryEpoch(localBinding.boundaryEpoch),
-            )
-            val transition = AccountTransition(
-                sourceAccountId = LOCAL_CACHE_OWNER_ID,
-                destinationAccountId = destinationBinding.accountId,
-                canonicalEndpoint = destinationBinding.canonicalEndpoint,
-                serverInstanceId = destinationBinding.serverInstanceId,
-                capabilityVersion = destinationBinding.capabilityVersion,
-                boundaryEpoch = destinationBinding.boundaryEpoch,
-                phase = AccountTransitionPhase.REMOTE_DELETE_PENDING,
-                purpose = AccountTransitionPurpose.LOCAL_AUTHORITATIVE_REPLACEMENT,
-            )
+    override suspend fun prepareLocalUpload(config: BackendConfig, email: String, password: String) =
+        previewUpload(config, email, password)
 
-            tokenStore.writePendingToken(prepared.credential.token)
-            try {
-                executor.persistConfirmedBoundary(destinationBinding, transition)
-            } catch (error: Throwable) {
-                withContext(NonCancellable) {
-                    val persisted = try {
-                        stateStore.readTransition()
-                    } catch (_: Throwable) {
-                        uncertainReplacement = UncertainReplacementAttempt(localBinding, prepared.credential.token)
-                        pbProvider.disconnect()
-                        publish(AccountSessionState.Transitioning(transition))
-                        return@withContext
-                    }
-                    uncertainReplacement = null
-                    if (persisted != null) publish(AccountSessionState.Transitioning(persisted))
-                    if (persisted?.copy(phase = transition.phase) != transition) {
-                        try {
-                            tokenStore.clearPendingToken()
-                        } catch (_: Throwable) {
-                            // Token cleanup must preserve the original persistence failure.
-                        }
-                    }
-                }
-                throw error
-            }
-            uncertainReplacement = null
-            preparedReplacement = null
-            publish(AccountSessionState.Transitioning(transition))
-            reminderScheduler.cancelAllAccountReminders()
-            pbProvider.disconnect()
-            completeAuthoritativeReplacementWithinMutation(
-                binding = destinationBinding,
-                transition = transition,
-                credential = prepared.credential,
-            )
-            LocalServerReplacementConfirmation.Started
-        }
-
-    override suspend fun cancelLocalServerReplacementPreparation() {
-        mutationGate.withExclusive {
-            if (stateStore.readTransition()?.purpose == AccountTransitionPurpose.LOCAL_AUTHORITATIVE_REPLACEMENT) {
-                throw AccountTransitionBlockedException("A confirmed authoritative replacement cannot be cancelled")
-            }
-            preparedReplacement = null
-            tokenStore.clearPendingToken()
+    private suspend fun previewUpload(requested: BackendConfig?, email: String, password: String) = accountAction {
+        val stored = requireStable()
+        val source = requireLocal(stored)
+        val config = requested ?: stored.requireConfig()
+        signIn(stored, config, email, password, stored.nextEpoch()) { candidate ->
+            val destination = candidate.session.binding
+            val empty = candidate.session.namespace.isEmpty()
+            val inventory = seedExecutor.inventory(config.mode)
+            currentCoroutineContext().ensureActive()
+            if (empty) prepared = PreparedUpload(source, destination, config, inventory.digest, candidate)
+            LocalUploadPreview(AuthenticatedAccount(destination.accountId, email.trim()), inventory.counts, !empty, destination)
         }
     }
 
-    override suspend fun login(
-        endpoint: String,
-        email: String,
-        password: String,
-    ): AccountSessionState = mutationGate.withExclusive {
-        if (stateStore.readCacheBinding()?.mode == CacheMode.LOCAL_ONLY) {
-            throw AccountTransitionBlockedException(
-                "Local-only data must use the confirmed authoritative replacement flow",
-            )
-        }
-        val credential = authenticator.authenticate(canonicalizeAccountEndpoint(endpoint), email, password)
-        applyCredentialWithinMutation(credential)
+    override suspend fun cancelLocalUpload() = accountAction {
+        if (stateStore.readTransition() != null) accountFailure(AccountFailure.SETUP_IN_PROGRESS)
+        cancelPreview()
     }
 
-    override suspend fun switchAccount(
-        endpoint: String,
-        email: String,
-        password: String,
-    ): AccountSessionState = mutationGate.withExclusive {
-        if (stateStore.readCacheBinding()?.mode == CacheMode.LOCAL_ONLY) {
-            throw AccountTransitionBlockedException(
-                "Local-only data must use the confirmed authoritative replacement flow",
-            )
-        }
-        val credential = authenticator.authenticate(canonicalizeAccountEndpoint(endpoint), email, password)
-        val currentBinding = stateStore.readCacheBinding()
-        if (currentBinding == null || currentBinding.accountId == credential.account.accountId) {
-            applyCredentialWithinMutation(credential)
-        } else {
-            switchWithCredentialWithinMutation(currentBinding, credential)
-        }
-    }
-
-    override suspend fun reauthenticate(
-        email: String,
-        password: String,
-    ): AccountSessionState = mutationGate.withExclusive {
-        val binding = stateStore.readCacheBinding()
-            ?: return@withExclusive publish(
-                AccountSessionState.ReauthenticationRequired(
-                    account = null,
-                    reason = AccountReauthenticationReason.CACHE_BINDING_MISSING,
-                )
-            )
-        if (binding.mode != CacheMode.POCKETBASE) {
-            throw AccountTransitionBlockedException("Local-only caches do not support reauthentication")
-        }
-        val transition = stateStore.readTransition()
-        if (transition?.phase == AccountTransitionPhase.PREPARED) {
-            return@withExclusive publish(AccountSessionState.Transitioning(transition))
-        }
-        val credential = try {
-            authenticator.authenticate(canonicalizeAccountEndpoint(binding.canonicalEndpoint), email, password)
-        } catch (error: AccountAuthenticationRejectedException) {
-            return@withExclusive publish(
-                AccountSessionState.ReauthenticationRequired(
-                    account = AuthenticatedAccount(binding.accountId),
-                    reason = AccountReauthenticationReason.AUTHENTICATION_REJECTED,
-                    canonicalEndpoint = binding.canonicalEndpoint,
-                )
-            )
-        }
-        if (credential.account.accountId != binding.accountId) {
-            return@withExclusive publish(
-                AccountSessionState.ReauthenticationRequired(
-                    account = AuthenticatedAccount(binding.accountId),
-                    reason = AccountReauthenticationReason.CAPABILITY_MISMATCH,
-                    canonicalEndpoint = binding.canonicalEndpoint,
-                )
-            )
-        }
-        if (transition?.purpose == AccountTransitionPurpose.LOCAL_AUTHORITATIVE_REPLACEMENT) {
-            if (credential.capability.authoritativeReplaceVersion != AUTHORITATIVE_REPLACE_VERSION) {
-                return@withExclusive publish(
-                    AccountSessionState.ReauthenticationRequired(
-                        account = credential.account,
-                        reason = AccountReauthenticationReason.CAPABILITY_MISMATCH,
-                        canonicalEndpoint = binding.canonicalEndpoint,
-                    )
-                )
-            }
-            tokenStore.writePendingToken(credential.token)
-            return@withExclusive completeAuthoritativeReplacementWithinMutation(
-                binding = binding,
-                transition = transition,
-                credential = credential,
-            )
-        }
-        completeSameAccountCredentialWithinMutation(binding, credential, transition)
-    }
-
-    override suspend fun logout(): AccountSessionState = mutationGate.withExclusive {
-        val transition = stateStore.readTransition()
-        if (transition != null) {
-            return@withExclusive publish(AccountSessionState.Transitioning(transition))
-        }
-        val binding = stateStore.readCacheBinding()
-        if (binding == null) {
-            pbProvider.disconnect()
-            tokenStore.clearAllTokens()
-            stateStore.clearTransition()
-            return@withExclusive publish(AccountSessionState.SignedOut)
-        }
-        if (binding.mode != CacheMode.POCKETBASE) {
-            throw AccountTransitionBlockedException("Local-only caches do not support logout")
-        }
-
-        val activeClient = refreshSourceWithinMutation(binding, "Logout")
-        syncService.syncAllWithinMutation(activeClient)
-        val snapshot = cacheInspector.inspect()
-        if (snapshot.hasUnsyncedRows) {
-            throw AccountTransitionBlockedException("Logout requires a fully synchronized source cache")
-        }
-
-        val prepared = AccountTransition(
-            sourceAccountId = binding.accountId,
-            destinationAccountId = "",
-            canonicalEndpoint = binding.canonicalEndpoint,
-            serverInstanceId = binding.serverInstanceId,
-            capabilityVersion = binding.capabilityVersion,
-            boundaryEpoch = nextBoundaryEpoch(binding.boundaryEpoch),
-            phase = AccountTransitionPhase.PREPARED,
-        )
-        stateStore.writeTransition(prepared)
-        publish(AccountSessionState.Transitioning(prepared))
-        reminderScheduler.cancelAllAccountReminders()
-        var durableTransition = prepared
+    override suspend fun confirmLocalUpload(): Unit = accountAction {
+        val upload = prepared ?: accountFailure(AccountFailure.UNAVAILABLE)
+        prepared = null
+        val candidate = upload.provider
         try {
-            val needsActivation = prepared.copy(phase = AccountTransitionPhase.NEEDS_ACTIVATION)
-            cacheResetter.replaceCacheWithinMutation(
-                binding = null,
-                transition = needsActivation,
+            val stored = classify() ?: accountFailure(AccountFailure.SOURCE_CHANGED)
+            if (stored.transition != null || stored.binding != upload.source ||
+                stored.pending != upload.destination.syncOwner() || !candidate.ownsPending(tokenStore.readPendingToken()) ||
+                stored.nextEpoch() != upload.destination.boundaryEpoch
+            ) accountFailure(AccountFailure.SOURCE_CHANGED)
+            seedExecutor.requireSource(upload.digest, upload.destination.mode)
+            if (!candidate.session.namespace.isEmpty()) accountFailure(AccountFailure.POPULATED)
+            val target = upload.destination
+            val marker = AccountTransition(
+                LOCAL_CACHE_OWNER_ID, target.accountId, target.canonicalEndpoint, target.serverInstanceId,
+                target.capabilityVersion, target.boundaryEpoch, CLAIM_PENDING, LOCAL_UPLOAD,
+                upload.source.boundaryEpoch, uuid4(), upload.digest, mode = target.mode,
             )
-            durableTransition = needsActivation
-            cacheResetter.clearAttachmentFilesWithinMutation()
-            tokenStore.clearAllTokens()
-            stateStore.clearTransition()
-            pbProvider.disconnect()
-            publish(AccountSessionState.SignedOut)
-        } catch (error: CancellationException) {
-            publish(AccountSessionState.Transitioning(durableTransition))
-            throw error
-        } catch (error: Throwable) {
-            publish(AccountSessionState.Transitioning(durableTransition))
-            throw error
+            begin(upload.source, marker, stored.settings.copy(pending = upload.config, verifiedImportId = null))
+            resumeUpload(upload.source, marker, candidate)
+        } finally {
+            release(candidate)
         }
     }
 
-    private suspend fun applyCredentialWithinMutation(credential: AccountCredential): AccountSessionState {
-        val transition = stateStore.readTransition()
-        if (transition != null) {
-            return publish(AccountSessionState.Transitioning(transition))
+    private suspend fun restore(stored: StoredAccount): AccountSessionState {
+        val binding = stored.binding
+        val marker = stored.transition
+        if (marker != null) {
+            inTransition(marker)
+            if (stored.target == null) return reset(marker)
+        } else {
+            if (stored.pending != null && prepared == null) tokenStore.clearPendingToken()
+            if (binding == null) return publish(AccountSessionState.SignedOut)
+            if (binding.isValidLocalBinding()) return publish(AccountSessionState.LocalOnly(binding))
         }
+
+        val target = requireNotNull(stored.target)
+        val config = stored.config()
+            ?: return reauthentication(target, AccountReauthenticationReason.CAPABILITY_MISMATCH)
+        val owner = target.syncOwner()
+        val slot = when {
+            marker != null && stored.pending == owner -> BackendSlot.PENDING
+            stored.active == owner -> BackendSlot.ACTIVE
+            else -> return reauthentication(target, AccountReauthenticationReason.TOKEN_UNAVAILABLE)
+        }
+        if (marker == null && activePass()?.owner == owner) return state.value
+        val provider = sessionFactory.open(config, target.boundaryEpoch, slot, binding, marker, target.accountId)
+        return try {
+            provider.restore()
+            if (provider.session.binding != target) accountFailure(AccountFailure.UNSUPPORTED)
+            if (marker != null) return resume(binding, marker, provider)
+            val freshness = try {
+                checkNamespace(provider.session)
+                AccountSessionFreshness.ONLINE
+            } catch (error: BackendException) {
+                if (error.failure != BackendFailure.CONNECTIVITY) throw error
+                AccountSessionFreshness.OFFLINE
+            }
+            activate(target, provider, freshness)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (error: Exception) {
+            when {
+                error.isDestinationChange() ->
+                    reauthentication(target, AccountReauthenticationReason.DESTINATION_CHANGED)
+                error.findSyncAuthenticationRejected() != null ->
+                    reauthentication(target, AccountReauthenticationReason.AUTHENTICATION_REJECTED)
+                error is BackendException && error.failure == BackendFailure.DENIED ->
+                    reauthentication(target, AccountReauthenticationReason.CAPABILITY_MISMATCH)
+                else -> throw error
+            }
+        } finally {
+            if (provider !== active) provider.close()
+        }
+    }
+
+    private suspend fun resume(
+        binding: CacheBinding?, marker: AccountTransition, candidate: BackendSessionProvider,
+    ): AccountSessionState {
+        inTransition(marker)
+        return when (marker.purpose) {
+            LOCAL_UPLOAD -> resumeUpload(requireNotNull(binding), marker, candidate)
+            FIREBASE_CHANGE -> if (marker.phase == NEEDS_ACTIVATION) {
+                activateTransition(requireNotNull(binding), marker, candidate)
+            } else {
+                // A restarted switch must still prove access before replacing the source cache.
+                checkNamespace(candidate.session)
+                reset(marker, candidate)
+            }
+            else -> accountFailure(AccountFailure.UNAVAILABLE)
+        }
+    }
+
+    private suspend fun reset(
+        marker: AccountTransition, candidate: BackendSessionProvider? = null,
+    ): AccountSessionState {
+        val target = marker.destination()
+        cancelAccountReminders()
+        val files = marker.copy(phase = FILES_PENDING)
+        if (marker.phase == PRE_RESET) {
+            if (marker.purpose == FIREBASE_CHANGE) {
+                val source = stateStore.readCacheBinding() ?: accountFailure(AccountFailure.SOURCE_CHANGED)
+                requireClean(source, final = true)
+            }
+            currentCoroutineContext().ensureActive()
+            cacheResetter.replaceCacheWithinMutation(target, files, marker.purpose == LOCAL_CLEAR)
+            inTransition(files)
+        }
+        check(stateStore.readTransition() == files && stateStore.readCacheBinding() == target)
+        cacheResetter.clearAttachmentFilesWithinMutation()
+        if (target == null) {
+            val remembered = if (marker.purpose == FIREBASE_CHANGE) stateStore.readBackendSettings().active else null
+            tokenStore.clearAllTokens()
+            stateStore.persistBindingAndTransition(null, null, BackendSettings(remembered = remembered))
+            return publish(AccountSessionState.SignedOut)
+        }
+        tokenStore.clearActiveToken()
+        val pulling = marker.copy(phase = NEEDS_ACTIVATION)
+        begin(target, pulling)
+        return activateTransition(target, pulling, requireNotNull(candidate))
+    }
+
+    private suspend fun activateTransition(
+        target: CacheBinding, marker: AccountTransition, candidate: BackendSessionProvider,
+    ): AccountSessionState {
+        candidate.advance(target, marker)
+        checkNamespace(candidate.session)
+        syncService.initialPullWithinMutation(SyncPassContext(candidate.session, target.syncOwner()))
+        return promote(target, marker, candidate)
+    }
+
+    private suspend fun resumeUpload(
+        source: CacheBinding, marker: AccountTransition, candidate: BackendSessionProvider,
+    ): AccountSessionState {
+        val destination = requireNotNull(marker.destination())
+        val operation = requireNotNull(marker.importId)
+        val digest = requireNotNull(marker.sourceDigest)
+        var current = marker
+        candidate.advance(source, current)
+        if (marker.phase == CLAIM_PENDING) {
+            seedExecutor.requireSource(digest, destination.mode)
+            val namespace = candidate.session.namespace
+            val remote = namespace.read()
+            if (remote == null) {
+                try {
+                    namespace.reserve(operation)
+                } catch (error: BackendException) {
+                    if (error.failure !in setOf(BackendFailure.STALE, BackendFailure.CONTENTION, BackendFailure.DENIED)) throw error
+                    val observed = namespace.read()
+                    if (observed == null && namespace.isEmpty()) throw error
+                    if (observed?.importId != operation) lostClaim(source, marker)
+                }
+            } else if (remote.importId != operation) lostClaim(source, marker)
+            current = marker.copy(phase = EXACT_SEED_PENDING)
+            begin(source, current)
+            candidate.advance(source, current)
+        }
+        val pass = SyncPassContext(candidate.session, destination.syncOwner(), operation)
+        val settings = stateStore.readBackendSettings()
+        val config = settings.pending?.takeIf { it.matches(destination) } ?: accountFailure(AccountFailure.SOURCE_CHANGED)
+        seedExecutor.resume(pass, digest, verifiedImportId = settings.verifiedImportId) {
+            // Keep the proof with the exact frozen source and destination, even if finish loses its reply.
+            val stored = classify() ?: accountFailure(AccountFailure.SOURCE_CHANGED)
+            if (stored.binding != source || stored.transition != current || stored.target != pass.session.binding ||
+                stored.config() != config || candidate.session !== pass.session
+            ) accountFailure(AccountFailure.SOURCE_CHANGED)
+            val pending = tokenStore.readPendingToken()
+            val ownsCredential = if (pending != null) {
+                candidate.ownsPending(pending)
+            } else {
+                pass.session.ownsCredential(tokenStore.readActiveToken())
+            }
+            if (!ownsCredential) accountFailure(AccountFailure.SOURCE_CHANGED)
+            stateStore.persistBindingAndTransition(source, current, stored.settings.copy(verifiedImportId = operation))
+        }
+        seedExecutor.requireSource(digest, destination.mode)
+        cancelAccountReminders()
+        return promote(destination, current, candidate)
+    }
+
+    private suspend fun lostClaim(source: CacheBinding, marker: AccountTransition): Nothing {
+        check(stateStore.readCacheBinding() == source && stateStore.readTransition() == marker)
+        tokenStore.clearPendingToken()
+        val settings = stateStore.readBackendSettings().copy(pending = null, verifiedImportId = null)
+        stateStore.persistBindingAndTransition(source, null, settings)
+        publish(AccountSessionState.LocalOnly(source))
+        accountFailure(AccountFailure.POPULATED)
+    }
+
+    private suspend fun promote(
+        target: CacheBinding, marker: AccountTransition?, candidate: BackendSessionProvider,
+        repair: BackendConfig? = null,
+    ): AccountSessionState {
+        val expected = target.syncOwner()
         val binding = stateStore.readCacheBinding()
-        if (binding != null && binding.accountId != credential.account.accountId) {
-            return switchWithCredentialWithinMutation(binding, credential)
+        val settings = stateStore.readBackendSettings()
+        val config = repair ?: requireNotNull(settings.pending)
+        check(config.matches(target) && settings.active?.sameDestination(config) != false)
+        check(candidate.session.binding == target && stateStore.readTransition() == marker)
+        if (marker?.purpose == LOCAL_UPLOAD) {
+            check(binding?.isValidLocalBinding() == true && binding.boundaryEpoch == marker.sourceEpoch)
+        } else check(binding == target)
+        val pending = tokenStore.readPendingToken()
+        if (pending != null) {
+            check(candidate.ownsPending(pending) && BackendCredential.decode(pending)?.owner == expected)
+            tokenStore.promotePendingToken()
+            check(tokenStore.readActiveToken() == pending)
         }
-        if (binding == null) {
-            tokenStore.writePendingToken(credential.token)
-            var durableTransition: AccountTransition? = null
+        check(candidate.session.ownsCredential(tokenStore.readActiveToken()))
+        check(tokenStore.readPendingToken() == null)
+        stateStore.persistBindingAndTransition(target, null, BackendSettings(active = config))
+        return activate(target, candidate, AccountSessionFreshness.ONLINE)
+    }
+
+    private fun activate(
+        target: CacheBinding, provider: BackendSessionProvider, freshness: AccountSessionFreshness,
+    ): AccountSessionState {
+        val next = provider.activate(target)
+        disconnect()
+        active = provider
+        pass.value = next
+        return publish(AccountSessionState.Authenticated(AuthenticatedAccount(target.accountId), target, freshness))
+    }
+
+    private suspend fun finalSync(source: CacheBinding) {
+        requireClean(source, final = false)
+        val expected = activePass() ?: accountFailure(AccountFailure.UNAVAILABLE)
+        try {
             try {
-                val nextBinding = adoptLegacyCacheOrReset(credential)
-                val nextTransition = transitionFor(
-                    sourceAccountId = "",
-                    credential = credential,
-                    boundaryEpoch = nextBinding.boundaryEpoch,
-                    phase = AccountTransitionPhase.NEEDS_ACTIVATION,
-                )
-                stateStore.persistBindingAndTransition(nextBinding, nextTransition)
-                durableTransition = nextTransition
-                tokenStore.promotePendingToken()
-                val client = pbProvider.activate(nextBinding, credential.token)
-                syncService.initialPullWithinMutation(client)
-                stateStore.clearTransition()
-                return publish(
-                    AccountSessionState.Authenticated(
-                        credential.account,
-                        nextBinding,
-                        AccountSessionFreshness.ONLINE,
-                    )
-                )
-            } catch (error: CancellationException) {
-                durableTransition?.let { publish(AccountSessionState.Transitioning(it)) }
+                expected.session.refresh()
+            } catch (error: BackendException) {
+                if (error.failure == BackendFailure.DENIED && !error.destinationChanged) {
+                    reauthentication(source, AccountReauthenticationReason.CAPABILITY_MISMATCH)
+                }
                 throw error
-            } catch (error: Throwable) {
-                if (durableTransition != null) {
-                    publish(AccountSessionState.Transitioning(durableTransition))
-                } else {
+            }
+            if (!syncService.syncActiveClientWithinMutation()) accountFailure(AccountFailure.RETRY)
+        } catch (error: CancellationException) {
+            throw error
+        } catch (error: Exception) {
+            when {
+                error.isDestinationChange() ->
+                    reauthentication(source, AccountReauthenticationReason.DESTINATION_CHANGED)
+                error.findSyncAuthenticationRejected() != null -> onAuthenticationRejected(expected)
+            }
+            throw error
+        }
+        if (activePass() !== expected || stateStore.readCacheBinding() != source || stateStore.readTransition() != null) {
+            accountFailure(AccountFailure.SOURCE_CHANGED)
+        }
+        requireClean(source, final = true)
+    }
+
+    private suspend fun requireClean(source: CacheBinding, final: Boolean) {
+        val snapshot = cacheInspector.inspect(source.syncOwner())
+        if (snapshot.reviews != 0 || snapshot.pendingFiles != 0 ||
+            final && (snapshot.unsyncedRowCount != 0 || snapshot.pendingOperations != 0)
+        ) accountFailure(AccountFailure.PENDING_CHANGES)
+    }
+
+    private suspend fun checkNamespace(session: BackendSession) {
+        val namespace = session.namespace
+        when (namespace.read()?.state) {
+            FirebaseNamespaceState.IMPORTING -> accountFailure(AccountFailure.SETUP_IN_PROGRESS)
+            FirebaseNamespaceState.READY -> Unit
+            null -> if (!namespace.isEmpty()) accountFailure(AccountFailure.UNSUPPORTED)
+        }
+    }
+
+    // Nothing here may repair, clean or authenticate a cache before its owner is known.
+    private suspend fun classify(): StoredAccount? {
+        val binding: CacheBinding?
+        val marker: AccountTransition?
+        val last: Long
+        try {
+            binding = stateStore.readCacheBinding()
+            marker = stateStore.readTransition()
+            last = stateStore.readLastBoundaryEpoch()
+        } catch (_: SecureTokenStoreException) {
+            return null
+        }
+        if (binding != null && (!binding.isValidActiveBinding() || binding.boundaryEpoch > last)) return null
+        if (stateStore.readLegacyCacheIdentity().blocks(binding)) return null
+        if (marker != null && (marker.boundaryEpoch != last || !validTransition(binding, marker))) return null
+        if (marker?.purpose == LEGACY_RESET) return StoredAccount(null, marker, null, null, last, BackendSettings())
+        val activeOwner = tokenStore.readActiveToken()?.let { BackendCredential.decode(it)?.owner ?: return null }
+        val pendingOwner = tokenStore.readPendingToken()?.let { BackendCredential.decode(it)?.owner ?: return null }
+        if (marker == null) {
+            if (binding == null && inspectLegacy()?.isPristineInboxOnly != true) return null
+            if (binding?.isValidRemoteBinding() == true) {
+                // An intact epoch pins repair to the binding. Restore never opens a foreign owner's credential.
+                if (binding.boundaryEpoch != last || activeOwner != null && activeOwner.epoch != last) return null
+            } else if (activeOwner != null) return null
+            // A verified candidate can outlive a crash between staging and persisting the transition.
+            if (pendingOwner != null && pendingOwner.epoch != last + 1 &&
+                !(binding?.isValidRemoteBinding() == true && pendingOwner == binding.syncOwner())) return null
+        } else {
+            val destination = marker.destination()?.syncOwner()
+            val source = marker.remoteSource()?.syncOwner()
+            if (pendingOwner != null && pendingOwner != destination) return null
+            when (marker.phase) {
+                PRE_RESET -> if (activeOwner != source) return null
+                FILES_PENDING -> if (activeOwner != null && activeOwner != source) return null
+                CLAIM_PENDING -> if (activeOwner != null) return null
+                else -> if (activeOwner != null && activeOwner != destination) return null
+            }
+        }
+        return StoredAccount(binding, marker, activeOwner, pendingOwner, last, stateStore.readBackendSettings())
+    }
+
+    private fun validTransition(binding: CacheBinding?, marker: AccountTransition): Boolean {
+        val epoch = marker.boundaryEpoch
+        if (epoch <= 0L) return false
+        val sourceEpoch = marker.sourceEpoch
+        val destination = marker.destination()
+        if (marker.destinationAccountId.isNotEmpty() && destination?.isValidRemoteBinding() != true) return false
+        val localSource = binding?.isValidLocalBinding() == true && binding.boundaryEpoch < epoch &&
+            (sourceEpoch == null || binding.boundaryEpoch == sourceEpoch)
+        return when (marker.purpose) {
+            AccountTransitionPurpose.ACCOUNT_CHANGE, AccountTransitionPurpose.LOCAL_AUTHORITATIVE_REPLACEMENT -> false
+            LEGACY_RESET, LOCAL_CLEAR -> {
+                val legacy = marker.purpose == LEGACY_RESET
+                val source = if (legacy) "" else LOCAL_CACHE_OWNER_ID
+                marker.sourceAccountId == source && destination == null && marker.canonicalEndpoint.isEmpty() &&
+                    marker.serverInstanceId.isEmpty() && marker.capabilityVersion == 0 &&
+                    marker.importId == null && marker.sourceDigest == null &&
+                    when (marker.phase) {
+                        PRE_RESET -> if (legacy) binding == null else localSource
+                        FILES_PENDING -> binding == null
+                        else -> false
+                    }
+            }
+            LOCAL_UPLOAD -> marker.sourceAccountId == LOCAL_CACHE_OWNER_ID && localSource && sourceEpoch != null &&
+                destination != null && marker.phase in setOf(CLAIM_PENDING, EXACT_SEED_PENDING) &&
+                marker.importId?.matches(Regex("[a-zA-Z0-9_-]+")) == true &&
+                marker.sourceDigest?.matches(Regex("[0-9a-f]{64}")) == true
+            FIREBASE_CHANGE -> {
+                if (marker.importId != null || marker.sourceDigest != null) return false
+                if (marker.sourceAccountId.isEmpty()) {
+                    return sourceEpoch == null && marker.phase == NEEDS_ACTIVATION && destination != null && binding == destination
+                }
+                if (sourceEpoch == null || sourceEpoch !in 1L until epoch ||
+                    marker.sourceAccountId == marker.destinationAccountId) return false
+                val source = marker.remoteSource() ?: return false
+                source.isValidRemoteBinding() && when (marker.phase) {
+                    PRE_RESET -> binding == source
+                    FILES_PENDING -> binding == destination
+                    NEEDS_ACTIVATION -> destination != null && binding == destination
+                    else -> false
+                }
+            }
+        }
+    }
+
+    private suspend fun requireStable(): StoredAccount {
+        val stored = classify() ?: run {
+            blockLegacy()
+            accountFailure(AccountFailure.UNSUPPORTED)
+        }
+        if (stored.transition != null) accountFailure(AccountFailure.SETUP_IN_PROGRESS)
+        cancelPreview()
+        if (stored.pending != null) tokenStore.clearPendingToken()
+        return stored
+    }
+
+    private fun requireLocal(stored: StoredAccount): CacheBinding =
+        stored.binding?.takeIf { it.isValidLocalBinding() && state.value.activeBindingOrNull() == it }
+            ?: accountFailure(AccountFailure.SOURCE_CHANGED)
+
+    private fun requireAuthenticated(stored: StoredAccount): CacheBinding {
+        val source = stored.binding?.takeIf { it.isValidRemoteBinding() }
+            ?: accountFailure(AccountFailure.UNAVAILABLE)
+        if (stored.config() == null || stored.active != source.syncOwner() || activePass()?.owner != stored.active) {
+            accountFailure(AccountFailure.UNAVAILABLE)
+        }
+        return source
+    }
+
+    private fun change(
+        source: CacheBinding?, target: CacheBinding?, epoch: Long, phase: AccountTransitionPhase,
+    ): AccountTransition {
+        val remote = requireNotNull(target ?: source)
+        return AccountTransition(
+            source?.accountId.orEmpty(), target?.accountId.orEmpty(), remote.canonicalEndpoint, remote.serverInstanceId,
+            remote.capabilityVersion, epoch, phase, FIREBASE_CHANGE, source?.boundaryEpoch, mode = remote.mode,
+        )
+    }
+
+    private suspend fun <T> signIn(
+        stored: StoredAccount, config: BackendConfig, email: String, password: String, epoch: Long, uid: String? = null,
+        block: suspend (BackendSessionProvider) -> T,
+    ): T {
+        if (email.isBlank() || password.isEmpty()) accountFailure(AccountFailure.INVALID_CREDENTIALS)
+        val candidate = sessionFactory.open(config, epoch, BackendSlot.PENDING, stored.binding, stored.transition, uid)
+        try {
+            candidate.signIn(email.trim(), password)
+            val target = candidate.session.binding
+            if (!config.matches(target) || target.boundaryEpoch != epoch || uid != null && target.accountId != uid) {
+                accountFailure(AccountFailure.UNSUPPORTED)
+            }
+            val pending = tokenStore.readPendingToken()
+            if (!candidate.ownsPending(pending) || BackendCredential.decode(pending)?.owner != target.syncOwner()) {
+                accountFailure(AccountFailure.STORAGE)
+            }
+            return block(candidate)
+        } finally {
+            release(candidate)
+        }
+    }
+
+    private suspend fun release(candidate: BackendSessionProvider) {
+        if (candidate === active || prepared?.provider === candidate) return
+        try {
+            closeCandidate(candidate)
+        } catch (_: Exception) {
+            // Preserve the originating failure or cancellation. Startup can drop an orphan.
+        }
+    }
+
+    private suspend fun closeCandidate(candidate: BackendSessionProvider) {
+        withContext(NonCancellable) {
+            try {
+                // A durable transition may still need this credential. Closing revokes the ownership check.
+                if (stateStore.readTransition() == null && candidate.ownsPending(tokenStore.readPendingToken())) {
                     tokenStore.clearPendingToken()
                 }
-                throw error
+            } finally {
+                candidate.close()
             }
         }
-        return completeSameAccountCredentialWithinMutation(binding, credential, null)
     }
 
-    private suspend fun completeSameAccountCredentialWithinMutation(
-        binding: CacheBinding,
-        credential: AccountCredential,
-        transition: AccountTransition?,
-    ): AccountSessionState {
-        val validatedBinding = binding.validateFor(credential)
-        tokenStore.writePendingToken(credential.token)
+    private suspend fun cancelPreview() {
+        val upload = prepared ?: return
+        prepared = null
+        closeCandidate(upload.provider)
+    }
+
+    private suspend fun begin(binding: CacheBinding?, marker: AccountTransition, settings: BackendSettings? = null) {
+        currentCoroutineContext().ensureActive()
+        inTransition(marker)
+        stateStore.persistBindingAndTransition(binding, marker, settings)
+    }
+
+    private fun inTransition(marker: AccountTransition) {
+        publish(AccountSessionState.Transitioning(marker))
+    }
+
+    private fun disconnect() {
+        pass.value = null
+        active?.close()
+        active = null
+    }
+
+    private suspend fun inspectLegacy(): LegacyCacheSnapshot? = try {
+        cacheInspector.inspect(null)
+    } catch (cancelled: CancellationException) {
+        throw cancelled
+    } catch (_: Exception) {
+        null
+    }
+
+    private suspend fun blockLegacy(): AccountSessionState {
+        val snapshot = inspectLegacy()
+        return publish(AccountSessionState.LegacyBlocked(snapshot?.unsyncedRowCount, snapshot?.pendingFiles))
+    }
+
+    private fun reauthentication(binding: CacheBinding, reason: AccountReauthenticationReason) =
+        publish(AccountSessionState.ReauthenticationRequired(AuthenticatedAccount(binding.accountId), reason,
+            binding.canonicalEndpoint, binding))
+
+    private fun publish(value: AccountSessionState): AccountSessionState {
+        if (value !is AccountSessionState.Authenticated) disconnect()
+        state.value = value
+        return value
+    }
+
+    private suspend fun <T> accountAction(block: suspend () -> T): T = mutationGate.withExclusive {
         try {
-            stateStore.writeCacheBinding(validatedBinding)
-            tokenStore.promotePendingToken()
-            val client = pbProvider.activate(validatedBinding, credential.token)
-            if (transition?.phase == AccountTransitionPhase.NEEDS_ACTIVATION) {
-                syncService.initialPullWithinMutation(client)
-                stateStore.clearTransition()
-            }
-            return publish(
-                AccountSessionState.Authenticated(
-                    credential.account,
-                    validatedBinding,
-                    AccountSessionFreshness.ONLINE,
-                )
-            )
-        } catch (error: CancellationException) {
-            if (transition?.phase == AccountTransitionPhase.NEEDS_ACTIVATION) {
-                publish(AccountSessionState.Transitioning(transition))
-            }
-            throw error
-        } catch (error: Throwable) {
-            if (transition?.phase == AccountTransitionPhase.NEEDS_ACTIVATION) {
-                publish(AccountSessionState.Transitioning(transition))
-            } else {
-                tokenStore.clearPendingToken()
-            }
-            throw error
+            block()
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (problem: AccountProblem) {
+            throw problem
+        } catch (_: SecureTokenStoreException) {
+            accountFailure(AccountFailure.STORAGE)
+        } catch (error: BackendException) {
+            accountFailure(when (error.failure) {
+                BackendFailure.REJECTED -> AccountFailure.INVALID_CREDENTIALS
+                BackendFailure.CONNECTIVITY, BackendFailure.TEMPORARY -> AccountFailure.UNAVAILABLE
+                BackendFailure.DENIED, BackendFailure.MALFORMED -> AccountFailure.UNSUPPORTED
+                BackendFailure.TOO_LARGE -> AccountFailure.TOO_LARGE
+                else -> AccountFailure.RETRY
+            })
+        } catch (error: Exception) {
+            if (error.hasBackendFailure(BackendFailure.TOO_LARGE)) accountFailure(AccountFailure.TOO_LARGE)
+            accountFailure(AccountFailure.RETRY)
         }
     }
-
-    private suspend fun switchWithCredentialWithinMutation(
-        sourceBinding: CacheBinding,
-        credential: AccountCredential,
-    ): AccountSessionState {
-        if (sourceBinding.accountId == credential.account.accountId) {
-            return completeSameAccountCredentialWithinMutation(sourceBinding, credential, null)
-        }
-        requireSameServer(sourceBinding, credential)
-        val sourceClient = refreshSourceWithinMutation(sourceBinding, "Account switching")
-
-        syncService.syncAllWithinMutation(sourceClient)
-        val snapshot = cacheInspector.inspect()
-        if (snapshot.hasUnsyncedRows) {
-            throw AccountTransitionBlockedException("Account switching requires a fully synchronized source cache")
-        }
-
-        val destinationBinding = CacheBinding(
-            canonicalEndpoint = credential.endpoint.canonicalUrl,
-            serverInstanceId = credential.capability.serverInstanceId,
-            accountId = credential.account.accountId,
-            capabilityVersion = credential.capability.capabilityVersion,
-            boundaryEpoch = nextBoundaryEpoch(sourceBinding.boundaryEpoch),
-        )
-        val prepared = transitionFor(
-            sourceAccountId = sourceBinding.accountId,
-            credential = credential,
-            boundaryEpoch = destinationBinding.boundaryEpoch,
-            phase = AccountTransitionPhase.PREPARED,
-        )
-        tokenStore.writePendingToken(credential.token)
-        stateStore.writeTransition(prepared)
-        publish(AccountSessionState.Transitioning(prepared))
-        reminderScheduler.cancelAllAccountReminders()
-        var durableTransition = prepared
-        try {
-            val needsActivation = prepared.copy(phase = AccountTransitionPhase.NEEDS_ACTIVATION)
-            cacheResetter.replaceCacheWithinMutation(
-                binding = destinationBinding,
-                transition = needsActivation,
-            )
-            durableTransition = needsActivation
-            cacheResetter.clearAttachmentFilesWithinMutation()
-            tokenStore.promotePendingToken()
-            val destinationClient = pbProvider.activate(destinationBinding, credential.token)
-            publish(AccountSessionState.Transitioning(durableTransition))
-            syncService.initialPullWithinMutation(destinationClient)
-            stateStore.clearTransition()
-            return publish(
-                AccountSessionState.Authenticated(
-                    credential.account,
-                    destinationBinding,
-                    AccountSessionFreshness.ONLINE,
-                )
-            )
-        } catch (error: CancellationException) {
-            publish(AccountSessionState.Transitioning(durableTransition))
-            throw error
-        } catch (error: Throwable) {
-            log.w { "Account transition remains durable for startup recovery" }
-            publish(AccountSessionState.Transitioning(durableTransition))
-            throw error
-        }
-    }
-
-    private suspend fun restoreWithinMutation(): AccountSessionState {
-        val transition = stateStore.readTransition()
-        if (transition != null) {
-            uncertainReplacement = null
-            log.d { "Session restore found durable transition phase=${transition.phase}" }
-            return recoverTransitionWithinMutation(transition)
-        }
-
-        val binding = stateStore.readCacheBinding()
-        val activeToken = tokenStore.readActiveToken()
-        val pendingToken = tokenStore.readPendingToken()
-        log.d {
-            "Session restore loaded persisted state; binding=${binding != null}, " +
-                "activeToken=${activeToken != null}, pendingToken=${pendingToken != null}"
-        }
-        val attempt = uncertainReplacement
-        if (attempt != null) {
-            if (binding != null && binding.mode == CacheMode.LOCAL_ONLY && binding == attempt.sourceBinding &&
-                activeToken == null && pendingToken == attempt.pendingToken
-            ) {
-                tokenStore.clearPendingToken()
-                uncertainReplacement = null
-                pbProvider.disconnect()
-                return publish(AccountSessionState.LocalOnly(binding))
-            }
-            uncertainReplacement = null
-        }
-        if (binding == null && activeToken == null) {
-            log.d { "Session restore found no persisted account" }
-            tokenStore.clearPendingToken()
-            pbProvider.disconnect()
-            return publish(AccountSessionState.SignedOut)
-        }
-        if (binding == null) {
-            log.w { "Session restore found a token without a cache binding" }
-            tokenStore.clearAllTokens()
-            pbProvider.disconnect()
-            return publish(
-                AccountSessionState.ReauthenticationRequired(
-                    account = null,
-                    reason = AccountReauthenticationReason.CACHE_BINDING_MISSING,
-                )
-            )
-        }
-        if (binding.mode == CacheMode.LOCAL_ONLY) {
-            if (activeToken != null || pendingToken != null) {
-                log.w { "Session restore found remote credentials paired with a local-only cache" }
-                tokenStore.clearAllTokens()
-                pbProvider.disconnect()
-                return publish(
-                    AccountSessionState.ReauthenticationRequired(
-                        account = null,
-                        reason = AccountReauthenticationReason.PERSISTED_STATE_INVALID,
-                    )
-                )
-            }
-            tokenStore.clearPendingToken()
-            pbProvider.disconnect()
-            return publish(AccountSessionState.LocalOnly(binding))
-        }
-        if (activeToken == null) {
-            log.w { "Session restore found a cache binding without an active token" }
-            tokenStore.clearPendingToken()
-            return publish(
-                AccountSessionState.ReauthenticationRequired(
-                    account = AuthenticatedAccount(binding.accountId),
-                    reason = AccountReauthenticationReason.TOKEN_UNAVAILABLE,
-                    canonicalEndpoint = binding.canonicalEndpoint,
-                )
-            )
-        }
-        // Without a durable transition, the active token and binding are the
-        // source of truth. A leftover pending token is never allowed to alter
-        // normal startup restoration.
-        tokenStore.clearPendingToken()
-
-        val endpoint = try {
-            canonicalizeAccountEndpoint(binding.canonicalEndpoint)
-        } catch (error: IllegalArgumentException) {
-            tokenStore.clearAllTokens()
-            pbProvider.disconnect()
-            return publish(
-                AccountSessionState.ReauthenticationRequired(
-                    account = AuthenticatedAccount(binding.accountId),
-                    reason = AccountReauthenticationReason.CACHE_BINDING_MISMATCH,
-                    canonicalEndpoint = binding.canonicalEndpoint,
-                )
-            )
-        }
-        log.d { "Session restore refreshing PocketBase credentials" }
-        val refreshed = try {
-            authenticator.refresh(endpoint, activeToken)
-        } catch (error: AccountAuthenticationRejectedException) {
-            tokenStore.clearAllTokens()
-            pbProvider.disconnect()
-            return publish(
-                AccountSessionState.ReauthenticationRequired(
-                    account = AuthenticatedAccount(binding.accountId),
-                    reason = AccountReauthenticationReason.AUTHENTICATION_REJECTED,
-                    canonicalEndpoint = binding.canonicalEndpoint,
-                )
-            )
-        } catch (error: AccountCapabilityRejectedException) {
-            tokenStore.clearAllTokens()
-            pbProvider.disconnect()
-            return publish(
-                AccountSessionState.ReauthenticationRequired(
-                    account = AuthenticatedAccount(binding.accountId),
-                    reason = AccountReauthenticationReason.CAPABILITY_MISMATCH,
-                    canonicalEndpoint = binding.canonicalEndpoint,
-                )
-            )
-        } catch (error: AccountConnectivityException) {
-            pbProvider.activate(binding, activeToken)
-            log.w {
-                "PocketBase account refresh unavailable; restoring the proven cache boundary offline"
-            }
-            return publish(
-                AccountSessionState.Authenticated(
-                    AuthenticatedAccount(binding.accountId),
-                    binding,
-                    AccountSessionFreshness.OFFLINE,
-                )
-            )
-        }
-
-        log.d { "Session restore refreshed credentials and capability metadata" }
-        if (!binding.matches(refreshed)) {
-            log.w { "Session restore rejected refreshed credentials that did not match the cache binding" }
-            tokenStore.clearAllTokens()
-            pbProvider.disconnect()
-            return publish(
-                AccountSessionState.ReauthenticationRequired(
-                    account = refreshed.account,
-                    reason = AccountReauthenticationReason.CAPABILITY_MISMATCH,
-                    canonicalEndpoint = binding.canonicalEndpoint,
-                )
-            )
-        }
-        tokenStore.writeActiveToken(refreshed.token)
-        tokenStore.clearPendingToken()
-        pbProvider.activate(binding, refreshed.token)
-        log.d { "Session restore activated the refreshed PocketBase client" }
-        return publish(
-            AccountSessionState.Authenticated(
-                refreshed.account,
-                binding,
-                AccountSessionFreshness.ONLINE,
-            )
-        )
-    }
-
-    private suspend fun recoverTransitionWithinMutation(transition: AccountTransition): AccountSessionState {
-        if (transition.purpose == AccountTransitionPurpose.LOCAL_CLEAR) {
-            publish(AccountSessionState.Transitioning(transition))
-            return completeLocalClearWithinMutation(transition)
-        }
-        if (transition.purpose == AccountTransitionPurpose.LOCAL_AUTHORITATIVE_REPLACEMENT) {
-            return recoverAuthoritativeReplacementWithinMutation(transition)
-        }
-        if (transition.phase == AccountTransitionPhase.PREPARED) {
-            tokenStore.clearPendingToken()
-            stateStore.clearTransition()
-            return restoreWithinMutation()
-        }
-        if (transition.destinationAccountId.isBlank()) {
-            pbProvider.disconnect()
-            cacheResetter.clearAttachmentFilesWithinMutation()
-            tokenStore.clearAllTokens()
-            stateStore.clearCacheBinding()
-            stateStore.clearTransition()
-            return publish(AccountSessionState.SignedOut)
-        }
-
-        val binding = stateStore.readCacheBinding()
-        if (binding == null ||
-            binding.accountId != transition.destinationAccountId ||
-            binding.canonicalEndpoint != transition.canonicalEndpoint ||
-            binding.serverInstanceId != transition.serverInstanceId ||
-            binding.capabilityVersion != transition.capabilityVersion ||
-            binding.boundaryEpoch != transition.boundaryEpoch
-        ) {
-            pbProvider.disconnect()
-            return publish(
-                AccountSessionState.ReauthenticationRequired(
-                    account = AuthenticatedAccount(transition.destinationAccountId),
-                    reason = AccountReauthenticationReason.CACHE_BINDING_MISMATCH,
-                    canonicalEndpoint = transition.canonicalEndpoint,
-                )
-            )
-        }
-        if (transition.sourceAccountId.isNotBlank()) {
-            try {
-                cacheResetter.clearAttachmentFilesWithinMutation()
-            } catch (error: CancellationException) {
-                throw error
-            } catch (error: Throwable) {
-                log.w { "Account transition is waiting for attachment cleanup" }
-                pbProvider.disconnect()
-                return publish(AccountSessionState.Transitioning(transition))
-            }
-        }
-        // After cache replacement the pending slot contains the destination
-        // token while the active slot may still contain the source token.
-        val token = tokenStore.readPendingToken() ?: tokenStore.readActiveToken()
-        if (token == null) {
-            pbProvider.disconnect()
-            return publish(
-                AccountSessionState.ReauthenticationRequired(
-                    account = AuthenticatedAccount(binding.accountId),
-                    reason = AccountReauthenticationReason.TOKEN_UNAVAILABLE,
-                    canonicalEndpoint = binding.canonicalEndpoint,
-                )
-            )
-        }
-        val refreshed = try {
-            authenticator.refresh(canonicalizeAccountEndpoint(binding.canonicalEndpoint), token)
-        } catch (error: AccountAuthenticationRejectedException) {
-            tokenStore.clearAllTokens()
-            pbProvider.disconnect()
-            return publish(
-                AccountSessionState.ReauthenticationRequired(
-                    account = AuthenticatedAccount(binding.accountId),
-                    reason = AccountReauthenticationReason.AUTHENTICATION_REJECTED,
-                    canonicalEndpoint = binding.canonicalEndpoint,
-                )
-            )
-        } catch (error: AccountCapabilityRejectedException) {
-            tokenStore.clearAllTokens()
-            pbProvider.disconnect()
-            return publish(
-                AccountSessionState.ReauthenticationRequired(
-                    account = AuthenticatedAccount(binding.accountId),
-                    reason = AccountReauthenticationReason.CAPABILITY_MISMATCH,
-                    canonicalEndpoint = binding.canonicalEndpoint,
-                )
-            )
-        } catch (error: AccountConnectivityException) {
-            pbProvider.disconnect()
-            return publish(AccountSessionState.Transitioning(transition))
-        }
-        if (!binding.matches(refreshed)) {
-            tokenStore.clearAllTokens()
-            pbProvider.disconnect()
-            return publish(
-                AccountSessionState.ReauthenticationRequired(
-                    account = refreshed.account,
-                    reason = AccountReauthenticationReason.CAPABILITY_MISMATCH,
-                    canonicalEndpoint = binding.canonicalEndpoint,
-                )
-            )
-        }
-        tokenStore.writeActiveToken(refreshed.token)
-        tokenStore.clearPendingToken()
-        val client = pbProvider.activate(binding, refreshed.token)
-        return try {
-            publish(AccountSessionState.Transitioning(transition))
-            syncService.initialPullWithinMutation(client)
-            stateStore.clearTransition()
-            publish(
-                AccountSessionState.Authenticated(
-                    refreshed.account,
-                    binding,
-                    AccountSessionFreshness.ONLINE,
-                )
-            )
-        } catch (error: CancellationException) {
-            throw error
-        } catch (error: Throwable) {
-            log.w { "Account transition recovery remains pending" }
-            publish(AccountSessionState.Transitioning(transition))
-            throw error
-        }
-    }
-
-    private suspend fun recoverAuthoritativeReplacementWithinMutation(
-        transition: AccountTransition,
-    ): AccountSessionState {
-        pbProvider.disconnect()
-        publish(AccountSessionState.Transitioning(transition))
-        reminderScheduler.cancelAllAccountReminders()
-        val binding = stateStore.readCacheBinding()
-        if (binding == null ||
-            binding.accountId != transition.destinationAccountId ||
-            binding.canonicalEndpoint != transition.canonicalEndpoint ||
-            binding.serverInstanceId != transition.serverInstanceId ||
-            binding.capabilityVersion != transition.capabilityVersion ||
-            binding.boundaryEpoch != transition.boundaryEpoch ||
-            binding.mode != CacheMode.POCKETBASE
-        ) {
-            return publish(
-                AccountSessionState.ReauthenticationRequired(
-                    account = AuthenticatedAccount(transition.destinationAccountId),
-                    reason = AccountReauthenticationReason.CACHE_BINDING_MISMATCH,
-                    canonicalEndpoint = transition.canonicalEndpoint,
-                )
-            )
-        }
-        val token = tokenStore.readPendingToken() ?: tokenStore.readActiveToken()
-        if (token == null) {
-            return publish(
-                AccountSessionState.ReauthenticationRequired(
-                    account = AuthenticatedAccount(binding.accountId),
-                    reason = AccountReauthenticationReason.TOKEN_UNAVAILABLE,
-                    canonicalEndpoint = binding.canonicalEndpoint,
-                )
-            )
-        }
-        val credential = try {
-            authenticator.refresh(canonicalizeAccountEndpoint(binding.canonicalEndpoint), token)
-        } catch (error: AccountAuthenticationRejectedException) {
-            return publish(
-                AccountSessionState.ReauthenticationRequired(
-                    account = AuthenticatedAccount(binding.accountId),
-                    reason = AccountReauthenticationReason.AUTHENTICATION_REJECTED,
-                    canonicalEndpoint = binding.canonicalEndpoint,
-                )
-            )
-        } catch (error: AccountCapabilityRejectedException) {
-            return publish(
-                AccountSessionState.ReauthenticationRequired(
-                    account = AuthenticatedAccount(binding.accountId),
-                    reason = AccountReauthenticationReason.CAPABILITY_MISMATCH,
-                    canonicalEndpoint = binding.canonicalEndpoint,
-                )
-            )
-        } catch (error: AccountConnectivityException) {
-            pbProvider.disconnect()
-            publish(AccountSessionState.Transitioning(transition))
-            throw error
-        }
-        if (!binding.matches(credential) ||
-            credential.capability.authoritativeReplaceVersion != AUTHORITATIVE_REPLACE_VERSION
-        ) {
-            return publish(
-                AccountSessionState.ReauthenticationRequired(
-                    account = credential.account,
-                    reason = AccountReauthenticationReason.CAPABILITY_MISMATCH,
-                    canonicalEndpoint = binding.canonicalEndpoint,
-                )
-            )
-        }
-        tokenStore.writePendingToken(credential.token)
-        return completeAuthoritativeReplacementWithinMutation(binding, transition, credential)
-    }
-
-    private suspend fun completeAuthoritativeReplacementWithinMutation(
-        binding: CacheBinding,
-        transition: AccountTransition,
-        credential: AccountCredential,
-    ): AccountSessionState {
-        val executor = replacementExecutor
-            ?: error("Authoritative replacement executor is unavailable")
-        val client = pbProvider.createDetachedBoundClient(binding, credential.token)
-        return try {
-            val needsActivation = executor.resume(client, binding, transition)
-            publish(AccountSessionState.Transitioning(needsActivation))
-            tokenStore.promotePendingToken()
-            val activeClient = pbProvider.activate(binding, credential.token)
-            check(PocketBaseClientProvider.bindingFor(activeClient) == binding) {
-                "PocketBase replacement activation lost its account boundary"
-            }
-            stateStore.clearTransition()
-            publish(
-                AccountSessionState.Authenticated(
-                    account = credential.account,
-                    binding = binding,
-                    freshness = AccountSessionFreshness.ONLINE,
-                )
-            )
-        } catch (error: CancellationException) {
-            withContext(NonCancellable) {
-                pbProvider.disconnect()
-                try {
-                    stateStore.readTransition()?.let { publish(AccountSessionState.Transitioning(it)) }
-                } catch (_: Throwable) {
-                    // Marker recovery must not replace the cancellation.
-                }
-            }
-            throw error
-        } catch (error: Throwable) {
-            pbProvider.disconnect()
-            stateStore.readTransition()?.let { publish(AccountSessionState.Transitioning(it)) }
-            throw error
-        } finally {
-            pbProvider.releaseDetachedClient(client)
-        }
-    }
-
-    private suspend fun requireLocalReplacementSource(): CacheBinding {
-        if (stateStore.readTransition() != null) {
-            throw AccountTransitionBlockedException("Another account transition is already pending")
-        }
-        return stateStore.readCacheBinding()
-            ?.takeIf { it.isValidLocalBinding() }
-            ?: throw AccountTransitionBlockedException(
-                "Authoritative replacement requires an active local-only cache",
-            )
-    }
-
-    private suspend fun replacementPreview(
-        credential: AccountCredential,
-        inventory: PocketBaseServerInventory,
-    ): LocalServerReplacementPreview {
-        if (inventory.serverInstanceId != credential.capability.serverInstanceId ||
-            inventory.accountId != credential.account.accountId
-        ) {
-            throw AccountCapabilityRejectedException("PocketBase owner inventory boundary changed")
-        }
-        val counts = inventory.replacementCounts()
-        return LocalServerReplacementPreview(
-            canonicalEndpoint = credential.endpoint.canonicalUrl,
-            account = credential.account,
-            serverInstanceId = inventory.serverInstanceId,
-            authoritativeReplaceVersion = credential.capability.authoritativeReplaceVersion,
-            collectionCounts = counts,
-            attachmentCount = counts.firstOrNull { it.collection == "attachments" }?.active ?: 0,
-            ownerInventoryFingerprint = inventory.replacementFingerprint(
-                credential.endpoint.canonicalUrl,
-                credential.account.accountId,
-            ),
-            localInventoryFingerprint = replacementExecutor
-                ?.localInventoryFingerprint()
-                ?: error("Authoritative replacement executor is unavailable"),
-        )
-    }
-
-    private suspend fun completeLocalClearWithinMutation(
-        transition: AccountTransition,
-    ): AccountSessionState {
-        var durableTransition = transition
-        try {
-            reminderScheduler.cancelAllAccountReminders()
-            if (durableTransition.phase == AccountTransitionPhase.PRE_RESET) {
-                val filesPending = durableTransition.copy(phase = AccountTransitionPhase.FILES_PENDING)
-                cacheResetter.replaceCacheWithinMutation(
-                    binding = null,
-                    transition = filesPending,
-                    clearInstallationSettings = true,
-                )
-                durableTransition = filesPending
-                publish(AccountSessionState.Transitioning(durableTransition))
-            }
-            check(durableTransition.phase == AccountTransitionPhase.FILES_PENDING) {
-                "Local clear has an invalid recovery phase"
-            }
-            cacheResetter.clearAttachmentFilesWithinMutation()
-            tokenStore.clearAllTokens()
-            stateStore.clearCacheBinding()
-            stateStore.clearTransition()
-            pbProvider.disconnect()
-            return publish(AccountSessionState.SignedOut)
-        } catch (error: CancellationException) {
-            pbProvider.disconnect()
-            publish(AccountSessionState.Transitioning(durableTransition))
-            throw error
-        } catch (error: Throwable) {
-            pbProvider.disconnect()
-            publish(AccountSessionState.Transitioning(durableTransition))
-            throw error
-        }
-    }
-
-    private suspend fun adoptLegacyCacheOrReset(credential: AccountCredential): CacheBinding {
-        val snapshot = cacheInspector.inspect()
-        if (!snapshot.isPristineInboxOnly && !legacyOwnershipIsProven(credential)) {
-            if (snapshot.hasUnsyncedRows) {
-                throw LegacyCacheOwnershipException(credential.account, hasUnsyncedRows = true)
-            }
-            cacheResetter.resetWithinMutation()
-        }
-        return CacheBinding(
-            canonicalEndpoint = credential.endpoint.canonicalUrl,
-            serverInstanceId = credential.capability.serverInstanceId,
-            accountId = credential.account.accountId,
-            capabilityVersion = credential.capability.capabilityVersion,
-            boundaryEpoch = nextBoundaryEpoch(0L),
-        )
-    }
-
-    private suspend fun legacyOwnershipIsProven(credential: AccountCredential): Boolean {
-        if (credential.capability.legacyOwnerAccount != credential.account.accountId) return false
-        val legacyIdentity = stateStore.readLegacyCacheIdentity()
-        val serverMatches = legacyIdentity.serverInstanceId
-            ?.takeIf { it.isNotBlank() }
-            ?.let { it == credential.capability.serverInstanceId }
-        if (serverMatches == true) return true
-        if (!legacyIdentity.serverInstanceId.isNullOrBlank()) return false
-
-        val metadataEndpoint = runCatching {
-            canonicalizeAccountEndpoint(credential.capability.legacyEndpoint).canonicalUrl
-        }.getOrNull() ?: return false
-        val savedEndpoint = legacyIdentity.canonicalEndpoint
-            ?.let { runCatching { canonicalizeAccountEndpoint(it).canonicalUrl }.getOrNull() }
-        val buildEndpoint = buildTimePocketBaseUrl
-            .takeIf { it.isNotBlank() }
-            ?.let { runCatching { canonicalizeAccountEndpoint(it).canonicalUrl }.getOrNull() }
-        return savedEndpoint == metadataEndpoint && buildEndpoint == metadataEndpoint
-    }
-
-    private fun transitionFor(
-        sourceAccountId: String,
-        credential: AccountCredential,
-        boundaryEpoch: Long,
-        phase: AccountTransitionPhase,
-    ): AccountTransition = AccountTransition(
-        sourceAccountId = sourceAccountId,
-        destinationAccountId = credential.account.accountId,
-        canonicalEndpoint = credential.endpoint.canonicalUrl,
-        serverInstanceId = credential.capability.serverInstanceId,
-        capabilityVersion = credential.capability.capabilityVersion,
-        boundaryEpoch = boundaryEpoch,
-        phase = phase,
-    )
-
-    private suspend fun nextBoundaryEpoch(previousEpoch: Long): Long {
-        val current = maxOf(previousEpoch, stateStore.readLastBoundaryEpoch())
-        if (current == Long.MAX_VALUE) {
-            throw SecureTokenStoreException("Account boundary epoch is exhausted")
-        }
-        return current + 1L
-    }
-
-    private suspend fun refreshSourceWithinMutation(
-        binding: CacheBinding,
-        operation: String,
-    ): io.github.agrevster.pocketbaseKotlin.PocketbaseClient {
-        val activeToken = tokenStore.readActiveToken()
-            ?: throw AccountTransitionBlockedException("$operation requires source-account credentials")
-        val refreshed = authenticator.refresh(
-            canonicalizeAccountEndpoint(binding.canonicalEndpoint),
-            activeToken,
-        )
-        if (!binding.matches(refreshed)) {
-            throw AccountTransitionBlockedException("$operation could not prove the source account boundary")
-        }
-        tokenStore.writeActiveToken(refreshed.token)
-        return pbProvider.activate(binding, refreshed.token)
-    }
-
-    private fun requireSameServer(
-        sourceBinding: CacheBinding,
-        credential: AccountCredential,
-    ) {
-        if (sourceBinding.canonicalEndpoint != credential.endpoint.canonicalUrl ||
-            sourceBinding.serverInstanceId != credential.capability.serverInstanceId ||
-            sourceBinding.capabilityVersion != credential.capability.capabilityVersion
-        ) {
-            throw AccountTransitionBlockedException(
-                "Account switching is limited to the active PocketBase server",
-            )
-        }
-    }
-
-    private fun CacheBinding.validateFor(credential: AccountCredential): CacheBinding {
-        if (!matches(credential)) {
-            throw AccountCapabilityRejectedException("PocketBase capability does not match the cache binding")
-        }
-        return copy(canonicalEndpoint = credential.endpoint.canonicalUrl)
-    }
-
-    private fun CacheBinding.matches(credential: AccountCredential): Boolean =
-        canonicalEndpoint == credential.endpoint.canonicalUrl &&
-            serverInstanceId == credential.capability.serverInstanceId &&
-            accountId == credential.account.accountId &&
-            capabilityVersion == credential.capability.capabilityVersion
-
-    private fun publish(state: AccountSessionState): AccountSessionState {
-        log.d { "Publishing account session state=${state.diagnosticName()}" }
-        _sessionState.value = state
-        return state
-    }
-}
-
-private fun AccountSessionState.diagnosticName(): String = when (this) {
-    AccountSessionState.Restoring -> "restoring"
-    AccountSessionState.SignedOut -> "signed-out"
-    is AccountSessionState.Authenticated -> "authenticated-${freshness.name.lowercase()}"
-    is AccountSessionState.LocalOnly -> "local-only"
-    is AccountSessionState.ReauthenticationRequired -> "reauthentication-${reason.name.lowercase()}"
-    is AccountSessionState.Transitioning -> "transitioning-${transition.phase.name.lowercase()}"
 }

@@ -1,0 +1,14 @@
+{
+  "indexes": [],
+  "fieldOverrides": [
+    {"collectionGroup":"tasks","fieldPath":"content","indexes":[]},
+    {"collectionGroup":"tasks","fieldPath":"subtasks","indexes":[]},
+    {"collectionGroup":"tasks","fieldPath":"attendees","indexes":[]},
+    {"collectionGroup":"tasks","fieldPath":"dateReminders","indexes":[]},
+    {"collectionGroup":"tasks","fieldPath":"durationReminders","indexes":[]},
+    {"collectionGroup":"notes","fieldPath":"content","indexes":[]},
+    {"collectionGroup":"notes","fieldPath":"tagIds","indexes":[]},
+    {"collectionGroup":"notes","fieldPath":"linkedNoteIds","indexes":[]},
+    {"collectionGroup":"countdowns","fieldPath":"reminders","indexes":[]}
+  ]
+}

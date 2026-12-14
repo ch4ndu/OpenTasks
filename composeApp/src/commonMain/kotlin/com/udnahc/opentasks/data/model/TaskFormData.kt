@@ -30,4 +30,5 @@ data class TaskFormData(
     val pendingImages: List<PickedImage> = emptyList(),
     /** Existing callers submit complete forms. An untouched editor keeps the latest stored reminders. */
     val remindersEdited: Boolean = true,
+    val openingTask: Task? = null,
 )

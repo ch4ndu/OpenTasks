@@ -15,10 +15,11 @@ import kotlin.test.assertSame
 
 class SyncWorkerTest {
     private val remoteBoundary = AccountBoundary(
-        canonicalEndpoint = "https://tasks.example.com",
-        serverInstanceId = "server",
+        canonicalEndpoint = "test-project",
+        serverInstanceId = "test-project",
         accountId = "account-a",
-        capabilityVersion = 2,
+        capabilityVersion = 1,
+        mode = CacheMode.FIREBASE,
         boundaryEpoch = 7L,
     )
 
@@ -123,10 +124,11 @@ class SyncWorkerTest {
     @Test
     fun periodicMaintenanceWorkIsNotNetworkConstrained() {
         val binding = CacheBinding(
-            canonicalEndpoint = "https://tasks.example.com",
-            serverInstanceId = "server",
+            canonicalEndpoint = "test-project",
+            serverInstanceId = "test-project",
             accountId = "account-a",
-            capabilityVersion = 2,
+            capabilityVersion = 1,
+            mode = CacheMode.FIREBASE,
             boundaryEpoch = 7,
         )
         val request = periodicSyncRequest(binding)

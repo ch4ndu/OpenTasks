@@ -13,6 +13,16 @@ import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 class WidgetBoundaryMarkerTest {
+    @Test
+    fun refreshAndNavigationKeepTheRenderedOwnerThroughCallbackDelivery() {
+        val params = WidgetBoundaryMarker.actionParameters("account-a", 7L)
+        val origin = assertNotNull(WidgetBoundaryMarker.actionOrigin(params))
+        assertTrue(WidgetBoundaryMarker.matches(origin, boundary("account-a", 7L)))
+        assertFalse(WidgetBoundaryMarker.matches(origin, boundary("account-b", 7L)))
+        assertFalse(WidgetBoundaryMarker.matches(origin, boundary("account-a", 8L)))
+        assertNull(WidgetBoundaryMarker.actionOrigin(WidgetBoundaryMarker.actionParameters(null, 0L)))
+    }
+
 
     @Test
     fun writeAndClearPersistAndRemoveBothBoundaryFields() {

@@ -1,6 +1,7 @@
 package com.udnahc.opentasks.di
 
 import androidx.room.RoomDatabase
+import io.ktor.client.engine.HttpClientEngineFactory
 import com.udnahc.opentasks.data.database.AppDatabase
 import com.udnahc.opentasks.data.database.getDatabaseBuilder
 import com.udnahc.opentasks.data.auth.AuthTokenStore
@@ -14,6 +15,8 @@ import com.udnahc.opentasks.data.notification.NotificationPermissionChecker
 import com.udnahc.opentasks.data.notification.NotificationScheduler
 import com.udnahc.opentasks.domain.time.DateTimeTextFormatter
 import com.udnahc.opentasks.domain.time.LocalizedDateTimeFormatter
+import io.ktor.client.engine.config
+import io.ktor.client.engine.okhttp.OkHttp
 import org.koin.dsl.module
 
 actual val platformModule = module {
@@ -28,4 +31,12 @@ actual val platformModule = module {
         PlatformAttachmentFileStorage(leaseRecorder = get<AttachmentFileLeaseRecorder>())
     }
     single<AuthTokenStore> { JvmAuthTokenStore() }
+}
+
+internal actual fun syncEngine(): HttpClientEngineFactory<*> = OkHttp.config {
+    config {
+        followRedirects(false)
+        followSslRedirects(false)
+        retryOnConnectionFailure(false)
+    }
 }

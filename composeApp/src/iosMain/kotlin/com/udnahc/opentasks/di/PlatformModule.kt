@@ -1,6 +1,7 @@
 package com.udnahc.opentasks.di
 
 import androidx.room.RoomDatabase
+import io.ktor.client.engine.HttpClientEngineFactory
 import com.udnahc.opentasks.data.database.AppDatabase
 import com.udnahc.opentasks.data.database.getDatabaseBuilder
 import com.udnahc.opentasks.data.auth.AuthTokenStore
@@ -14,6 +15,8 @@ import com.udnahc.opentasks.data.notification.NotificationPermissionChecker
 import com.udnahc.opentasks.data.notification.NotificationScheduler
 import com.udnahc.opentasks.domain.time.DateTimeTextFormatter
 import com.udnahc.opentasks.domain.time.LocalizedDateTimeFormatter
+import io.ktor.client.engine.config
+import io.ktor.client.engine.darwin.Darwin
 import org.koin.dsl.module
 
 actual val platformModule = module {
@@ -28,4 +31,10 @@ actual val platformModule = module {
         PlatformAttachmentFileStorage(leaseRecorder = get<AttachmentFileLeaseRecorder>())
     }
     single<AuthTokenStore> { IosKeychainAuthTokenStore() }
+}
+
+internal actual fun syncEngine(): HttpClientEngineFactory<*> = Darwin.config {
+    configureSession {
+        setURLCache(null)
+    }
 }

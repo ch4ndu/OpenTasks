@@ -138,7 +138,7 @@ fun TaskWidgetContent(
                 style = TextStyle(color = textColor, fontSize = 20.sp, fontWeight = FontWeight.Bold),
                 modifier = GlanceModifier
                     .padding(horizontal = 8.dp)
-                    .clickable(actionRunCallback<TaskRefreshCallback>()),
+                    .clickable(actionRunCallback<TaskRefreshCallback>(WidgetBoundaryMarker.actionParameters(accountId, boundaryEpoch))),
             )
             Text(
                 text = "\u2699",

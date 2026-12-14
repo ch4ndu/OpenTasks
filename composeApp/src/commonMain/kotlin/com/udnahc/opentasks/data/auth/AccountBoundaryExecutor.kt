@@ -1,9 +1,6 @@
 package com.udnahc.opentasks.data.auth
 
 import kotlin.coroutines.cancellation.CancellationException
-import org.lighthousegames.logging.logging
-
-private val log = logging("AccountBoundaryExecutor")
 
 /**
  * Executes work that is authorized by the active local or authenticated cache boundary.
@@ -31,7 +28,7 @@ class AccountBoundaryExecutor(
     fun captureAuthenticatedForegroundBoundary(): AccountBoundary? {
         val authenticated = accountRepository.sessionState.value as? AccountSessionState.Authenticated
             ?: return null
-        return authenticated.binding.takeIf { it.isValidPocketBaseBinding() }?.asAccountBoundary()
+        return authenticated.activeBindingOrNull()?.asAccountBoundary()
     }
 
     /**
@@ -65,12 +62,7 @@ class AccountBoundaryExecutor(
         }
     }
 
-    suspend fun currentBoundary(): AccountBoundary? {
-        val restored = restoreActiveCache() ?: return null
-        return mutationGate.withExclusive {
-            validateRestoredBoundary(restored)
-        }
-    }
+    suspend fun currentBoundary(): AccountBoundary? = withActiveCacheBoundary { it }
 
     suspend fun <T> withActiveCacheBoundary(
         block: suspend (AccountBoundary) -> T,
@@ -80,19 +72,7 @@ class AccountBoundaryExecutor(
         expectedAccountId: String? = null,
         expectedBoundaryEpoch: Long? = null,
         block: suspend (AccountBoundary) -> T,
-    ): T? {
-        val restored = restoreActiveCache() ?: return null
-        if (!expectedBoundaryIsWellFormed(expectedAccountId, expectedBoundaryEpoch)) return null
-
-        return mutationGate.withExclusive {
-            val boundary = validateRestoredBoundary(
-                restored = restored,
-                expectedAccountId = expectedAccountId,
-                expectedBoundaryEpoch = expectedBoundaryEpoch,
-            ) ?: return@withExclusive null
-            block(boundary)
-        }
-    }
+    ): T? = withRestoredBoundary(expectedAccountId, expectedBoundaryEpoch, false, block)
 
     suspend fun <T> withAuthenticatedBoundary(
         block: suspend (AccountBoundary) -> T,
@@ -102,94 +82,46 @@ class AccountBoundaryExecutor(
         expectedAccountId: String? = null,
         expectedBoundaryEpoch: Long? = null,
         block: suspend (AccountBoundary) -> T,
+    ): T? = withRestoredBoundary(expectedAccountId, expectedBoundaryEpoch, true, block)
+
+    private suspend fun <T> withRestoredBoundary(
+        accountId: String?,
+        epoch: Long?,
+        authenticated: Boolean,
+        block: suspend (AccountBoundary) -> T,
     ): T? {
-        val restored = restoreActiveCache() as? AccountSessionState.Authenticated ?: return null
-        if (!expectedBoundaryIsWellFormed(expectedAccountId, expectedBoundaryEpoch)) return null
+        if ((accountId == null) != (epoch == null) || accountId?.isBlank() == true || (epoch ?: 1L) <= 0L) return null
+        val expected = try {
+            val durable = accountBoundaryGuard.activeBoundary() ?: return null
+            if (authenticated && !durable.mode.isRemote) return null
+            if (accountId != null && (durable.accountId != accountId || durable.boundaryEpoch != epoch)) return null
+            val live = accountRepository.sessionState.value.activeBindingOrNull()
+            if (live == null) {
+                val restored = accountRepository.restoreForBoundary(durable) ?: return null
+                if (restored.activeBindingOrNull()?.asAccountBoundary() != durable) return null
+            } else if (!durable.matches(live)) return null
+            durable
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            return null
+        }
 
         return mutationGate.withExclusive {
-            val boundary = validateRestoredBoundary(
-                restored = restored,
-                expectedAccountId = expectedAccountId,
-                expectedBoundaryEpoch = expectedBoundaryEpoch,
-            ) ?: return@withExclusive null
-            block(boundary)
+            val current = validateForegroundBoundary(expected) ?: return@withExclusive null
+            block(current)
         }
     }
 
-    private suspend fun validateForegroundBoundary(
-        expected: AccountBoundary,
-    ): AccountBoundary? {
-        val liveBinding = accountRepository.sessionState.value.activeBindingOrNull() ?: return null
-        if (liveBinding.asAccountBoundary() != expected || !liveBinding.isValidActiveBinding()) return null
-
-        val current = try {
-            accountBoundaryGuard.activeBoundary()
-        } catch (error: CancellationException) {
-            throw error
-        } catch (error: Exception) {
-            log.w(error) { "Unable to validate foreground account boundary" }
-            return null
-        } ?: return null
-        if (current.accountId != expected.accountId ||
-            current.boundaryEpoch != expected.boundaryEpoch ||
-            current != liveBinding.asAccountBoundary()
-        ) {
-            return null
+    private suspend fun validateForegroundBoundary(expected: AccountBoundary): AccountBoundary? {
+        if (captureForegroundBoundary() != expected) return null
+        return try {
+            accountBoundaryGuard.activeBoundary()?.takeIf { it == expected }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            null
         }
-        return current
-    }
-
-    private suspend fun restoreActiveCache(): AccountSessionState? {
-        val live = accountRepository.sessionState.value
-        if (live.activeBindingOrNull()?.isValidActiveBinding() == true) {
-            log.d { "Reusing the live active-cache session for background account-bound work" }
-            return live
-        }
-        log.d { "Restoring the active-cache session for background account-bound work" }
-        val restored = try {
-            accountRepository.restoreSession()
-        } catch (error: CancellationException) {
-            throw error
-        } catch (error: Exception) {
-            log.w(error) { "Unable to restore active cache session for background account-bound work" }
-            return null
-        }
-        return restored.takeIf { it.activeBindingOrNull()?.isValidActiveBinding() == true }
-    }
-
-    private suspend fun validateRestoredBoundary(
-        restored: AccountSessionState,
-        expectedAccountId: String? = null,
-        expectedBoundaryEpoch: Long? = null,
-    ): AccountBoundary? {
-        val restoredBoundary = restored.activeBindingOrNull()?.asAccountBoundary() ?: return null
-        val liveBoundary = accountRepository.sessionState.value.activeBindingOrNull()?.asAccountBoundary()
-            ?: return null
-        if (liveBoundary != restoredBoundary) return null
-
-        val currentBoundary = try {
-            accountBoundaryGuard.activeBoundary()
-        } catch (error: CancellationException) {
-            throw error
-        } catch (error: Exception) {
-            log.w(error) { "Unable to validate restored account boundary" }
-            return null
-        }
-        if (currentBoundary != restoredBoundary) return null
-        if (expectedAccountId != null &&
-            (currentBoundary.accountId != expectedAccountId ||
-                currentBoundary.boundaryEpoch != expectedBoundaryEpoch)
-        ) return null
-        return currentBoundary
-    }
-
-    private fun expectedBoundaryIsWellFormed(
-        expectedAccountId: String?,
-        expectedBoundaryEpoch: Long?,
-    ): Boolean {
-        if ((expectedAccountId == null) != (expectedBoundaryEpoch == null)) return false
-        if (expectedAccountId == null) return true
-        return expectedAccountId.isNotBlank() && expectedBoundaryEpoch?.let { it > 0L } == true
     }
 }
 

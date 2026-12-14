@@ -1,5 +1,6 @@
 package com.udnahc.opentasks
 
+import com.udnahc.opentasks.data.auth.CacheMode
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertNull
@@ -50,10 +51,11 @@ class WidgetNavigationEventTest {
     @Test
     fun widgetAndNotificationEventsRequireTheCurrentAccountEpoch() {
         val binding = CacheBinding(
-            canonicalEndpoint = "https://tasks.example.com",
-            serverInstanceId = "server",
+            canonicalEndpoint = "test-project",
+            serverInstanceId = "test-project",
             accountId = "account-a",
-            capabilityVersion = 2,
+            capabilityVersion = 1,
+            mode = CacheMode.FIREBASE,
             boundaryEpoch = 7,
         )
 

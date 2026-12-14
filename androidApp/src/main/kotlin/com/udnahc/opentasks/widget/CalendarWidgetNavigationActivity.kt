@@ -4,6 +4,8 @@ import android.appwidget.AppWidgetManager
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.lifecycle.lifecycleScope
+import com.udnahc.opentasks.EXTRA_ACCOUNT_ID
+import com.udnahc.opentasks.EXTRA_BOUNDARY_EPOCH
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -22,7 +24,11 @@ class CalendarWidgetNavigationActivity : ComponentActivity() {
         )
         val delta = intent.getIntExtra("delta", 0)
 
-        if (appWidgetId == AppWidgetManager.INVALID_APPWIDGET_ID || delta == 0) {
+        val origin = WidgetBoundaryMarker.filterOrigin(
+            intent.getStringExtra(EXTRA_ACCOUNT_ID),
+            intent.getLongExtra(EXTRA_BOUNDARY_EPOCH, 0L),
+        )
+        if (origin == null || appWidgetId == AppWidgetManager.INVALID_APPWIDGET_ID || delta !in listOf(-1, 1)) {
             finish()
             return
         }
@@ -30,7 +36,7 @@ class CalendarWidgetNavigationActivity : ComponentActivity() {
         log.d { "Navigating month: widget=$appWidgetId, delta=$delta" }
 
         lifecycleScope.launch(Dispatchers.IO) {
-            CalendarWidget.navigateMonth(this@CalendarWidgetNavigationActivity, appWidgetId, delta)
+            CalendarWidget.navigateMonth(this@CalendarWidgetNavigationActivity, appWidgetId, delta, origin)
             withContext(Dispatchers.Main) { finish() }
         }
     }

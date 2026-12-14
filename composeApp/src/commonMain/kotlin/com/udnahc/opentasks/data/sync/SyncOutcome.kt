@@ -6,5 +6,6 @@ sealed interface SyncOutcome {
     data object Syncing : SyncOutcome
     data object Success : SyncOutcome
     data object Failed : SyncOutcome
+    data object TooLarge : SyncOutcome
     data object ReauthenticationRequired : SyncOutcome
 }

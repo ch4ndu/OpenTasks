@@ -47,14 +47,15 @@ class TaskCompletionHandler(
         recurrenceType: RecurrenceType,
         occurrenceDeadlineLocalMillis: Long?,
     ) {
-        if (status != TaskStatus.DONE && recurrenceType != RecurrenceType.NONE && occurrenceDeadlineLocalMillis != null) {
+        val markDone = status != TaskStatus.DONE
+        if (markDone && recurrenceType != RecurrenceType.NONE && occurrenceDeadlineLocalMillis != null) {
             requestSeriesChoice(taskId, occurrenceDeadlineLocalMillis)
         } else {
             launchMutation(
                 onBoundaryRejected = onMutationBoundaryRejected,
                 onFailure = onMutationFailure,
                 action = {
-                    val result = toggleTaskCompleteAction(taskId).value
+                    val result = toggleTaskCompleteAction(taskId, completed = markDone).value
                     handleResult(taskId, result)
                 },
             )
@@ -83,6 +84,7 @@ class TaskCompletionHandler(
             try {
                 val result = toggleTaskCompleteAction(
                     pending.taskId,
+                    completed = true,
                     occurrenceDeadlineLocalMillis = pending.expectedOccurrence,
                 ).value
                 handleResult(pending.taskId, result, completedChoice = pending)
@@ -108,6 +110,7 @@ class TaskCompletionHandler(
             try {
                 val result = toggleTaskCompleteAction(
                     pending.taskId,
+                    completed = true,
                     completeSeries = true,
                     occurrenceDeadlineLocalMillis = pending.expectedOccurrence,
                 ).value
@@ -129,7 +132,7 @@ class TaskCompletionHandler(
         completedChoice: TaskCompletionChoice? = null,
     ) {
         when (result) {
-            is TaskWriteResult.Updated -> {
+            is TaskWriteResult.Updated, TaskWriteResult.NoOp -> {
                 if (completedChoice != null) {
                     _taskPendingSeriesChoice.compareAndSet(completedChoice, null)
                 }
@@ -137,8 +140,8 @@ class TaskCompletionHandler(
             is TaskWriteResult.CompletionChoiceRequired -> {
                 requestSeriesChoice(taskId, result.expectedOccurrence)
             }
+            TaskWriteResult.DraftRetained,
             TaskWriteResult.Missing,
-            TaskWriteResult.NoOp,
             TaskWriteResult.StaleOccurrence,
             -> {
                 if (completedChoice != null) _taskPendingSeriesChoice.compareAndSet(completedChoice, null)

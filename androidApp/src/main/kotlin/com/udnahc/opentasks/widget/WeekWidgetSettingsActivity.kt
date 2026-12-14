@@ -10,6 +10,7 @@ import androidx.activity.enableEdgeToEdge
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.darkColorScheme
 import androidx.lifecycle.lifecycleScope
+import com.udnahc.opentasks.data.auth.AccountBoundary
 import com.udnahc.opentasks.data.auth.WidgetAccountGate
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -50,19 +51,20 @@ class WeekWidgetSettingsActivity : ComponentActivity(), KoinComponent {
         }
 
         lifecycleScope.launch(Dispatchers.IO) {
-            val initialPrefs = widgetAccountGate.withActiveCacheBoundary {
-                CalendarWidgetPreferences.load(this@WeekWidgetSettingsActivity, appWidgetId)
+            val initial = widgetAccountGate.withActiveCacheBoundary { boundary ->
+                boundary to CalendarWidgetPreferences.load(this@WeekWidgetSettingsActivity, appWidgetId)
             }
             withContext(Dispatchers.Main) {
-                if (initialPrefs == null) {
+                if (initial == null) {
                     finish()
                     return@withContext
                 }
+                val (openingBoundary, initialPrefs) = initial
                 setContent {
                     MaterialTheme(colorScheme = darkColorScheme()) {
                         CalendarWidgetSettingsContent(
                             initialPreferences = initialPrefs,
-                            onSave = { prefs -> saveAndFinish(prefs, appWidgetId) },
+                            onSave = { prefs -> saveAndFinish(prefs, appWidgetId, openingBoundary) },
                             onCancel = { finish() },
                             title = stringResource(Res.string.week_widget_title),
                             previewContent = { theme, fontSize ->
@@ -75,9 +77,10 @@ class WeekWidgetSettingsActivity : ComponentActivity(), KoinComponent {
         }
     }
 
-    private fun saveAndFinish(prefs: CalendarWidgetPreferences, appWidgetId: Int) {
+    private fun saveAndFinish(prefs: CalendarWidgetPreferences, appWidgetId: Int, expected: AccountBoundary) {
         lifecycleScope.launch(Dispatchers.IO) {
-            val saved = widgetAccountGate.withActiveCacheBoundary { boundary ->
+            val saved = widgetAccountGate.withActiveCacheBoundary(expected.accountId, expected.boundaryEpoch) { boundary ->
+                if (boundary != expected) return@withActiveCacheBoundary null
                 CalendarWidgetPreferences.save(this@WeekWidgetSettingsActivity, prefs)
                 WeekWidget.refreshWidgetWithinBoundary(this@WeekWidgetSettingsActivity, appWidgetId, boundary)
             }

@@ -40,6 +40,10 @@ class TaskNotificationSheetDecisionTest {
     @Test
     fun nonUpdatedResultsKeepTheirApprovedSheetDecisions() {
         assertEquals(
+            TaskNotificationSheetDecision(close = false),
+            taskNotificationSheetDecision(CommittedMutation(TaskWriteResult.DraftRetained)),
+        )
+        assertEquals(
             TaskNotificationSheetDecision(
                 close = true,
                 feedback = TaskNotificationSheetFeedback.OBSOLETE,

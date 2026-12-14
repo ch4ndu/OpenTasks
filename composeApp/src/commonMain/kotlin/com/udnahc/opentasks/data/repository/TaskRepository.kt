@@ -3,6 +3,7 @@ package com.udnahc.opentasks.data.repository
 import com.udnahc.opentasks.data.model.TaskCompletion
 import com.udnahc.opentasks.data.model.Task
 import com.udnahc.opentasks.data.model.TaskEditorSnapshot
+import com.udnahc.opentasks.data.model.TaskFormData
 import kotlinx.coroutines.flow.Flow
 
 /** Exact source instants supplied by an importer. Omitted fields retain their normalized defaults. */
@@ -23,15 +24,19 @@ interface TaskRepository {
 
     suspend fun insertImported(task: Task, times: ImportedTaskTimes, tagId: String?): CommittedMutation<Long>
 
-    /**
-     * The sole ordinary existing-task write boundary. The transform receives a
-     * current active row with local timestamps and runs in the Room writer transaction.
-     */
+    /** Transform the current active row in civil time inside the Room writer transaction. */
     suspend fun mutateExisting(
         id: String,
         completion: ((Task, Task) -> TaskCompletion?)? = null,
         transform: (Task) -> Task?,
     ): CommittedMutation<TaskMutationResult>
+
+    suspend fun mutateFromEditor(
+        id: String,
+        form: TaskFormData?,
+        completion: ((Task, Task) -> TaskCompletion?)?,
+        transform: (Task) -> Task?,
+    ): CommittedMutation<TaskMutationResult> = mutateExisting(id, completion, transform)
 
     /**
      * Deletes one task and its child relations at the single Room writer boundary.
@@ -55,6 +60,7 @@ interface TaskRepository {
 
 sealed interface TaskMutationResult {
     data object Missing : TaskMutationResult
+    data object DraftRetained : TaskMutationResult
     data class Existing(val previous: Task, val next: Task?) : TaskMutationResult
 }
 

@@ -5,6 +5,7 @@ import androidx.room.useWriterConnection
 import com.udnahc.opentasks.data.database.AppDatabase
 import com.udnahc.opentasks.data.dao.TaskDao
 import com.udnahc.opentasks.data.dao.TaskMutationStorageResult
+import com.udnahc.opentasks.data.extensions.computeNextDeadlineLocal
 import com.udnahc.opentasks.data.extensions.localNow
 import com.udnahc.opentasks.data.extensions.localToUtc
 import com.udnahc.opentasks.data.extensions.utcNow
@@ -12,6 +13,7 @@ import com.udnahc.opentasks.data.extensions.utcToLocal
 import com.udnahc.opentasks.data.extensions.uuid4
 import com.udnahc.opentasks.data.model.RecurrenceType
 import com.udnahc.opentasks.data.model.TaskEditorSnapshot
+import com.udnahc.opentasks.data.model.TaskFormData
 import com.udnahc.opentasks.data.model.StoredTaskRange
 import com.udnahc.opentasks.data.model.TaskTag
 import com.udnahc.opentasks.data.model.TaskStatus
@@ -19,12 +21,21 @@ import com.udnahc.opentasks.data.model.TaskCompletion
 import com.udnahc.opentasks.data.model.Task
 import com.udnahc.opentasks.data.model.ATTACHMENT_OWNER_TASK
 import com.udnahc.opentasks.data.auth.AccountMutationGate
+import com.udnahc.opentasks.data.settings.AccountStateStore
+import com.udnahc.opentasks.data.settings.RoomAccountStateStore
+import com.udnahc.opentasks.data.sync.TaskEditorHold
+import com.udnahc.opentasks.data.sync.TaskSyncJournal
+import com.udnahc.opentasks.data.sync.changed
+import com.udnahc.opentasks.data.sync.recordOwner
+import com.udnahc.opentasks.data.sync.recordTransaction
+import com.udnahc.opentasks.data.sync.records.taskTagLocalId
 import com.udnahc.opentasks.data.sync.SyncTrigger
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.IO
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.withContext
@@ -40,7 +51,9 @@ class TaskRepositoryImpl(
     /** Test-only failure point proving the cross-DAO writer transaction rolls back as one unit. */
     internal val beforeTaskGraphParentTombstone: (() -> Unit)? = null,
     private val mutationGate: AccountMutationGate,
+    private val stateStore: AccountStateStore = RoomAccountStateStore(database),
 ) : TaskRepository {
+    private val journal = TaskSyncJournal(database)
 
     override fun getAllTasks(): Flow<List<Task>> =
         taskDao.getAllTasks()
@@ -57,16 +70,33 @@ class TaskRepositoryImpl(
             .distinctUntilChanged()
             .flowOn(Dispatchers.Default)
 
-    override fun observeTaskForEditor(id: String): Flow<TaskEditorSnapshot?> =
-        taskDao.observeTaskById(id)
-            .map { stored ->
-                stored?.let { task ->
-                    val range = task.deadline?.let { start -> StoredTaskRange(start, task.endDeadline) }
-                    TaskEditorSnapshot(task.withLocalTimestamps(), range)
+    override fun observeTaskForEditor(id: String): Flow<TaskEditorSnapshot?> = flow {
+        var hold: TaskEditorHold? = null
+        var opened = false
+        try {
+            taskDao.observeTaskById(id).collect { stored ->
+                val snapshot = if (stored == null || opened) stored?.editorSnapshot() else {
+                    // Re-read the graph before emitting the opening projection so deletion cannot slip between reads.
+                    database.recordTransaction {
+                        val current = taskDao.getTaskById(id)?.editorSnapshot() ?: return@recordTransaction null
+                        stateStore.recordOwner()?.let { owner ->
+                            hold = journal.editorHold(owner, current)
+                            hold?.acquire()
+                        }
+                        opened = true
+                        current
+                    }
                 }
+                emit(snapshot)
             }
-            .distinctUntilChanged()
-            .flowOn(Dispatchers.Default)
+        } finally {
+            hold?.release()
+        }
+    }.distinctUntilChanged().flowOn(ioDispatcher)
+
+    private fun Task.editorSnapshot() = TaskEditorSnapshot(
+        withLocalTimestamps(), deadline?.let { StoredTaskRange(it, endDeadline) },
+    )
 
     override suspend fun getTaskByExternalId(externalId: String): Task? =
         withContext(ioDispatcher) { taskDao.getTaskByExternalId(externalId)?.withLocalTimestamps() }
@@ -78,11 +108,11 @@ class TaskRepositoryImpl(
 
     private suspend fun insertTask(task: Task, times: ImportedTaskTimes?, tagId: String?): CommittedMutation<Long> =
         mutationGate.withExclusive {
-            log.v { "Inserting task: ${task.id}" }
             val result = withContext(ioDispatcher) {
                 database.useWriterConnection { connection ->
                     connection.immediateTransaction {
-                        val prepared = task.withDefaultTimestamps()
+                        val owner = stateStore.recordOwner()
+                        val prepared = task.withDefaultTimestamps().copy(isSynced = false)
                         if (prepared.sourceNoteId != null) {
                             require(database.noteDao().getNoteById(prepared.sourceNoteId) != null)
                         }
@@ -99,15 +129,17 @@ class TaskRepositoryImpl(
                             database.tagDao().restoreTaskTagPreservingCreatedAt(
                                 TaskTag(taskId = stored.id, tagId = tagId, createdAt = now, updatedAt = now)
                             )
+                            if (owner != null) database.changed(owner, "task_tags", taskTagLocalId(stored.id, tagId))
                         }
-                        if (stored.status == TaskStatus.DONE) {
+                        val event = if (stored.status == TaskStatus.DONE) {
                             val time = stored.completedAt ?: stored.updatedAt
                             insertCompletionUtc(TaskCompletion(
                                 id = uuid4(), taskId = prepared.id,
                                 title = prepared.title, categoryId = prepared.categoryId,
                                 completedAt = time, createdAt = time, updatedAt = time,
                             ))
-                        }
+                        } else null
+                        if (owner != null) journal.edit(owner, null, stored, event)
                         rowId
                     }
                 }
@@ -122,48 +154,79 @@ class TaskRepositoryImpl(
         id: String,
         completion: ((Task, Task) -> TaskCompletion?)?,
         transform: (Task) -> Task?,
+    ): CommittedMutation<TaskMutationResult> = mutateFromEditor(id, null, completion, transform)
+
+    override suspend fun mutateFromEditor(
+        id: String,
+        form: TaskFormData?,
+        completion: ((Task, Task) -> TaskCompletion?)?,
+        transform: (Task) -> Task?,
     ): CommittedMutation<TaskMutationResult> = mutationGate.withExclusive {
         val result = withContext(ioDispatcher) {
             database.useWriterConnection { connection ->
                 connection.immediateTransaction {
-                    val stored = taskDao.getTaskById(id)
+                    val owner = stateStore.recordOwner()
+                    val stored = taskDao.findTaskByIdAnyState(id)
                         ?: return@immediateTransaction TaskMutationStorageResult.Missing
-                    val previous = stored.withLocalTimestamps()
-                    val next = transform(previous)
-                    val nextStored = next?.let { edited ->
-                        edited.copy(
-                            deadline = if (edited.deadline == previous.deadline) stored.deadline
-                                else edited.deadline?.let(::localToUtc),
-                            endDeadline = if (edited.endDeadline == previous.endDeadline) stored.endDeadline
-                                else edited.endDeadline?.let(::localToUtc),
-                            completedAt = if (edited.completedAt == previous.completedAt) stored.completedAt
-                                else edited.completedAt?.let(::localToUtc),
-                            createdAt = stored.createdAt,
-                            pbId = stored.pbId,
-                            updatedAt = maxOf(localToUtc(edited.updatedAt), utcNow(), stored.updatedAt + 1),
-                            isSynced = false,
-                        )
+                    val openingTask = form?.openingTask
+                    if (stored.isDeleted) {
+                        if (owner != null && form != null && openingTask != null && openingTask.id == id &&
+                            journal.deletedEditor(owner, stored, openingTask, form)) {
+                            return@immediateTransaction TaskMutationStorageResult.DraftRetained
+                        }
+                        return@immediateTransaction TaskMutationStorageResult.Missing
                     }
-                    if (next != null && nextStored != null) {
-                        require(next.id == id)
-                        taskDao.update(nextStored)
-                        completion?.invoke(previous, next)?.let { event ->
-                            val occurrenceUtc = event.occurrenceAt?.let { occurrence ->
-                                if (occurrence == previous.deadline && stored.deadline != null) stored.deadline
-                                else localToUtc(occurrence)
-                            }
-                            val identified = if (occurrenceUtc != null && previous.recurrenceType != RecurrenceType.NONE) {
-                                event.copy(id = "${stored.id}:$occurrenceUtc")
-                            } else event
-                            recordCompletion(identified, occurrenceUtc)
+                    val previous = stored.withLocalTimestamps()
+                    val proposed = transform(previous)
+                        ?: return@immediateTransaction TaskMutationStorageResult.Existing(stored, null)
+                    require(proposed.id == id && !proposed.isDeleted)
+                    // Reuse the exact stored instant in a repeated daylight-saving hour.
+                    fun deadlineUtc(local: Long): Long =
+                        if (local == previous.deadline && stored.deadline != null) stored.deadline else localToUtc(local)
+
+                    val requested = completion?.invoke(previous, proposed)
+                    val advancing = requested?.occurrenceAt != null && proposed.status != TaskStatus.DONE &&
+                        proposed.recurrenceType != RecurrenceType.NONE
+                    val event = requested?.let { credit ->
+                        val occurrenceUtc = credit.occurrenceAt?.let(::deadlineUtc)
+                        val identified = if (occurrenceUtc != null && previous.recurrenceType != RecurrenceType.NONE) {
+                            credit.copy(id = "${stored.id}:$occurrenceUtc")
+                        } else credit
+                        val existing = database.taskCompletionDao().findTaskCompletionByIdAnyState(identified.id)
+                        when {
+                            existing == null -> recordCompletion(identified, occurrenceUtc)
+                            // Repair a previously credited current occurrence as a schedule-only advance.
+                            advancing && occurrenceUtc == stored.deadline && existing.taskId == id &&
+                                existing.occurrenceAt == occurrenceUtc -> null
+                            else -> return@immediateTransaction TaskMutationStorageResult.Existing(stored, null)
                         }
                     }
+                    val next = if (advancing) skipCreditedOccurrences(proposed, ::deadlineUtc) else proposed
+                    var nextStored = next.copy(
+                        deadline = next.deadline?.let(::deadlineUtc),
+                        endDeadline = if (next.endDeadline == previous.endDeadline) stored.endDeadline
+                            else next.endDeadline?.let(::localToUtc),
+                        completedAt = if (next.completedAt == previous.completedAt) stored.completedAt
+                            else next.completedAt?.let(::localToUtc),
+                        createdAt = stored.createdAt,
+                        pbId = stored.pbId,
+                        updatedAt = maxOf(localToUtc(next.updatedAt), utcNow(), stored.updatedAt + 1),
+                        isSynced = false,
+                    )
+                    if (owner != null) {
+                        val advanceFrom = if (advancing && event != null) {
+                            form?.deadline?.takeIf { it != previous.deadline }?.let(::localToUtc) ?: event.occurrenceAt
+                        } else null
+                        nextStored = journal.edit(owner, stored, nextStored, event, openingTask, advanceFrom)
+                    }
+                    taskDao.update(nextStored)
                     TaskMutationStorageResult.Existing(stored, nextStored)
                 }
             }
         }
         val mapped = when (result) {
             TaskMutationStorageResult.Missing -> TaskMutationResult.Missing
+            TaskMutationStorageResult.DraftRetained -> TaskMutationResult.DraftRetained
             is TaskMutationStorageResult.Existing -> TaskMutationResult.Existing(
                 previous = result.previous.withLocalTimestamps(),
                 next = result.next?.withLocalTimestamps(),
@@ -183,12 +246,13 @@ class TaskRepositoryImpl(
             database.useWriterConnection { connection ->
                 connection.immediateTransaction {
                     val previous = taskDao.getTaskById(id) ?: return@immediateTransaction TaskGraphDeletionResult.Missing
+                    val owner = stateStore.recordOwner()
                     val tagDao = database.tagDao()
                     val attachmentDao = database.attachmentDao()
                     val taskTags = tagDao.getTaskTagsForTaskAnyState(id)
                     val attachments = attachmentDao.getForOwnerAnyState(ATTACHMENT_OWNER_TASK, id)
                     val neverUploadedFiles = attachments.asSequence()
-                        .filter { !it.isDeleted && it.pbId == null }
+                        .filter { !it.isDeleted && owner == null && !it.isSynced }
                         .map { TaskAttachmentFilePaths(it.localPath, it.thumbnailPath) }
                         .toList()
                     val updatedAtUtc = maxOf(
@@ -198,11 +262,11 @@ class TaskRepositoryImpl(
                         attachments.filterNot { it.isDeleted }.maxOfOrNull { it.updatedAt + 1 } ?: Long.MIN_VALUE,
                     )
 
-                    // Child tombstones are written before the parent in this same transaction.
-                    tagDao.tombstoneActiveTaskTagsForTask(id, updatedAtUtc)
-                    attachmentDao.tombstoneActiveForOwner(ATTACHMENT_OWNER_TASK, id, updatedAtUtc)
+                    val deleted = previous.copy(isDeleted = true, isSynced = false, updatedAt = updatedAtUtc)
+                    if (owner != null) journal.edit(owner, previous, deleted, null)
+                    journal.tombstoneChildren(owner, id, updatedAtUtc)
                     beforeTaskGraphParentTombstone?.invoke()
-                    taskDao.update(previous.copy(isDeleted = true, isSynced = false, updatedAt = updatedAtUtc))
+                    taskDao.update(deleted)
                     TaskGraphDeletionResult.Deleted(
                         task = previous.withLocalTimestamps(),
                         neverUploadedFilePaths = neverUploadedFiles,
@@ -241,21 +305,33 @@ class TaskRepositoryImpl(
             taskDao.getActiveTasksOnce()
         }
 
+    // Look up exact UTC identities after inserting the new credit, but step the schedule in civil time.
+    private suspend fun skipCreditedOccurrences(task: Task, deadlineUtc: (Long) -> Long): Task {
+        val first = task.deadline ?: return task
+        var candidate = first
+        val history = database.taskCompletionDao()
+        while (history.findTaskCompletionByIdAnyState("${task.id}:${deadlineUtc(candidate)}") != null) {
+            val next = computeNextDeadlineLocal(
+                candidate, task.recurrenceType.name, task.recurrenceInterval, task.recurrenceAnchorDay,
+            )
+            check(next > candidate)
+            candidate = next
+        }
+        if (candidate == first) return task
+        return task.copy(deadline = candidate, endDeadline = task.endDeadline?.let { candidate + (it - first) })
+    }
+
     /** Called only inside the task writer transaction. */
-    private suspend fun recordCompletion(event: TaskCompletion, occurrenceUtc: Long? = null) {
+    private suspend fun recordCompletion(event: TaskCompletion, occurrenceUtc: Long? = null): TaskCompletion =
         insertCompletionUtc(event.copy(
             completedAt = localToUtc(event.completedAt), occurrenceAt = occurrenceUtc,
             createdAt = localToUtc(event.createdAt), updatedAt = localToUtc(event.updatedAt),
         ))
-    }
 
-    private suspend fun insertCompletionUtc(event: TaskCompletion) {
-        // A recurring occurrence can only contribute one entry, even after a repeated notification.
-        if (database.taskCompletionDao().findTaskCompletionByIdAnyState(event.id) == null) {
-            database.taskCompletionDao().insert(event.copy(
-                categoryName = database.categoryDao().getCategoryById(event.categoryId)?.name.orEmpty(),
-            ))
-        }
+    private suspend fun insertCompletionUtc(event: TaskCompletion): TaskCompletion {
+        val snapshot = event.copy(categoryName = database.categoryDao().getCategoryById(event.categoryId)?.name.orEmpty())
+        database.taskCompletionDao().insert(snapshot)
+        return snapshot
     }
 
     /** Fills in 0L timestamps with current local time before insert. */
@@ -273,25 +349,23 @@ class TaskRepositoryImpl(
     } catch (error: kotlinx.coroutines.CancellationException) {
         throw error
     } catch (error: Exception) {
-        log.w(error) { "Task write committed, but sync scheduling failed" }
+        log.w { "Task write committed, but sync scheduling failed" }
         error
     }
-
-    /** Converts UTC timestamps from the database to local time for presentation. */
-    private fun Task.withLocalTimestamps() = copy(
-        deadline = deadline?.let { utcToLocal(it) },
-        endDeadline = endDeadline?.let { utcToLocal(it) },
-        completedAt = completedAt?.let { utcToLocal(it) },
-        createdAt = utcToLocal(createdAt),
-        updatedAt = utcToLocal(updatedAt)
-    )
-
-    /** Converts local-shifted timestamps to UTC for database storage. */
-    private fun Task.withUtcTimestamps() = copy(
-        deadline = deadline?.let { localToUtc(it) },
-        endDeadline = endDeadline?.let { localToUtc(it) },
-        completedAt = completedAt?.let { localToUtc(it) },
-        createdAt = localToUtc(createdAt),
-        updatedAt = localToUtc(updatedAt),
-    )
 }
+
+internal fun Task.withLocalTimestamps() = copy(
+    deadline = deadline?.let(::utcToLocal),
+    endDeadline = endDeadline?.let(::utcToLocal),
+    completedAt = completedAt?.let(::utcToLocal),
+    createdAt = utcToLocal(createdAt),
+    updatedAt = utcToLocal(updatedAt),
+)
+
+internal fun Task.withUtcTimestamps() = copy(
+    deadline = deadline?.let(::localToUtc),
+    endDeadline = endDeadline?.let(::localToUtc),
+    completedAt = completedAt?.let(::localToUtc),
+    createdAt = localToUtc(createdAt),
+    updatedAt = localToUtc(updatedAt),
+)

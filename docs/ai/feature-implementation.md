@@ -21,7 +21,7 @@ For a new persisted entity or schema change:
 - Repository writes convert local to UTC with `withUtcTimestamps()`.
 - Repository inserts fill zero timestamps with `localNow()` via default timestamp handling.
 - Repository deletes are soft deletes, setting `isDeleted = true` and `isSynced = false`.
-- Add sync adapter and record in `data/sync/` if the entity syncs to PocketBase.
+- Add sync adapter and record in `data/sync/` for a synced entity. Cover both providers, the Firebase rules and the PocketBase hook schema.
 - Update `AppDatabase.kt` entities, DAO accessors, and version with explicit migrations.
 - Register repositories and sync adapters in `di/AppModule.kt`.
 

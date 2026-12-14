@@ -81,7 +81,8 @@ class WeekNavPrevCallback : ActionCallback {
         parameters: ActionParameters
     ) {
         val appWidgetId = GlanceAppWidgetManager(context).getAppWidgetId(glanceId)
-        WeekWidget.navigateWeek(context, appWidgetId, -1)
+        val origin = WidgetBoundaryMarker.actionOrigin(parameters) ?: return
+        WeekWidget.navigateWeek(context, appWidgetId, -1, origin)
     }
 }
 
@@ -92,7 +93,8 @@ class WeekNavNextCallback : ActionCallback {
         parameters: ActionParameters
     ) {
         val appWidgetId = GlanceAppWidgetManager(context).getAppWidgetId(glanceId)
-        WeekWidget.navigateWeek(context, appWidgetId, 1)
+        val origin = WidgetBoundaryMarker.actionOrigin(parameters) ?: return
+        WeekWidget.navigateWeek(context, appWidgetId, 1, origin)
     }
 }
 
@@ -158,7 +160,7 @@ fun WeekWidgetContent(
                     style = TextStyle(color = textColor, fontSize = 16.sp),
                     modifier = GlanceModifier
                         .padding(horizontal = 8.dp)
-                        .clickable(actionRunCallback<WeekNavPrevCallback>()),
+                        .clickable(actionRunCallback<WeekNavPrevCallback>(WidgetBoundaryMarker.actionParameters(accountId, boundaryEpoch))),
                 )
                 Text(
                     text = weekLabel,
@@ -173,7 +175,7 @@ fun WeekWidgetContent(
                     style = TextStyle(color = textColor, fontSize = 16.sp),
                     modifier = GlanceModifier
                         .padding(horizontal = 8.dp)
-                        .clickable(actionRunCallback<WeekNavNextCallback>()),
+                        .clickable(actionRunCallback<WeekNavNextCallback>(WidgetBoundaryMarker.actionParameters(accountId, boundaryEpoch))),
                 )
             }
 
@@ -190,7 +192,7 @@ fun WeekWidgetContent(
                 ),
                 modifier = GlanceModifier
                     .padding(horizontal = 4.dp)
-                    .clickable(actionRunCallback<WeekRefreshCallback>()),
+                    .clickable(actionRunCallback<WeekRefreshCallback>(WidgetBoundaryMarker.actionParameters(accountId, boundaryEpoch))),
             )
             Text(
                 text = "\u2699",

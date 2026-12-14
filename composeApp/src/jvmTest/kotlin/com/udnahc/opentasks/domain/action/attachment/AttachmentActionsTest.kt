@@ -18,6 +18,18 @@ import kotlin.test.assertTrue
 class AttachmentActionsTest {
 
     @Test
+    fun localOnlyAddKeepsBothFilesAndDoesNotRequireACloudIdentity() = runTest {
+        val repository = FakeAttachmentRepository()
+        val storage = FakeAttachmentFileStorage()
+        val action = AddTaskImageAction(repository, storage, MutexAccountMutationGate())
+        val saved = action("task", PickedImage("local.jpg", ByteArray(AttachmentFilePolicy.MAX_UPLOAD_BYTES.toInt())))
+        assertEquals(saved, repository.inserted.single())
+        assertEquals(AttachmentSyncState.LOCAL_ONLY, saved.syncState)
+        assertFalse(saved.isSynced)
+        assertTrue(storage.exists(saved.localPath) && storage.exists(saved.thumbnailPath))
+    }
+
+    @Test
     fun addTaskImageDeletesStoredFilesWhenValidationFails() = runTest {
         val repository = FakeAttachmentRepository()
         val storage = FakeAttachmentFileStorage()
@@ -75,7 +87,7 @@ class AttachmentActionsTest {
             id = "synced-image",
             localPath = "/tmp/synced-image.jpg",
             thumbnailPath = "/tmp/synced-image-thumb.jpg",
-            pbId = "pb-synced-image",
+            remoteFileName = "version-1",
             syncState = AttachmentSyncState.SYNCED,
             isSynced = true,
         )

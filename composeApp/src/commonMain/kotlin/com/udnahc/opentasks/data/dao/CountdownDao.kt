@@ -6,9 +6,7 @@ import androidx.room.Insert
 import androidx.room.Query
 import androidx.room.Update
 import androidx.room.Upsert
-import androidx.room.Transaction
 import com.udnahc.opentasks.data.model.Countdown
-import com.udnahc.opentasks.data.sync.RemoteMergeResult
 import kotlinx.coroutines.flow.Flow
 
 @Dao
@@ -26,13 +24,6 @@ interface CountdownDao {
     @Upsert
     suspend fun upsert(countdown: Countdown)
 
-    @Transaction
-    suspend fun mergeRemoteIfNewer(remote: Countdown): RemoteMergeResult {
-        val local = findCountdownByIdAnyState(remote.id)
-        if (local != null && local.updatedAt >= remote.updatedAt) return RemoteMergeResult.KeptLocal
-        upsert(remote)
-        return RemoteMergeResult.Applied
-    }
 
     @Query("SELECT * FROM countdowns WHERE isDeleted = 0 ORDER BY targetDate ASC")
     fun getAllCountdowns(): Flow<List<Countdown>>
@@ -69,15 +60,6 @@ interface CountdownDao {
 
     @Query("UPDATE countdowns SET isSynced = 0 WHERE id = :id")
     suspend fun markUnsynced(id: String)
-
-    @Query("UPDATE countdowns SET pbId = :pbId WHERE id = :id")
-    suspend fun updatePbId(
-        id: String,
-        pbId: String
-    )
-
-    @Query("UPDATE countdowns SET pbId = NULL, isSynced = 0")
-    suspend fun resetSyncMetadataForServerSeed()
 
     @Query("SELECT * FROM countdowns")
     suspend fun getAllCountdownsOnce(): List<Countdown>

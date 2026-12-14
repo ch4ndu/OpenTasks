@@ -151,13 +151,19 @@ class WeekWidget : GlanceAppWidget() {
             }
         }
 
-        suspend fun navigateWeek(context: Context, appWidgetId: Int, delta: Int) {
+        internal suspend fun navigateWeek(
+            context: Context,
+            appWidgetId: Int,
+            delta: Int,
+            origin: WidgetBoundaryMarker.Value,
+        ) {
             try {
-                val navigated = widgetAccountGate.withActiveCacheBoundary {
+                val navigated = widgetAccountGate.withActiveCacheBoundary(origin.accountId, origin.boundaryEpoch) { boundary ->
                     val manager = GlanceAppWidgetManager(context)
                     val glanceId = manager.getGlanceIds(WeekWidget::class.java)
                         .firstOrNull { manager.getAppWidgetId(it) == appWidgetId } ?: return@withActiveCacheBoundary
                     updateAppWidgetState(context, PreferencesGlanceStateDefinition, glanceId) { prefs ->
+                        if (!WidgetBoundaryMarker.matches(prefs, boundary)) return@updateAppWidgetState prefs
                         val currentOffset = prefs[WEEK_OFFSET_KEY] ?: 0
                         prefs.toMutablePreferences().apply {
                             this[WEEK_OFFSET_KEY] = currentOffset + delta
@@ -204,7 +210,7 @@ class WeekWidget : GlanceAppWidget() {
                 } else {
                     try {
                         val provider = WidgetDataProvider()
-                        provider.withActiveCacheBoundary { boundary ->
+                        provider.withActiveCacheBoundary(marker) { boundary ->
                             val prefs = CalendarWidgetPreferences.load(context, appWidgetId)
                             val today = todayLocal()
                             val todayLocalMillis = startOfDayLocalMillis(today.year, today.monthNumber, today.dayOfMonth)

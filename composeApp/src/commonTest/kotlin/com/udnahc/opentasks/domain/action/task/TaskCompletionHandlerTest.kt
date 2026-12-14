@@ -15,6 +15,57 @@ import kotlin.test.assertFailsWith
 
 class TaskCompletionHandlerTest {
     @Test
+    fun queuedCheckboxClickAcceptsAnAlreadySatisfiedRequestWithoutWritingOrReportingFailure() = runTest {
+        for ((displayedStatus, currentStatus) in listOf(
+            TaskStatus.TODO to TaskStatus.DONE,
+            TaskStatus.DONE to TaskStatus.IN_PROGRESS,
+        )) {
+            val displayed = testTask(status = displayedStatus)
+            val repository = FakeTaskRepository(listOf(displayed))
+            var pendingAction: (suspend () -> Unit)? = null
+            val handler = TaskCompletionHandler(
+                ToggleTaskCompleteAction(repository, ScheduleTaskRemindersAction(NoOpReminderScheduler, repository)),
+                scope = this,
+                launchMutationDelegate = { _, _, action -> pendingAction = action },
+                onMutationRejected = { error("Already satisfied") },
+            )
+
+            handler.toggleComplete(displayed.id, displayed.status, displayed.recurrenceType, displayed.deadline)
+            val synced = displayed.copy(status = currentStatus, title = "Synced", isSynced = true)
+            repository.replaceTasks(listOf(synced))
+            checkNotNull(pendingAction).invoke()
+
+            assertEquals(synced, repository.tasks.single())
+            assertEquals(0, repository.updated.size)
+            assertEquals(0, repository.getTaskByIdUtcCalls)
+            assertEquals(null, handler.taskPendingSeriesChoice.value)
+        }
+    }
+
+    @Test
+    fun queuedCompletionRequiresAChoiceIfSyncMadeTheTaskRecurring() = runTest {
+        val displayed = testTask()
+        val repository = FakeTaskRepository(listOf(displayed))
+        var pendingAction: (suspend () -> Unit)? = null
+        val handler = handler(repository, { _, _, action -> pendingAction = action }, this)
+
+        handler.toggleComplete(displayed.id, displayed.status, displayed.recurrenceType, displayed.deadline)
+        val recurring = displayed.copy(recurrenceType = RecurrenceType.DAILY, deadline = 1_000L)
+        repository.replaceTasks(listOf(recurring))
+        checkNotNull(pendingAction).invoke()
+        assertEquals(TaskCompletionChoice(displayed.id, 1_000L), handler.taskPendingSeriesChoice.value)
+
+        pendingAction = null
+        handler.completeSeries()
+        val advanced = recurring.copy(deadline = 2_000L)
+        repository.replaceTasks(listOf(advanced))
+        checkNotNull(pendingAction).invoke()
+        assertEquals(null, handler.taskPendingSeriesChoice.value)
+        assertEquals(advanced, repository.tasks.single())
+        assertEquals(0, repository.updated.size)
+    }
+
+    @Test
     fun rejectedSeriesCompletionKeepsChoiceForRetry() = runTest {
         val launcher: TaskMutationLauncher = { _, onFailure, _ ->
             onFailure(IllegalStateException("boundary changed"))

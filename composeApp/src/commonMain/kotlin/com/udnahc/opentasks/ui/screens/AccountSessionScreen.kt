@@ -14,6 +14,7 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
@@ -34,6 +35,10 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusDirection
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
@@ -42,330 +47,250 @@ import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextAlign
 import com.udnahc.opentasks.data.auth.AccountReauthenticationReason
 import com.udnahc.opentasks.data.auth.AccountSessionState
-import com.udnahc.opentasks.data.auth.AccountTransition
-import com.udnahc.opentasks.data.auth.AccountTransitionPhase
 import com.udnahc.opentasks.data.auth.AuthenticatedAccount
+import com.udnahc.opentasks.data.auth.BackendConfig
+import com.udnahc.opentasks.data.auth.CacheMode
+import com.udnahc.opentasks.data.auth.isValidRemoteBinding
 import com.udnahc.opentasks.ui.theme.OpenTasksTheme
 import com.udnahc.opentasks.ui.theme.isReimagined
 import com.udnahc.opentasks.viewmodel.AccountOperation
 import com.udnahc.opentasks.viewmodel.AccountUiError
 import com.udnahc.opentasks.viewmodel.displayLabel
-import opentasks.composeapp.generated.resources.Res
-import opentasks.composeapp.generated.resources.account_dismiss
-import opentasks.composeapp.generated.resources.account_email
-import opentasks.composeapp.generated.resources.account_endpoint_hint
-import opentasks.composeapp.generated.resources.account_endpoint_read_only
-import opentasks.composeapp.generated.resources.account_hide_password
-import opentasks.composeapp.generated.resources.account_local_description
-import opentasks.composeapp.generated.resources.account_password
-import opentasks.composeapp.generated.resources.account_reauthenticate
-import opentasks.composeapp.generated.resources.account_reauthenticate_description
-import opentasks.composeapp.generated.resources.account_reauthentication_reason_authentication_rejected
-import opentasks.composeapp.generated.resources.account_reauthentication_reason_cache_binding_mismatch
-import opentasks.composeapp.generated.resources.account_reauthentication_reason_cache_binding_missing
-import opentasks.composeapp.generated.resources.account_reauthentication_reason_capability_mismatch
-import opentasks.composeapp.generated.resources.account_reauthentication_reason_legacy_cache
-import opentasks.composeapp.generated.resources.account_reauthentication_reason_persisted_state
-import opentasks.composeapp.generated.resources.account_reauthentication_reason_token_unavailable
-import opentasks.composeapp.generated.resources.account_restore
-import opentasks.composeapp.generated.resources.account_restore_failed
-import opentasks.composeapp.generated.resources.account_restoring
-import opentasks.composeapp.generated.resources.account_retry
-import opentasks.composeapp.generated.resources.account_server_address
-import opentasks.composeapp.generated.resources.account_server_help
-import opentasks.composeapp.generated.resources.account_session_cache_ownership_unproven
-import opentasks.composeapp.generated.resources.account_session_connection_failed
-import opentasks.composeapp.generated.resources.account_session_credentials_rejected
-import opentasks.composeapp.generated.resources.account_session_generic_error
-import opentasks.composeapp.generated.resources.account_session_invalid_input
-import opentasks.composeapp.generated.resources.account_session_local_seed_source_invalid
-import opentasks.composeapp.generated.resources.account_session_replacement_conflict
-import opentasks.composeapp.generated.resources.account_session_server_unsupported
-import opentasks.composeapp.generated.resources.account_session_storage_failed
-import opentasks.composeapp.generated.resources.account_session_transition_blocked
-import opentasks.composeapp.generated.resources.account_session_transition_needs_activation
-import opentasks.composeapp.generated.resources.account_session_transition_prepared
-import opentasks.composeapp.generated.resources.account_session_transitioning
-import opentasks.composeapp.generated.resources.account_show_password
-import opentasks.composeapp.generated.resources.account_sign_in
-import opentasks.composeapp.generated.resources.account_storage_warning
-import opentasks.composeapp.generated.resources.account_welcome_title
-import opentasks.composeapp.generated.resources.ic_visibility
-import opentasks.composeapp.generated.resources.ic_visibility_off
-import opentasks.composeapp.generated.resources.loading
-import opentasks.composeapp.generated.resources.local_clear_files_pending
-import opentasks.composeapp.generated.resources.local_clear_pre_reset
-import opentasks.composeapp.generated.resources.replacement_exact_seed_pending
-import opentasks.composeapp.generated.resources.replacement_preview_changed
-import opentasks.composeapp.generated.resources.replacement_remote_delete_pending
-import opentasks.composeapp.generated.resources.use_without_sync
+import opentasks.composeapp.generated.resources.*
 import org.jetbrains.compose.resources.painterResource
 import org.jetbrains.compose.resources.stringResource
 
 internal enum class AccountSessionEntryMode {
     SIGN_IN,
     REAUTHENTICATE,
+    UPLOAD,
+    SWITCH,
 }
 
 @Composable
 internal fun AccountSessionScreen(
-    mode: AccountSessionEntryMode,
-    account: AuthenticatedAccount?,
-    endpoint: String?,
+    reauthentication: AccountSessionState.ReauthenticationRequired?,
     operation: AccountOperation?,
     error: AccountUiError?,
     storageWarning: String?,
-    reauthenticationReason: AccountReauthenticationReason? = null,
-    allowLocalOnly: Boolean,
-    onSignIn: (endpoint: String, email: String, password: String) -> Unit,
-    onReauthenticate: (email: String, password: String) -> Unit,
+    loadConfig: suspend () -> BackendConfig?,
+    testBackend: suspend (String) -> BackendConfig.PocketBase,
+    onSubmit: (BackendConfig, String, String) -> Unit,
     onUseWithoutSync: () -> Unit,
+    onRetry: () -> Unit,
     onClearError: () -> Unit,
 ) {
-    var endpointInput by rememberSaveable(mode) { mutableStateOf(endpoint.orEmpty()) }
-    var emailInput by rememberSaveable(mode, account?.accountId) {
-        mutableStateOf(account?.email.orEmpty())
-    }
-    // Password deliberately is not saveable and never enters ViewModel state.
-    var passwordInput by remember(mode) { mutableStateOf("") }
+    val pin = reauthentication?.binding?.takeIf { it.isValidRemoteBinding() }
     val isBusy = operation != null
-
-    androidx.compose.runtime.LaunchedEffect(mode, endpoint) {
-        if (endpointInput.isBlank() && !endpoint.isNullOrBlank()) {
-            endpointInput = endpoint
-        }
-    }
-
-    fun submit() {
-        val result = submitAccountSession(
-            mode = mode,
-            endpointInput = endpointInput,
-            emailInput = emailInput,
-            passwordInput = passwordInput,
-            isBusy = isBusy,
-        )
-        passwordInput = result.passwordInput
-        val submission = result.submission ?: return
-        if (submission.mode == AccountSessionEntryMode.SIGN_IN) {
-            onSignIn(submission.endpoint, submission.email, submission.password)
-        } else {
-            onReauthenticate(submission.email, submission.password)
-        }
-    }
-
-    AccountWelcomeLayout(showWelcome = mode == AccountSessionEntryMode.SIGN_IN) {
-        AccountSessionForm(
-            modifier = Modifier.fillMaxWidth(),
-            mode = mode,
-            account = account,
-            endpointInput = endpointInput,
-            emailInput = emailInput,
-            passwordInput = passwordInput,
+    var connecting by rememberSaveable(reauthentication) { mutableStateOf(false) }
+    if (connecting && (reauthentication == null || pin != null)) {
+        BackendSetup(
+            reauthentication = reauthentication,
             isBusy = isBusy,
             error = error,
             storageWarning = storageWarning,
-            reauthenticationReason = reauthenticationReason,
-            allowLocalOnly = allowLocalOnly,
-            onEndpointChanged = { endpointInput = it },
-            onEmailChanged = { emailInput = it },
-            onPasswordChanged = { passwordInput = it },
-            onSubmit = ::submit,
-            onUseWithoutSync = onUseWithoutSync,
+            loadConfig = loadConfig,
+            testBackend = testBackend,
+            onSubmit = onSubmit,
             onClearError = onClearError,
+            onCancel = { connecting = false },
         )
+        return
+    }
+
+    val dimens = OpenTasksTheme.dimens
+    val button = Modifier.fillMaxWidth().heightIn(min = dimens.minimumInteractiveTargetSize)
+    fun connect() {
+        onClearError()
+        connecting = true
+    }
+
+    AccountWelcomeLayout(showWelcome = reauthentication == null) {
+        Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(dimens.spacerXLarge)) {
+            if (reauthentication == null) {
+                if (accountSessionLayoutFor(OpenTasksTheme.windowSizeCategory) == AccountSessionLayout.LARGER) {
+                    Text(stringResource(Res.string.account_welcome_title), style = MaterialTheme.typography.headlineSmall)
+                }
+                Button(onClick = onUseWithoutSync, enabled = !isBusy, modifier = button) {
+                    Text(stringResource(if (isBusy) Res.string.loading else Res.string.get_started))
+                }
+                Text(
+                    text = stringResource(Res.string.account_local_description),
+                    modifier = Modifier.fillMaxWidth(),
+                    textAlign = TextAlign.Center,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+                OutlinedButton(onClick = ::connect, enabled = !isBusy, modifier = button) {
+                    Text(stringResource(Res.string.connect_backend))
+                }
+            } else {
+                Text(stringResource(Res.string.account_reauthenticate), style = MaterialTheme.typography.headlineSmall)
+                Text(reauthenticationReasonText(reauthentication.reason))
+                if (pin != null) {
+                    BackendDestination(pin.mode, pin.canonicalEndpoint)
+                    Text(stringResource(Res.string.backend_repair_help))
+                    Button(onClick = ::connect, enabled = !isBusy, modifier = button) {
+                        Text(stringResource(Res.string.backend_review_settings))
+                    }
+                } else {
+                    Text(stringResource(Res.string.backend_missing_binding))
+                }
+                TextButton(onClick = onRetry, enabled = !isBusy, modifier = button) {
+                    Text(stringResource(if (isBusy) Res.string.loading else Res.string.account_retry))
+                }
+            }
+            if (error != null) AccountErrorMessage(error, onClearError)
+        }
     }
 }
 
 @Composable
-private fun AccountSessionForm(
-    modifier: Modifier,
+internal fun AccountCredentials(
     mode: AccountSessionEntryMode,
+    provider: CacheMode,
+    destination: String,
     account: AuthenticatedAccount?,
-    endpointInput: String,
-    emailInput: String,
-    passwordInput: String,
     isBusy: Boolean,
     error: AccountUiError?,
     storageWarning: String?,
-    reauthenticationReason: AccountReauthenticationReason?,
-    allowLocalOnly: Boolean,
-    onEndpointChanged: (String) -> Unit,
-    onEmailChanged: (String) -> Unit,
-    onPasswordChanged: (String) -> Unit,
-    onSubmit: () -> Unit,
-    onUseWithoutSync: () -> Unit,
+    onSubmit: (String, String) -> Unit,
     onClearError: () -> Unit,
+    onBack: (() -> Unit)?,
+    onCancel: () -> Unit,
 ) {
     val dimens = OpenTasksTheme.dimens
     val focusManager = androidx.compose.ui.platform.LocalFocusManager.current
-    var passwordVisible by remember(mode) { mutableStateOf(false) }
-    val title = when (mode) {
-        AccountSessionEntryMode.SIGN_IN -> stringResource(Res.string.account_welcome_title)
-        AccountSessionEntryMode.REAUTHENTICATE -> stringResource(Res.string.account_reauthenticate)
+    var emailInput by rememberSaveable(mode, provider, destination, account?.accountId) {
+        mutableStateOf(account?.email.orEmpty())
     }
+    // Keep credentials above the responsive branches. Never save a password.
+    var passwordInput by remember(mode, provider, destination, account?.accountId) { mutableStateOf("") }
+    var passwordVisible by remember(mode, provider, destination, account?.accountId) { mutableStateOf(false) }
+
+    fun submit() {
+        val result = submitAccountSession(mode, destination, emailInput, passwordInput, isBusy)
+        passwordInput = result.passwordInput
+        val submission = result.submission ?: return
+        passwordVisible = false
+        onSubmit(submission.email, submission.password)
+    }
+
     val submitLabel = when (mode) {
-        AccountSessionEntryMode.SIGN_IN -> stringResource(Res.string.account_sign_in)
-        AccountSessionEntryMode.REAUTHENTICATE -> stringResource(Res.string.account_reauthenticate)
+        AccountSessionEntryMode.REAUTHENTICATE -> Res.string.account_reauthenticate
+        AccountSessionEntryMode.SWITCH -> Res.string.account_switch
+        else -> Res.string.account_sign_in
     }
-
-    Column(
-        modifier = modifier,
-        verticalArrangement = Arrangement.spacedBy(dimens.spacerXLarge),
-    ) {
-        if (mode == AccountSessionEntryMode.REAUTHENTICATE ||
-            accountSessionLayoutFor(OpenTasksTheme.windowSizeCategory) == AccountSessionLayout.LARGER
-        ) {
+    AccountWelcomeLayout(showWelcome = mode == AccountSessionEntryMode.SIGN_IN) {
+        Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(dimens.spacerLarge)) {
+            BackendDestination(provider, destination)
             Text(
-                text = title,
-                style = MaterialTheme.typography.headlineSmall,
-                fontWeight = FontWeight.Medium,
-                color = MaterialTheme.colorScheme.onSurface,
-            )
-        }
-        if (mode == AccountSessionEntryMode.REAUTHENTICATE) {
-            Text(
-                text = stringResource(Res.string.account_reauthenticate_description, account?.displayLabel().orEmpty()),
+                when (mode) {
+                    AccountSessionEntryMode.SIGN_IN -> stringResource(Res.string.account_sign_in_description)
+                    AccountSessionEntryMode.REAUTHENTICATE -> if (account == null) {
+                        stringResource(Res.string.backend_repair_help)
+                    } else {
+                        stringResource(Res.string.account_reauthenticate_description, account.displayLabel())
+                    }
+                    AccountSessionEntryMode.UPLOAD -> stringResource(Res.string.firebase_check_account)
+                    AccountSessionEntryMode.SWITCH -> stringResource(Res.string.account_switch_description)
+                },
                 style = MaterialTheme.typography.bodyMedium,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
-        }
-
-        if (mode == AccountSessionEntryMode.SIGN_IN && allowLocalOnly) {
             OutlinedTextField(
-                value = endpointInput,
-                onValueChange = onEndpointChanged,
-                label = { Text(stringResource(Res.string.account_server_address)) },
-                placeholder = { Text(stringResource(Res.string.account_endpoint_hint)) },
-                supportingText = { Text(stringResource(Res.string.account_server_help)) },
+                value = emailInput,
+                onValueChange = { emailInput = it },
+                label = { Text(stringResource(Res.string.account_email)) },
                 singleLine = true,
                 enabled = !isBusy,
-                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri, imeAction = ImeAction.Next),
+                keyboardOptions = KeyboardOptions(
+                    keyboardType = KeyboardType.Email,
+                    imeAction = ImeAction.Next,
+                ),
                 keyboardActions = KeyboardActions(onNext = { focusManager.moveFocus(FocusDirection.Next) }),
                 modifier = Modifier.fillMaxWidth(),
                 colors = accountTextFieldColors(filled = true),
                 shape = RoundedCornerShape(dimens.cornerXLarge),
             )
-        } else if (endpointInput.isNotBlank()) {
             OutlinedTextField(
-                value = endpointInput,
-                onValueChange = {},
-                label = { Text(stringResource(Res.string.account_server_address)) },
-                supportingText = { Text(stringResource(Res.string.account_endpoint_read_only)) },
+                value = passwordInput,
+                onValueChange = { passwordInput = it },
+                label = { Text(stringResource(Res.string.account_password)) },
                 singleLine = true,
-                enabled = false,
+                enabled = !isBusy,
+                visualTransformation = if (passwordVisible) VisualTransformation.None else PasswordVisualTransformation(),
+                trailingIcon = {
+                    IconButton(onClick = { passwordVisible = !passwordVisible }, enabled = !isBusy) {
+                        Icon(
+                            painterResource(if (passwordVisible) Res.drawable.ic_visibility_off else Res.drawable.ic_visibility),
+                            contentDescription = stringResource(
+                                if (passwordVisible) Res.string.account_hide_password else Res.string.account_show_password,
+                            ),
+                        )
+                    }
+                },
+                keyboardOptions = KeyboardOptions(
+                    keyboardType = KeyboardType.Password,
+                    imeAction = ImeAction.Done,
+                ),
+                keyboardActions = KeyboardActions(
+                    onDone = {
+                        focusManager.clearFocus()
+                        submit()
+                    },
+                ),
                 modifier = Modifier.fillMaxWidth(),
                 colors = accountTextFieldColors(filled = true),
                 shape = RoundedCornerShape(dimens.cornerXLarge),
             )
-        }
-
-        OutlinedTextField(
-            value = emailInput,
-            onValueChange = onEmailChanged,
-            label = { Text(stringResource(Res.string.account_email)) },
-            singleLine = true,
-            enabled = !isBusy,
-            keyboardOptions = KeyboardOptions(
-                keyboardType = KeyboardType.Email,
-                imeAction = ImeAction.Next,
-            ),
-            keyboardActions = KeyboardActions(onNext = { focusManager.moveFocus(FocusDirection.Next) }),
-            modifier = Modifier.fillMaxWidth(),
-            colors = accountTextFieldColors(filled = true),
-            shape = RoundedCornerShape(dimens.cornerXLarge),
-        )
-        OutlinedTextField(
-            value = passwordInput,
-            onValueChange = onPasswordChanged,
-            label = { Text(stringResource(Res.string.account_password)) },
-            singleLine = true,
-            enabled = !isBusy,
-            visualTransformation = if (passwordVisible) VisualTransformation.None else PasswordVisualTransformation(),
-            trailingIcon = {
-                IconButton(onClick = { passwordVisible = !passwordVisible }, enabled = !isBusy) {
-                    Icon(
-                        painterResource(if (passwordVisible) Res.drawable.ic_visibility_off else Res.drawable.ic_visibility),
-                        contentDescription = stringResource(
-                            if (passwordVisible) Res.string.account_hide_password else Res.string.account_show_password,
-                        ),
-                    )
-                }
-            },
-            keyboardOptions = KeyboardOptions(
-                keyboardType = KeyboardType.Password,
-                imeAction = ImeAction.Done,
-            ),
-            keyboardActions = KeyboardActions(
-                onDone = {
-                    focusManager.clearFocus()
-                    onSubmit()
-                },
-            ),
-            modifier = Modifier.fillMaxWidth(),
-            colors = accountTextFieldColors(filled = true),
-            shape = RoundedCornerShape(dimens.cornerXLarge),
-        )
-
-        if (storageWarning != null && mode == AccountSessionEntryMode.SIGN_IN) {
-            Text(
-                text = stringResource(Res.string.account_storage_warning, storageWarning),
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
-        }
-
-        if (reauthenticationReason != null) {
-            Text(
-                text = reauthenticationReasonText(reauthenticationReason),
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.error,
-            )
-        }
-
-        if (error != null) {
-            AccountErrorMessage(error = error, onClear = onClearError)
-        }
-
-        Button(
-            onClick = onSubmit,
-            enabled = canSubmitAccountSession(
-                mode = mode,
-                endpointInput = endpointInput,
-                emailInput = emailInput,
-                passwordInput = passwordInput,
-                isBusy = isBusy,
-            ),
-            modifier = Modifier.fillMaxWidth().heightIn(min = dimens.minimumInteractiveTargetSize),
-            shape = RoundedCornerShape(dimens.cornerXLarge),
-        ) {
-            if (isBusy) {
-                CircularProgressIndicator(
-                    modifier = Modifier.width(dimens.iconDefault),
-                    color = MaterialTheme.colorScheme.onPrimary,
-                    strokeWidth = dimens.dividerThick,
-                )
-                Spacer(Modifier.width(dimens.spacerLarge))
+            if (storageWarning != null) {
+                Text(stringResource(Res.string.account_storage_warning, storageWarning), style = MaterialTheme.typography.bodySmall)
             }
-            Text(if (isBusy) stringResource(Res.string.loading) else submitLabel)
-        }
-        if (mode == AccountSessionEntryMode.SIGN_IN && allowLocalOnly) {
-            OutlinedButton(
-                onClick = onUseWithoutSync,
-                enabled = !isBusy,
+            if (error != null) AccountErrorMessage(error, onClearError)
+            Button(
+                onClick = ::submit,
+                enabled = canSubmitAccountSession(destination, emailInput, passwordInput, isBusy),
                 modifier = Modifier.fillMaxWidth().heightIn(min = dimens.minimumInteractiveTargetSize),
                 shape = RoundedCornerShape(dimens.cornerXLarge),
             ) {
-                Text(stringResource(Res.string.use_without_sync))
+                if (isBusy) {
+                    CircularProgressIndicator(
+                        modifier = Modifier.width(dimens.iconDefault),
+                        color = MaterialTheme.colorScheme.onPrimary,
+                        strokeWidth = dimens.dividerThick,
+                    )
+                    Spacer(Modifier.width(dimens.spacerLarge))
+                }
+                Text(stringResource(if (isBusy) Res.string.loading else submitLabel))
             }
-            Text(
-                text = stringResource(Res.string.account_local_description),
-                modifier = Modifier.fillMaxWidth(),
-                textAlign = TextAlign.Center,
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
+            SetupNavigation(isBusy, onBack, onCancel)
         }
     }
+}
+
+@Composable
+internal fun BackendDestination(provider: CacheMode, endpoint: String, modifier: Modifier = Modifier) {
+    val label = if (provider == CacheMode.FIREBASE) Res.string.firebase_project_value else Res.string.pocketbase_server_value
+    Column(modifier, verticalArrangement = Arrangement.spacedBy(OpenTasksTheme.dimens.spacerSmall)) {
+        Text(
+            stringResource(label, endpoint),
+            modifier = Modifier.semantics { heading() },
+            style = MaterialTheme.typography.titleMedium,
+        )
+        if (provider == CacheMode.POCKETBASE_V1 && endpoint.startsWith("http://")) {
+            PocketBaseHttpWarning()
+        }
+    }
+}
+
+@Composable
+internal fun PocketBaseHttpWarning() {
+    Text(
+        stringResource(Res.string.pocketbase_http_warning),
+        modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+        style = MaterialTheme.typography.bodyMedium,
+        color = MaterialTheme.colorScheme.error,
+    )
 }
 
 @Composable
@@ -405,36 +330,60 @@ internal fun AccountSessionStatusScreen(
 
 @Composable
 internal fun AccountTransitionScreen(
-    transition: AccountTransition,
     operation: AccountOperation?,
     error: AccountUiError?,
     onRetry: () -> Unit,
     onClearError: () -> Unit,
-    hasPendingTransition: Boolean = false,
 ) {
-    val phase = when (transition.phase) {
-        AccountTransitionPhase.PREPARED -> stringResource(Res.string.account_session_transition_prepared)
-        AccountTransitionPhase.NEEDS_ACTIVATION -> stringResource(
-            Res.string.account_session_transition_needs_activation
-        )
-        AccountTransitionPhase.PRE_RESET -> stringResource(Res.string.local_clear_pre_reset)
-        AccountTransitionPhase.FILES_PENDING -> stringResource(Res.string.local_clear_files_pending)
-        AccountTransitionPhase.REMOTE_DELETE_PENDING -> stringResource(
-            Res.string.replacement_remote_delete_pending
-        )
-        AccountTransitionPhase.EXACT_SEED_PENDING -> stringResource(
-            Res.string.replacement_exact_seed_pending
-        )
-    }
     AccountStatusPanel(
         title = stringResource(Res.string.account_session_transitioning),
-        message = phase,
+        message = stringResource(Res.string.account_finish_setup),
         operation = operation,
         error = error,
-        hasPendingTransition = hasPendingTransition,
+        hasPendingTransition = true,
         onRetry = onRetry,
         onClearError = onClearError,
     )
+}
+
+@Composable
+internal fun LegacyBlockedScreen(
+    state: AccountSessionState.LegacyBlocked,
+    operation: AccountOperation?,
+    error: AccountUiError?,
+    onReset: () -> Unit,
+    onClearError: () -> Unit,
+) {
+    var confirming by remember(state) { mutableStateOf(false) }
+    val idle = operation == null
+    AccountWelcomeLayout(showWelcome = false) {
+        val unknown = stringResource(Res.string.legacy_unknown)
+        Text(stringResource(Res.string.legacy_title), style = MaterialTheme.typography.headlineSmall)
+        Text(stringResource(Res.string.legacy_explanation))
+        Text(stringResource(Res.string.legacy_counts, state.unsyncedRows?.toString() ?: unknown,
+            state.pendingFiles?.toString() ?: unknown))
+        Text(stringResource(Res.string.legacy_loss), color = MaterialTheme.colorScheme.error)
+        if (error != null) AccountErrorMessage(error, onClearError)
+        Button(onClick = { confirming = true }, enabled = idle) {
+            Text(stringResource(if (idle) Res.string.legacy_start else Res.string.loading))
+        }
+    }
+    if (confirming && idle) {
+        AlertDialog(
+            onDismissRequest = { confirming = false },
+            title = { Text(stringResource(Res.string.legacy_confirm_title)) },
+            text = { Text(stringResource(Res.string.legacy_loss)) },
+            dismissButton = { DialogCancelTextButton(onClick = { confirming = false }) },
+            confirmButton = {
+                TextButton(onClick = {
+                    confirming = false
+                    onReset()
+                }) {
+                    Text(stringResource(Res.string.legacy_confirm), color = MaterialTheme.colorScheme.error)
+                }
+            },
+        )
+    }
 }
 
 @Composable
@@ -448,6 +397,7 @@ private fun AccountStatusPanel(
     onClearError: () -> Unit,
 ) {
     val dimens = OpenTasksTheme.dimens
+    var dismissedFailure by remember(operation) { mutableStateOf(false) }
     Box(
         modifier = Modifier
             .fillMaxSize()
@@ -462,7 +412,7 @@ private fun AccountStatusPanel(
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.spacedBy(dimens.spacerXLarge),
         ) {
-            val showRetry = shouldShowAccountRetry(operation, error, hasPendingTransition)
+            val showRetry = shouldShowAccountRetry(operation, error, hasPendingTransition || dismissedFailure)
             if (!showRetry) {
                 CircularProgressIndicator()
             }
@@ -471,7 +421,7 @@ private fun AccountStatusPanel(
                 style = MaterialTheme.typography.headlineSmall,
                 fontWeight = FontWeight.Bold,
             )
-            if (error == null) {
+            if (error == null && !dismissedFailure) {
                 Text(
                     text = message,
                     style = MaterialTheme.typography.bodyMedium,
@@ -479,7 +429,10 @@ private fun AccountStatusPanel(
                 )
             }
             if (error != null) {
-                AccountErrorMessage(error = error, onClear = onClearError)
+                AccountErrorMessage(error = error, onClear = {
+                    dismissedFailure = true
+                    onClearError()
+                })
             }
             if (showRetry) {
                 TextButton(onClick = onRetry) {
@@ -499,48 +452,40 @@ internal fun shouldShowAccountRetry(
 @Composable
 internal fun AccountErrorMessage(
     error: AccountUiError,
-    onClear: () -> Unit,
+    onClear: (() -> Unit)?,
 ) {
-    val message = when (error) {
-        AccountUiError.INVALID_INPUT -> stringResource(Res.string.account_session_invalid_input)
-        AccountUiError.AUTHENTICATION_REJECTED -> stringResource(
-            Res.string.account_session_credentials_rejected
-        )
-        AccountUiError.CONNECTION_UNAVAILABLE -> stringResource(
-            Res.string.account_session_connection_failed
-        )
-        AccountUiError.SERVER_UNSUPPORTED -> stringResource(
-            Res.string.account_session_server_unsupported
-        )
-        AccountUiError.CACHE_OWNERSHIP_UNPROVEN -> stringResource(
-            Res.string.account_session_cache_ownership_unproven
-        )
-        AccountUiError.TRANSITION_BLOCKED -> stringResource(
-            Res.string.account_session_transition_blocked
-        )
-        AccountUiError.CREDENTIAL_STORAGE_UNAVAILABLE -> stringResource(
-            Res.string.account_session_storage_failed
-        )
-        AccountUiError.SESSION_RESTORE_FAILED -> stringResource(Res.string.account_restore_failed)
-        AccountUiError.REPLACEMENT_CONFLICT -> stringResource(
-            Res.string.account_session_replacement_conflict
-        )
-        AccountUiError.LOCAL_SEED_SOURCE_INVALID -> stringResource(
-            Res.string.account_session_local_seed_source_invalid
-        )
-        AccountUiError.REPLACEMENT_PREVIEW_CHANGED -> stringResource(
-            Res.string.replacement_preview_changed
-        )
-        AccountUiError.GENERIC -> stringResource(Res.string.account_session_generic_error)
-    }
+    val message = stringResource(when (error) {
+        AccountUiError.INVALID_INPUT -> Res.string.account_session_invalid_input
+        AccountUiError.AUTHENTICATION_REJECTED -> Res.string.account_session_credentials_rejected
+        AccountUiError.CONNECTION_UNAVAILABLE -> Res.string.account_session_connection_failed
+        AccountUiError.UNCONFIGURED -> Res.string.backend_unconfigured
+        AccountUiError.INVALID_FIREBASE_SETTINGS -> Res.string.firebase_invalid_settings
+        AccountUiError.INVALID_CONFIG_FILE -> Res.string.firebase_invalid_config
+        AccountUiError.CONFIG_TOO_LARGE -> Res.string.firebase_config_too_large
+        AccountUiError.INVALID_ORIGIN -> Res.string.pocketbase_invalid_origin
+        AccountUiError.DESTINATION_CHANGED -> Res.string.backend_changed
+        AccountUiError.UNSUPPORTED -> Res.string.firebase_unsupported
+        AccountUiError.SETUP_IN_PROGRESS -> Res.string.firebase_setup_in_progress
+        AccountUiError.POPULATED -> Res.string.firebase_populated
+        AccountUiError.PENDING_CHANGES -> Res.string.firebase_pending_changes
+        AccountUiError.SOURCE_CHANGED -> Res.string.firebase_source_changed
+        AccountUiError.INVALID_FILE -> Res.string.firebase_invalid_file
+        AccountUiError.TOO_LARGE -> Res.string.firebase_too_large
+        AccountUiError.CREDENTIAL_STORAGE_UNAVAILABLE -> Res.string.account_session_storage_failed
+        AccountUiError.SESSION_RESTORE_FAILED -> Res.string.account_restore_failed
+        AccountUiError.GENERIC -> Res.string.account_session_generic_error
+    })
     Column(verticalArrangement = Arrangement.spacedBy(OpenTasksTheme.dimens.spacerSmall)) {
         Text(
             text = message,
+            modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
             style = MaterialTheme.typography.bodyMedium,
             color = MaterialTheme.colorScheme.error,
         )
-        TextButton(onClick = onClear) {
-            Text(stringResource(Res.string.account_dismiss))
+        if (onClear != null) {
+            TextButton(onClick = onClear) {
+                Text(stringResource(Res.string.account_dismiss))
+            }
         }
     }
 }
@@ -562,6 +507,7 @@ private fun reauthenticationReasonText(reason: AccountReauthenticationReason): S
     AccountReauthenticationReason.CAPABILITY_MISMATCH -> stringResource(
         Res.string.account_reauthentication_reason_capability_mismatch
     )
+    AccountReauthenticationReason.DESTINATION_CHANGED -> stringResource(Res.string.backend_changed)
     AccountReauthenticationReason.LEGACY_CACHE_OWNERSHIP_UNPROVEN -> stringResource(
         Res.string.account_reauthentication_reason_legacy_cache
     )

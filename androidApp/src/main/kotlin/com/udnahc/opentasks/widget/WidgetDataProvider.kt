@@ -53,9 +53,10 @@ class WidgetDataProvider : KoinComponent {
         widgetAccountGate.currentBoundary()
             ?: throw IllegalStateException("Widget data requires an active account boundary")
 
-    suspend fun <T> withActiveCacheBoundary(
+    internal suspend fun <T> withActiveCacheBoundary(
+        marker: WidgetBoundaryMarker.Value,
         block: suspend (AccountBoundary) -> T,
-    ): T? = widgetAccountGate.withActiveCacheBoundary(block)
+    ): T? = widgetAccountGate.withActiveCacheBoundary(marker.accountId, marker.boundaryEpoch, block)
 
     suspend fun getCategories(): List<Category> =
         widgetAccountGate.withActiveCacheBoundary {

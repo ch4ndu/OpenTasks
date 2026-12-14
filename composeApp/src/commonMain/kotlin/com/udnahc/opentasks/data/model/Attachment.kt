@@ -4,6 +4,7 @@ import androidx.room.Entity
 import androidx.room.Index
 import androidx.room.PrimaryKey
 import com.udnahc.opentasks.data.extensions.uuid4
+import kotlinx.serialization.Serializable
 
 const val ATTACHMENT_OWNER_TASK = "task"
 const val ATTACHMENT_KIND_IMAGE = "image"
@@ -25,6 +26,7 @@ enum class AttachmentSyncState {
         Index("pbId"),
     ],
 )
+@Serializable
 data class Attachment(
     @PrimaryKey val id: String = uuid4(),
     val ownerType: String,

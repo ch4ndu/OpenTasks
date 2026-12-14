@@ -145,13 +145,19 @@ class CalendarWidget : GlanceAppWidget() {
             }
         }
 
-        suspend fun navigateMonth(context: Context, appWidgetId: Int, delta: Int) {
+        internal suspend fun navigateMonth(
+            context: Context,
+            appWidgetId: Int,
+            delta: Int,
+            origin: WidgetBoundaryMarker.Value,
+        ) {
             try {
-                val navigated = widgetAccountGate.withActiveCacheBoundary {
+                val navigated = widgetAccountGate.withActiveCacheBoundary(origin.accountId, origin.boundaryEpoch) { boundary ->
                     val manager = GlanceAppWidgetManager(context)
                     val glanceId = manager.getGlanceIds(CalendarWidget::class.java)
                         .firstOrNull { manager.getAppWidgetId(it) == appWidgetId } ?: return@withActiveCacheBoundary
                     updateAppWidgetState(context, PreferencesGlanceStateDefinition, glanceId) { prefs ->
+                        if (!WidgetBoundaryMarker.matches(prefs, boundary)) return@updateAppWidgetState prefs
                         val today = todayLocal()
                         val currentYear = prefs[CAL_DISPLAYED_YEAR_KEY] ?: today.year
                         val currentMonth = prefs[CAL_DISPLAYED_MONTH_KEY] ?: today.monthNumber
@@ -215,7 +221,7 @@ class CalendarWidget : GlanceAppWidget() {
                 } else {
                     try {
                         val provider = WidgetDataProvider()
-                        provider.withActiveCacheBoundary { boundary ->
+                        provider.withActiveCacheBoundary(marker) { boundary ->
                             val prefs = CalendarWidgetPreferences.load(context, appWidgetId)
                             val tasksByDay = provider.getTasksByDayForMonthWithinBoundary(
                                 displayedYear,

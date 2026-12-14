@@ -1,5 +1,6 @@
 package com.udnahc.opentasks.data.sync
 
+import com.udnahc.opentasks.data.auth.FirebaseException
 import com.udnahc.opentasks.data.sync.records.*
 import com.udnahc.opentasks.testutil.testNote
 import kotlinx.serialization.json.*
@@ -8,28 +9,27 @@ import kotlin.test.*
 class NoteOrganizationPayloadTest {
     @Test
     fun organizationRoundTripsAndClearedValuesAreExplicit() {
-        val note = testNote().copy(isPinned = true, isArchived = true, tagIds = listOf("work", "personal"), linkedNoteIds = listOf("other"))
-        val json = syncRecordJson.encodeToString(note.toNoteRecord())
-        val raw = Json.parseToJsonElement(json).jsonObject
-        noteRecordPayloadSchema.project(raw, requireId = false)
-        val restored = syncRecordJson.decodeFromString<NoteRecord>(json).toNote()
-        assertEquals(note.tagIds, restored.tagIds)
-        assertEquals(note.linkedNoteIds, restored.linkedNoteIds)
-        assertTrue(restored.isPinned && restored.isArchived)
-        val cleared = Json.parseToJsonElement(syncRecordJson.encodeToString(testNote().toNoteRecord())).jsonObject
+        val note = testNote().copy(isPinned = true, isArchived = true,
+            tagIds = listOf("work", "personal"), linkedNoteIds = listOf("other"))
+        val fields = note.toNoteRecord().fields(NoteRecord.serializer())
+        assertEquals(JsonPrimitive("""["work","personal"]"""), fields["tagIds"])
+        val restored = FirebaseRecord(note.id, "time", 1, "op", "time", fields).decode(NoteRecord.serializer())
+        assertEquals(note.copy(isSynced = true), restored.toNote())
+        val cleared = testNote().toNoteRecord().fields(NoteRecord.serializer())
         assertEquals(JsonPrimitive(false), cleared["isArchived"])
         assertEquals(JsonPrimitive("[]"), cleared["tagIds"])
-        val migrated = JsonObject(cleared + mapOf("tagIds" to JsonPrimitive(""), "linkedNoteIds" to JsonPrimitive("")))
-        assertEquals(noteRecordPayloadSchema.project(cleared, false), noteRecordPayloadSchema.project(migrated, false))
-        assertTrue(syncRecordJson.decodeFromJsonElement<NoteRecord>(migrated).tagIds.isEmpty())
     }
 
     @Test
     fun incompleteOrMalformedRemoteOrganizationFailsClosed() {
-        val raw = Json.parseToJsonElement(syncRecordJson.encodeToString(testNote().toNoteRecord())).jsonObject
-        assertFailsWith<SyncRecordPayloadException> { noteRecordPayloadSchema.project(JsonObject(raw - "isArchived"), false) }
-        listOf(JsonNull, JsonPrimitive("[1]"), JsonPrimitive("[\"a\",\"a\"]"), JsonPrimitive("[\"\"]"), JsonPrimitive("{}"), JsonPrimitive(false)).forEach { invalid ->
-            assertFailsWith<SyncRecordPayloadException> { noteRecordPayloadSchema.project(JsonObject(raw + ("tagIds" to invalid)), false) }
+        val note = testNote()
+        val raw = note.toNoteRecord().fields(NoteRecord.serializer())
+        fun decode(body: Map<String, JsonPrimitive>) =
+            FirebaseRecord(note.id, "time", 1, "op", "time", body).decode(NoteRecord.serializer())
+        assertFailsWith<FirebaseException> { decode(raw - "isArchived") }
+        listOf(JsonNull, JsonPrimitive("[1]"), JsonPrimitive("""["a","a"]"""), JsonPrimitive("""[""]"""),
+            JsonPrimitive("""["a/b"]"""), JsonPrimitive("{}"), JsonPrimitive(false)).forEach { invalid ->
+            assertFailsWith<FirebaseException> { decode(raw + ("tagIds" to invalid)) }
         }
     }
 }

@@ -2,6 +2,7 @@ package com.udnahc.opentasks.data.attachment
 
 import com.udnahc.opentasks.data.dao.AttachmentDao
 import com.udnahc.opentasks.data.model.Attachment
+import com.udnahc.opentasks.data.sync.TaskEditorHold
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlin.coroutines.cancellation.CancellationException
@@ -45,42 +46,26 @@ class AttachmentTombstoneFileCleanup(
     }
 
     suspend fun retryRetainingRow(tombstone: Attachment) {
-        clearPathsAfterFilesAreAbsent(tombstone)
-    }
-
-    suspend fun cleanupThenHardDeleteNeverSynced(tombstone: Attachment) {
-        if (!tombstone.isDeleted || tombstone.pbId != null) return
-        if (!clearPathsAfterFilesAreAbsent(tombstone)) return
-        currentCoroutineContext().ensureActive()
+        if (!tombstone.isDeleted) return
         try {
-            dao.hardDeleteNeverSyncedTombstoneIfUnchanged(
-                id = tombstone.id,
-                updatedAt = tombstone.updatedAt,
-            )
-        } catch (error: CancellationException) {
-            throw error
-        } catch (_: Exception) {
-            // The tombstone remains available for a later retry.
-        }
-    }
-
-    private suspend fun clearPathsAfterFilesAreAbsent(tombstone: Attachment): Boolean {
-        if (!tombstone.isDeleted) return false
-        val localFileAbsent = deleteThenProveAbsent(tombstone.localPath)
-        val thumbnailAbsent = deleteThenProveAbsent(tombstone.thumbnailPath)
-        if (!localFileAbsent || !thumbnailAbsent) return false
-        currentCoroutineContext().ensureActive()
-        return try {
+            if (dao.findByIdAnyState(tombstone.id) != tombstone) return
+            // A draft or a fresh attachment takes ownership without moving the underlying bytes.
+            for (path in listOf(tombstone.localPath, tombstone.thumbnailPath).filter(String::isNotBlank).distinct()) {
+                // Until the editor exits or the deletion settles, the tombstone itself owns the retry.
+                if (TaskEditorHold.protects(dao, path) || dao.isPendingTaskDeletionPath(path)) return
+                if (!dao.isAttachmentFilePathProtected(path) && !deleteThenProveAbsent(path)) return
+            }
+            currentCoroutineContext().ensureActive()
             dao.clearTombstoneFilePathsIfUnchanged(
                 id = tombstone.id,
                 updatedAt = tombstone.updatedAt,
                 expectedLocalPath = tombstone.localPath,
                 expectedThumbnailPath = tombstone.thumbnailPath,
-            ) > 0
+            )
         } catch (error: CancellationException) {
             throw error
         } catch (_: Exception) {
-            false
+            // Keep the paths for the next retry.
         }
     }
 
@@ -105,6 +90,7 @@ class AttachmentTombstoneFileCleanup(
     }
 
     private suspend fun cleanupLeasedPath(path: String) {
+        if (TaskEditorHold.protects(dao, path)) return
         val isReferenced = try {
             leaseRecorder.isReferenced(path)
         } catch (error: CancellationException) {

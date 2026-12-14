@@ -44,7 +44,7 @@ class NoteOrganizationPersistenceTest {
         try {
             val repository = NoteRepositoryImpl(database.noteDao(), object : SyncTrigger {
                 override suspend fun triggerSync() = Unit
-            }, mutationGate = MutexAccountMutationGate())
+            }, mutationGate = MutexAccountMutationGate(), database = database)
             val organization = NoteOrganization(true, true, listOf("work"), listOf("other"))
             val created = AddNoteAction(repository)("Title", "<p>Body</p>", organization).value
             assertEquals(organization, repository.getNoteById(created.id)?.organization())

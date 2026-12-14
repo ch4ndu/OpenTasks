@@ -5,6 +5,7 @@ import com.udnahc.opentasks.data.extensions.localNow
 import com.udnahc.opentasks.data.extensions.localToUtc
 import com.udnahc.opentasks.data.extensions.utcNow
 import com.udnahc.opentasks.data.extensions.utcToLocal
+import com.udnahc.opentasks.data.model.ATTACHMENT_OWNER_TASK
 import com.udnahc.opentasks.data.model.Attachment
 import com.udnahc.opentasks.data.model.AttachmentSummary
 import com.udnahc.opentasks.data.model.AttachmentSyncState
@@ -59,6 +60,7 @@ class AttachmentRepositoryImpl(
 
     override suspend fun insert(attachment: Attachment): Long = mutationGate.withExclusive {
         val result = withContext(ioDispatcher) {
+            check(attachment.isDeleted || attachment.ownerType != ATTACHMENT_OWNER_TASK || dao.hasActiveTask(attachment.ownerId))
             dao.insert(attachment.withDefaultTimestamps().enforceSyncInvariant().withUtcTimestamps())
         }
         syncTrigger.triggerSync()
@@ -67,7 +69,11 @@ class AttachmentRepositoryImpl(
 
     override suspend fun update(attachment: Attachment) = mutationGate.withExclusive {
         withContext(ioDispatcher) {
-            dao.update(attachment.enforceSyncInvariant().withUtcTimestamps())
+            val stored = dao.findByIdAnyState(attachment.id) ?: return@withContext
+            if (stored.isDeleted) return@withContext
+            require(stored.ownerId == attachment.ownerId && stored.ownerType == attachment.ownerType && stored.kind == attachment.kind)
+            check(attachment.isDeleted || attachment.ownerType != ATTACHMENT_OWNER_TASK || dao.hasActiveTask(attachment.ownerId))
+            dao.update(attachment.enforceSyncInvariant().withUtcTimestamps().copy(createdAt = stored.createdAt))
         }
         syncTrigger.triggerSync()
     }

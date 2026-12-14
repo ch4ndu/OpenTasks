@@ -2,7 +2,7 @@
 
 ## Overview
 
-Notes provide a lightweight rich-text writing area separate from tasks. Each note has a title and rich content. Notes can be created, edited, deleted, persisted locally, and synced through PocketBase.
+Notes provide a lightweight rich-text writing area separate from tasks. Each note has a title and rich content. Notes can be created, edited, deleted, persisted locally, and synced through Firebase.
 
 ## User Flow
 
@@ -26,11 +26,11 @@ Notes are stored in the `notes` Room table. `NoteRepositoryImpl` wraps `NoteDao`
 
 `NoteViewModel` observes all notes through `ObserveAllNotesUseCase`, observes a selected note through `ObserveNoteByIdUseCase`, and writes through `AddNoteAction`, `UpdateNoteAction`, and `DeleteNoteAction`.
 
-PocketBase sync uses `NoteSyncAdapter` and `NoteRecord`. Notes are synced as text records, not as file attachments.
+Firebase sync uses `NoteSyncAdapter` and `NoteRecord`. Notes are synced as text records, not as file attachments.
 
 ## Shared Capabilities
 
-- [Sync and Storage](common/sync-and-storage.md) for Room, timestamps, soft deletes, and PocketBase sync.
+- [Sync and Storage](common/sync-and-storage.md) for Room, timestamps, soft deletes, and Firebase sync.
 - [Attachments](common/attachments.md) for the shared attachment direction. Notes do not currently expose attachments.
 
 ## Current Limitations
@@ -51,4 +51,4 @@ Note links opens a picker with Linked notes, Referenced by, and Link another not
 
 Room migration 16 → 17 adds `isPinned`, `isArchived`, `tagIds`, and `linkedNoteIds`. Tag and note IDs are structured JSON arrays stored with each note, so organization follows the existing whole-note last-write-wins sync contract. There are no new sync collections. Backlinks are derived, never separately persisted. Missing targets are tolerated because note references may arrive in either order during sync.
 
-PocketBase migration 015 must be applied before updated synced clients run; mixed old/new clients are unsupported by strict payload validation. See [Notes organization upgrade](../runbooks/notes-organization-upgrade.md).
+Note organization is synced with the whole note.

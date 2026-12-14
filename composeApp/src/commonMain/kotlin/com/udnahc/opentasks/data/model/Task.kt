@@ -4,6 +4,7 @@ import androidx.room.Entity
 import androidx.room.Index
 import androidx.room.PrimaryKey
 import com.udnahc.opentasks.data.extensions.uuid4
+import kotlinx.serialization.Serializable
 
 @Entity(
     tableName = "tasks",
@@ -17,6 +18,7 @@ import com.udnahc.opentasks.data.extensions.uuid4
         Index("pbId"),
     ],
 )
+@Serializable
 data class Task(
     @PrimaryKey val id: String = uuid4(),
     val title: String,

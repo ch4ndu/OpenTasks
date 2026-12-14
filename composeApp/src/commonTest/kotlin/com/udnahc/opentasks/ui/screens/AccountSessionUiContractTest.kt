@@ -6,6 +6,7 @@ import com.udnahc.opentasks.data.auth.AccountSessionState
 import com.udnahc.opentasks.data.auth.AccountTransition
 import com.udnahc.opentasks.data.auth.AccountTransitionPhase
 import com.udnahc.opentasks.data.auth.AuthenticatedAccount
+import com.udnahc.opentasks.data.auth.BackendConfig
 import com.udnahc.opentasks.data.auth.CacheBinding
 import com.udnahc.opentasks.data.auth.CacheMode
 import com.udnahc.opentasks.data.auth.LOCAL_CACHE_OWNER_ID
@@ -25,10 +26,11 @@ class AccountSessionUiContractTest {
         displayName = "Account A",
     )
     private val binding = CacheBinding(
-        canonicalEndpoint = "https://tasks.example.com:443",
-        serverInstanceId = "server-1",
+        canonicalEndpoint = "project",
+        serverInstanceId = "project",
         accountId = account.accountId,
-        capabilityVersion = 2,
+        capabilityVersion = 1,
+        mode = CacheMode.FIREBASE,
         boundaryEpoch = 7,
     )
 
@@ -44,9 +46,11 @@ class AccountSessionUiContractTest {
             phase = AccountTransitionPhase.PREPARED,
         )
 
+        val server = BackendConfig.PocketBase("https://tasks.example.com", "original").binding(account.accountId, 7)
         val routes = listOf(
             AccountSessionState.Restoring to AccountSessionRoute.RESTORING,
             AccountSessionState.SignedOut to AccountSessionRoute.SIGN_IN,
+            AccountSessionState.LegacyBlocked(null, 3) to AccountSessionRoute.LEGACY_BLOCKED,
             AccountSessionState.ReauthenticationRequired(
                 account = null,
                 reason = AccountReauthenticationReason.CACHE_BINDING_MISSING,
@@ -62,6 +66,23 @@ class AccountSessionUiContractTest {
                 binding = binding,
                 freshness = AccountSessionFreshness.ONLINE,
             ) to AccountSessionRoute.ACTIVE,
+            AccountSessionState.Authenticated(
+                account = account,
+                binding = binding.copy(mode = CacheMode.POCKETBASE),
+                freshness = AccountSessionFreshness.OFFLINE,
+            ) to AccountSessionRoute.RESTORING,
+            AccountSessionState.Authenticated(
+                account, server, AccountSessionFreshness.OFFLINE,
+            ) to AccountSessionRoute.ACTIVE,
+            AccountSessionState.Authenticated(
+                account, server.copy(accountId = "another"), AccountSessionFreshness.ONLINE,
+            ) to AccountSessionRoute.RESTORING,
+            AccountSessionState.Authenticated(
+                account, server.copy(boundaryEpoch = 0), AccountSessionFreshness.ONLINE,
+            ) to AccountSessionRoute.RESTORING,
+            AccountSessionState.ReauthenticationRequired(
+                null, AccountReauthenticationReason.TOKEN_UNAVAILABLE, binding = server,
+            ) to AccountSessionRoute.REAUTHENTICATE,
             AccountSessionState.LocalOnly(
                 CacheBinding(
                     canonicalEndpoint = "",
@@ -80,30 +101,19 @@ class AccountSessionUiContractTest {
     }
 
     @Test
-    fun signInValidationRequiresEndpointEmailAndPasswordAndRejectsBusyOperations() {
-        val mode = AccountSessionEntryMode.SIGN_IN
-
-        assertFalse(canSubmitAccountSession(mode, "", "a@example.com", "password", isBusy = false))
-        assertFalse(canSubmitAccountSession(mode, "https://tasks.example.com", "", "password", false))
-        assertFalse(canSubmitAccountSession(mode, "https://tasks.example.com", "a@example.com", "", false))
-        assertFalse(canSubmitAccountSession(mode, "https://tasks.example.com", "a@example.com", "password", true))
-        assertTrue(canSubmitAccountSession(mode, "https://tasks.example.com", "a@example.com", "password", false))
-    }
-
-    @Test
-    fun reauthenticationValidationKeepsEndpointReadOnlyAndDoesNotRequireItAsInput() {
-        val mode = AccountSessionEntryMode.REAUTHENTICATE
-
-        assertTrue(canSubmitAccountSession(mode, "", "a@example.com", "password", isBusy = false))
-        assertFalse(canSubmitAccountSession(mode, "", "", "password", false))
-        assertFalse(canSubmitAccountSession(mode, "", "a@example.com", "", false))
+    fun credentialsRequireASelectedDestinationAndIdleForm() {
+        assertFalse(canSubmitAccountSession(null, "a@example.com", "password", false))
+        assertFalse(canSubmitAccountSession("project", "", "password", false))
+        assertFalse(canSubmitAccountSession("project", "a@example.com", "", false))
+        assertFalse(canSubmitAccountSession("project", "a@example.com", "password", true))
+        assertTrue(canSubmitAccountSession("project", "a@example.com", "password", false))
     }
 
     @Test
     fun acceptedSubmissionClearsPasswordAndRejectedSubmissionRetainsIt() {
         val accepted = submitAccountSession(
             mode = AccountSessionEntryMode.SIGN_IN,
-            endpointInput = "https://tasks.example.com",
+            destination = "project",
             emailInput = "a@example.com",
             passwordInput = "secret",
             isBusy = false,
@@ -115,7 +125,7 @@ class AccountSessionUiContractTest {
 
         val reauthentication = submitAccountSession(
             mode = AccountSessionEntryMode.REAUTHENTICATE,
-            endpointInput = "",
+            destination = "project",
             emailInput = "a@example.com",
             passwordInput = "secret",
             isBusy = false,
@@ -125,7 +135,7 @@ class AccountSessionUiContractTest {
 
         val rejected = submitAccountSession(
             mode = AccountSessionEntryMode.SIGN_IN,
-            endpointInput = "",
+            destination = null,
             emailInput = "a@example.com",
             passwordInput = "secret",
             isBusy = false,
@@ -143,27 +153,33 @@ class AccountSessionUiContractTest {
 
     @Test
     fun accountControlsExposeSameAccountActionsAndDisableThemDuringTransitions() {
-        val noAccount = accountControlAvailability(null, isLocalOnly = false, operation = null)
+        val noAccount = accountControlAvailability(null, isLocalOnly = false, operation = null, hasDestination = true)
         assertFalse(noAccount.canSwitchAccount)
         assertFalse(noAccount.canLogout)
         assertFalse(noAccount.canClearLocalData)
-        assertFalse(noAccount.canConnectPocketBase)
+        assertFalse(noAccount.canConnectBackend)
 
-        val available = accountControlAvailability(account, isLocalOnly = false, operation = null)
+        val available = accountControlAvailability(account, isLocalOnly = false, operation = null, hasDestination = true)
         assertTrue(available.canSwitchAccount)
         assertTrue(available.canLogout)
         assertFalse(available.canClearLocalData)
-        assertFalse(available.canConnectPocketBase)
+        assertFalse(available.canConnectBackend)
 
-        val busy = accountControlAvailability(account, false, AccountOperation.SWITCHING)
+        val busy = accountControlAvailability(account, false, AccountOperation.SWITCHING, hasDestination = true)
         assertFalse(busy.canSwitchAccount)
         assertFalse(busy.canLogout)
 
-        val local = accountControlAvailability(null, isLocalOnly = true, operation = null)
+        val local = accountControlAvailability(null, isLocalOnly = true, operation = null, hasDestination = true)
         assertFalse(local.canSwitchAccount)
         assertFalse(local.canLogout)
         assertTrue(local.canClearLocalData)
-        assertTrue(local.canConnectPocketBase)
+        assertTrue(local.canConnectBackend)
+        val unconfigured = accountControlAvailability(null, true, null, hasDestination = false)
+        assertTrue(unconfigured.canClearLocalData)
+        assertTrue(unconfigured.canConnectBackend)
+        val preparing = accountControlAvailability(null, true, AccountOperation.PREPARING_UPLOAD, hasDestination = false)
+        assertFalse(preparing.canConnectBackend)
+        assertFalse(preparing.canClearLocalData)
     }
 
     @Test

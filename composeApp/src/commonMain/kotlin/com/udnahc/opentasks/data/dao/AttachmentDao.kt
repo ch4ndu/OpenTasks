@@ -31,7 +31,8 @@ interface AttachmentDao {
     @Transaction
     suspend fun mergeRemoteIfNewer(remote: Attachment): RemoteMergeResult {
         val local = findByIdAnyState(remote.id)
-        if (local != null && local.updatedAt >= remote.updatedAt) return RemoteMergeResult.KeptLocal
+        if (!remote.isDeleted && !hasActiveTask(remote.ownerId)) return RemoteMergeResult.MissingParent
+        if (local != null && (local.isDeleted || local.updatedAt >= remote.updatedAt)) return RemoteMergeResult.KeptLocal
         upsert(remote)
         return RemoteMergeResult.Applied
     }
@@ -48,7 +49,8 @@ interface AttachmentDao {
         lastSyncError: String,
     ): RemoteMergeResult {
         val local = findByIdAnyState(remote.id)
-        if (local != null && local.updatedAt >= remote.updatedAt) return RemoteMergeResult.KeptLocal
+        if (!remote.isDeleted && !hasActiveTask(remote.ownerId)) return RemoteMergeResult.MissingParent
+        if (local != null && (local.isDeleted || local.updatedAt >= remote.updatedAt)) return RemoteMergeResult.KeptLocal
         upsert(
             remote.retainingFileMetadataFrom(local).copy(
                 syncState = syncState,
@@ -66,6 +68,8 @@ interface AttachmentDao {
     @Transaction
     suspend fun mergeSameFileRemoteIfNewer(remote: Attachment): RemoteMergeResult {
         val local = findByIdAnyState(remote.id)
+        if (!hasActiveTask(remote.ownerId)) return RemoteMergeResult.MissingParent
+        if (local?.isDeleted == true) return RemoteMergeResult.KeptLocal
         val isRemoteDownloadRetry = local?.let {
             !it.isDeleted &&
                 it.syncState == AttachmentSyncState.FAILED &&
@@ -114,6 +118,11 @@ interface AttachmentDao {
         basis: AttachmentDownloadInstallBasis? = null,
     ): AttachmentDownloadInstallResult {
         val local = findByIdAnyState(remote.id)
+        if (local?.isDeleted == true || basis != null && local != basis.expectedLocal ||
+            remote.isDeleted || !hasActiveTask(remote.ownerId)
+        ) {
+            return AttachmentDownloadInstallResult.KeptLocal
+        }
         val isEqualTimestampDownloadRetry = local?.let {
             !it.isDeleted && it.updatedAt == remote.updatedAt &&
                 it.syncState == com.udnahc.opentasks.data.model.AttachmentSyncState.FAILED &&
@@ -163,6 +172,29 @@ interface AttachmentDao {
     )
     suspend fun isAttachmentFilePathReferenced(path: String): Boolean
 
+    @Query(
+        """
+        SELECT EXISTS(SELECT 1 FROM sync_conflict_files WHERE path = :path)
+            OR EXISTS(SELECT 1 FROM attachments
+                      WHERE isDeleted = 0 AND (localPath = :path OR thumbnailPath = :path))
+        """
+    )
+    suspend fun isAttachmentFilePathProtected(path: String): Boolean
+
+    @Query(
+        """
+        SELECT EXISTS(
+            SELECT 1 FROM attachments a
+            JOIN tasks t ON t.id = a.ownerId
+            JOIN record_sync_state s ON s.collection = 'tasks' AND s.id = t.id
+            WHERE a.ownerType = 'task' AND a.isDeleted = 1 AND t.isDeleted = 1
+            AND (a.localPath = :path OR a.thumbnailPath = :path)
+            AND (s.original IS NOT NULL OR s.pendingOperationId IS NOT NULL OR s.uncertainOperationId IS NOT NULL)
+        )
+        """
+    )
+    suspend fun isPendingTaskDeletionPath(path: String): Boolean
+
     @Query("DELETE FROM attachment_file_cleanup WHERE path = :path")
     suspend fun deleteAttachmentFileCleanupPath(path: String): Int
 
@@ -190,6 +222,9 @@ interface AttachmentDao {
     @Query("SELECT COALESCE(MAX(sortOrder), -1) FROM attachments WHERE ownerType = :ownerType AND ownerId = :ownerId AND kind = :kind")
     suspend fun maxSortOrder(ownerType: String, ownerId: String, kind: String): Int
 
+    @Query("SELECT EXISTS(SELECT 1 FROM tasks WHERE id = :taskId AND isDeleted = 0)")
+    suspend fun hasActiveTask(taskId: String): Boolean
+
     @Query("SELECT * FROM attachments WHERE id = :id")
     suspend fun findByIdAnyState(id: String): Attachment?
 
@@ -200,7 +235,14 @@ interface AttachmentDao {
     @Query("SELECT * FROM attachments WHERE isSynced = 0")
     suspend fun getUnsynced(): List<Attachment>
 
-    @Query("SELECT EXISTS(SELECT 1 FROM attachments WHERE ownerType = 'task' AND ownerId = :taskId AND pbId IS NOT NULL)")
+    @Query(
+        """
+        SELECT EXISTS(SELECT 1 FROM attachments a JOIN record_sync_state s
+            ON s.collection = 'attachments' AND s.id = a.id
+            WHERE a.ownerType = 'task' AND a.ownerId = :taskId
+              AND (s.acknowledgedRevision > 0 OR s.uploadVersion IS NOT NULL OR s.uncertainOperationId IS NOT NULL))
+        """
+    )
     suspend fun hasRemoteIdentityForTask(taskId: String): Boolean
 
     @Query("SELECT * FROM attachments")
@@ -212,45 +254,8 @@ interface AttachmentDao {
     @Query("UPDATE attachments SET syncState = :syncState, lastSyncError = :error, isSynced = 0 WHERE id = :id")
     suspend fun markSyncFailed(id: String, syncState: String, error: String?)
 
-    @Query("UPDATE attachments SET pbId = :pbId WHERE id = :id")
-    suspend fun updatePbId(id: String, pbId: String)
-
-    /** Recovers a committed remote create without acknowledging or replacing the local deletion. */
-    @Query(
-        """
-        UPDATE attachments
-        SET pbId = :pbId
-        WHERE id = :id
-            AND updatedAt = :updatedAt
-            AND isDeleted = 1
-            AND pbId IS NULL
-        """
-    )
-    suspend fun adoptRemoteIdentityForTombstoneIfUnchanged(
-        id: String,
-        updatedAt: Long,
-        pbId: String,
-    ): Int
-
-    /** Keeps local file paths intact while moving an attachment to a new server. */
-    @Query("UPDATE attachments SET pbId = NULL, remoteFileName = NULL, isSynced = 0, syncState = 'LOCAL_ONLY', lastSyncError = NULL")
-    suspend fun resetSyncMetadataForServerSeed()
-
     @Query("UPDATE attachments SET remoteFileName = :remoteFileName WHERE id = :id")
     suspend fun updateRemoteFileName(id: String, remoteFileName: String?)
-
-    /** A successful multipart response may not acknowledge a newer local edit. */
-    @Query("UPDATE attachments SET pbId = COALESCE(:pbId, pbId), remoteFileName = :remoteFileName, isSynced = 1, syncState = 'SYNCED', lastSyncError = NULL WHERE id = :id AND updatedAt = :updatedAt AND isDeleted = 0")
-    suspend fun confirmActiveSyncedIfUnchanged(
-        id: String,
-        updatedAt: Long,
-        pbId: String?,
-        remoteFileName: String?,
-    ): Int
-
-    /** Response-gated tombstone bookkeeping; a concurrent local edit remains unsynced. */
-    @Query("UPDATE attachments SET pbId = COALESCE(:pbId, pbId), remoteFileName = NULL, lastSyncError = NULL, isSynced = 1, syncState = 'SYNCED' WHERE id = :id AND updatedAt = :updatedAt AND isDeleted = 1")
-    suspend fun confirmTombstoneSyncedIfUnchanged(id: String, updatedAt: Long, pbId: String?): Int
 
     @Query("UPDATE attachments SET isSynced = 0, syncState = 'LOCAL_ONLY', lastSyncError = NULL WHERE id = :id")
     suspend fun markUnsynced(id: String)
@@ -285,7 +290,7 @@ interface AttachmentDao {
         WHERE id = :id
             AND isDeleted = 1
             AND updatedAt = :updatedAt
-            AND pbId IS NULL
+            AND NOT EXISTS (SELECT 1 FROM record_sync_state WHERE collection = 'attachments' AND id = :id)
             AND localPath = ''
             AND thumbnailPath = ''
         """
@@ -330,7 +335,6 @@ private fun Attachment.canRepairEqualTimestampDownload(remote: Attachment): Bool
         !remote.isDeleted &&
         remote.remoteFileName?.isNotBlank() == true &&
         remoteFileName == remote.remoteFileName &&
-        pbId == remote.pbId &&
         id == remote.id &&
         ownerType == remote.ownerType &&
         ownerId == remote.ownerId &&

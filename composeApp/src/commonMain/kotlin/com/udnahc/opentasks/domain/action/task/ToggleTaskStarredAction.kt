@@ -10,8 +10,8 @@ class ToggleTaskStarredAction(
 ) {
     private val coordinator = TaskWriteCoordinator(repository)
 
-    suspend operator fun invoke(taskId: String): TaskWriteResult =
+    suspend operator fun invoke(taskId: String, starred: Boolean): TaskWriteResult =
         accountBoundaryExecutor.withForegroundActionBoundary {
-            coordinator.write(taskId, TaskWriteIntent.ToggleStar).value
+            coordinator.write(taskId, TaskWriteIntent.SetStarred(starred)).value
         }
 }

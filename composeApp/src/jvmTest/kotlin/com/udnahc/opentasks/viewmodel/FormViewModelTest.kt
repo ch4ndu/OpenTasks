@@ -1,5 +1,8 @@
 package com.udnahc.opentasks.viewmodel
 
+import androidx.compose.ui.ImageComposeScene
+import androidx.compose.ui.use
+import androidx.lifecycle.viewModelScope
 import app.cash.turbine.test
 import com.udnahc.opentasks.data.attachment.AttachmentFilePolicy
 import com.udnahc.opentasks.data.attachment.PickedImage
@@ -9,8 +12,13 @@ import com.udnahc.opentasks.data.extensions.localToUtc
 import com.udnahc.opentasks.data.extensions.computeLocalMillis
 import com.udnahc.opentasks.data.model.NotifyBeforeUnit
 import com.udnahc.opentasks.domain.usecase.task.TaskReminderEligibilityUseCase
+import com.udnahc.opentasks.ui.screens.CreateTaskContent
+import com.udnahc.opentasks.ui.screens.clickLabel
 import com.udnahc.opentasks.ui.screens.toTaskFormData
+import com.udnahc.opentasks.ui.theme.OpenTasksTheme
 import com.udnahc.opentasks.data.model.Countdown
+import com.udnahc.opentasks.data.model.UiExperience
+import com.udnahc.opentasks.data.repository.CommittedMutation
 import com.udnahc.opentasks.data.repository.CountdownRepository
 import com.udnahc.opentasks.data.model.Task
 import com.udnahc.opentasks.data.repository.TaskRepository
@@ -20,7 +28,24 @@ import com.udnahc.opentasks.data.model.TaskStatus
 import com.udnahc.opentasks.data.model.RecurrenceType
 import com.udnahc.opentasks.data.extensions.MILLIS_PER_DAY
 import com.udnahc.opentasks.data.notification.NotificationScheduler
+import com.udnahc.opentasks.data.auth.AccountBoundaryExecutor
+import com.udnahc.opentasks.data.auth.AccountBoundaryGuard
+import com.udnahc.opentasks.data.auth.AccountBoundaryRejectedException
+import com.udnahc.opentasks.data.auth.AccountSessionFreshness
+import com.udnahc.opentasks.data.auth.AccountSessionState
+import com.udnahc.opentasks.data.auth.AuthenticatedAccount
+import com.udnahc.opentasks.data.auth.CacheBinding
+import com.udnahc.opentasks.data.auth.CacheMode
+import com.udnahc.opentasks.data.auth.FakeAccountRepository as BoundaryAccountRepository
 import com.udnahc.opentasks.data.auth.MutexAccountMutationGate
+import com.udnahc.opentasks.data.auth.WidgetFakeAccountStateStore
+import com.udnahc.opentasks.data.auth.syncOwner
+import com.udnahc.opentasks.data.settings.RoomAccountStateStore
+import com.udnahc.opentasks.data.sync.adapters.receiveTask
+import com.udnahc.opentasks.data.sync.adapters.recordOwner
+import com.udnahc.opentasks.data.sync.adapters.taskWriter
+import com.udnahc.opentasks.data.sync.adapters.withRecords
+import com.udnahc.opentasks.data.sync.records.toTaskRecord
 import com.udnahc.opentasks.domain.action.category.AddCategoryAction
 import com.udnahc.opentasks.domain.action.attachment.AddTaskImageAction
 import com.udnahc.opentasks.domain.action.attachment.RemoveTaskImageAction
@@ -32,6 +57,8 @@ import com.udnahc.opentasks.domain.action.task.AddTaskAction
 import com.udnahc.opentasks.domain.action.task.DeleteTaskAction
 import com.udnahc.opentasks.domain.action.task.ScheduleTaskRemindersAction
 import com.udnahc.opentasks.domain.action.task.SetTaskShortlistedAction
+import com.udnahc.opentasks.domain.action.task.TaskReviewRequiredException
+import com.udnahc.opentasks.domain.action.task.TaskWriteResult
 import com.udnahc.opentasks.domain.action.task.UpdateTaskAction
 import com.udnahc.opentasks.domain.attachment.PendingTaskImageHandoff
 import com.udnahc.opentasks.domain.time.LocalDaySignal
@@ -47,7 +74,12 @@ import com.udnahc.opentasks.testutil.FakeTaskRepository
 import com.udnahc.opentasks.testutil.testCategory
 import com.udnahc.opentasks.testutil.testCountdown
 import com.udnahc.opentasks.testutil.testTask
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.flow.collect
+import kotlinx.coroutines.flow.filterNotNull
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
@@ -55,9 +87,11 @@ import kotlinx.coroutines.flow.emitAll
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
+import kotlinx.datetime.LocalDate
 import kotlin.coroutines.cancellation.CancellationException
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -543,6 +577,88 @@ class FormViewModelTest : MainDispatcherRule() {
     }
 
     @Test
+    fun disputedSaveRequestsTheMatchingReviewOnceAndKeepsTheDraft() = runTest(dispatcher) {
+        val task = testTask(id = "disputed", title = "Earlier title")
+        val repository = FakeTaskRepository(listOf(task))
+        repository.mutationError = TaskReviewRequiredException(task.id)
+        val model = taskFormViewModel(taskRepository = repository)
+        val image = PickedImage("new.jpg", ByteArray(8), id = "pending")
+        model.addPendingImage(image)
+        val draft = task.toTaskFormData().copy(title = "New title", pendingImages = listOf(image))
+        model.saveExistingTask(task.id, draft)
+        advanceUntilIdle()
+
+        val event = TaskFormSaveEvent.ReviewRequired(task.id)
+        assertEquals(event, model.saveEvent.value)
+        assertTrue(model.consumeSaveEvent(event))
+        assertFalse(model.consumeSaveEvent(event))
+        assertEquals(draft, model.retainedFormDraft.value)
+        assertEquals(listOf(image), model.pendingImages.value)
+        assertFalse(model.isSaving.value)
+        assertTrue(repository.updated.isEmpty())
+    }
+
+    @Test
+    fun deletedEditorKeepsPendingImagesUntilConfirmedAndReportsRetentionOnlyOnce() = runTest(dispatcher) {
+        for (experience in UiExperience.entries) {
+            val original = testTask(id = "deleted", title = "Original")
+            val draft = original.toTaskFormData().copy(title = "Proposed")
+            val model = taskFormViewModel()
+            val image = PickedImage("new.jpg", ByteArray(8), id = "new")
+            model.addPendingImage(image)
+            var submission: TaskFormData? = null
+            val save = if (experience == UiExperience.CLASSIC) "Done" else "Save"
+            ImageComposeScene(width = 480, height = 900) {
+                OpenTasksTheme(uiExperience = experience) {
+                    CreateTaskContent(
+                        currentDate = LocalDate(2026, 12, 11),
+                        editTask = original.copy(isDeleted = true),
+                        retainedFormData = draft,
+                        pendingImages = model.pendingImages.value,
+                        onBack = {}, onSave = { submission = it },
+                    )
+                }
+            }.use { scene ->
+                scene.render().close()
+                scene.clickLabel(save)
+                scene.clickLabel("Cancel")
+                assertEquals(null, submission)
+                scene.clickLabel(save)
+                scene.clickLabel("Save edit without new images")
+            }
+            val form = assertNotNull(submission)
+            assertEquals(original, form.openingTask)
+            assertEquals("Proposed", form.title)
+            assertTrue(form.pendingImages.isEmpty())
+            assertEquals(listOf(image), model.pendingImages.value)
+            model.handleFormWrite(original.id, form, CommittedMutation(TaskWriteResult.DraftRetained))
+            assertTrue(model.pendingImages.value.isEmpty())
+            assertEquals(null, model.retainedFormDraft.value)
+            assertEquals(TaskFormSaveEvent.DraftRetained, model.saveEvent.value)
+            assertTrue(model.consumeSaveEvent(TaskFormSaveEvent.DraftRetained))
+            assertFalse(model.consumeSaveEvent(TaskFormSaveEvent.DraftRetained))
+        }
+    }
+
+    @Test
+    fun deletionDuringCompletionRetainsUnconfirmedImagesAndClosesTheChoice() = runTest(dispatcher) {
+        val original = testTask(id = "series", deadline = 1_778_918_400_000L, recurrenceType = RecurrenceType.DAILY)
+        val model = taskFormViewModel(taskRepository = FakeTaskRepository(listOf(original)))
+        val image = PickedImage("pending.jpg", ByteArray(8), id = "pending")
+        model.addPendingImage(image)
+        val form = original.toTaskFormData().copy(status = TaskStatus.DONE, pendingImages = listOf(image))
+        model.saveExistingTask(original.id, form)
+        advanceUntilIdle()
+        assertNotNull(model.pendingFormCompletion.value)
+        assertEquals(null, model.saveEvent.value)
+        model.handleFormWrite(original.id, form, CommittedMutation(TaskWriteResult.DraftRetained))
+        assertEquals(null, model.pendingFormCompletion.value)
+        assertEquals(null, model.retainedFormDraft.value)
+        assertEquals(listOf(image), model.pendingImages.value)
+        assertEquals(TaskFormSaveEvent.DraftRetained, model.saveEvent.value)
+    }
+
+    @Test
     fun missingRecurringFormTaskRetainsTheSubmittedDraftForAResubmission() = runTest(dispatcher) {
         val viewModel = taskFormViewModel()
         val form = TaskFormData(
@@ -556,6 +672,7 @@ class FormViewModelTest : MainDispatcherRule() {
         viewModel.saveExistingTask("missing", form)
         advanceUntilIdle()
 
+        assertEquals(TaskFormSaveEvent.Missing, viewModel.saveEvent.value)
         assertEquals(form, viewModel.retainedFormDraft.value)
         assertEquals(null, viewModel.pendingFormCompletion.value)
         assertFalse(viewModel.isSaving.value)
@@ -666,6 +783,102 @@ class FormViewModelTest : MainDispatcherRule() {
         assertEquals(1, repository.updated.size)
         assertEquals("countdown", repository.deleted.single().id)
         assertTrue(repository.deleted.single().isDeleted)
+    }
+
+    @Test
+    fun firebaseEditorKeepsOneOpeningGraphWhileCoveredUntilItsScopeEnds() = runTest(dispatcher) {
+        val task = testTask(id = "retained", deadline = computeLocalMillis(2026, 3, 12, 9))
+        val range = StoredTaskRange(localToUtc(requireNotNull(task.deadline)), null)
+        val reads = MutableSharedFlow<TaskEditorSnapshot?>()
+        var starts = 0
+        val repository = object : TaskRepository by FakeTaskRepository() {
+            override fun observeTaskForEditor(id: String) = flow<TaskEditorSnapshot?> {
+                starts++
+                emitAll(reads)
+            }
+        }
+        val binding = CacheBinding("project", "project", "owner", 1, 7, CacheMode.FIREBASE)
+        val session = AccountSessionState.Authenticated(
+            account = AuthenticatedAccount("owner", "owner@example.com"),
+            binding = binding,
+            freshness = AccountSessionFreshness.ONLINE,
+        )
+        val gate = MutexAccountMutationGate()
+        val boundary = AccountBoundaryExecutor(
+            BoundaryAccountRepository(session, gate), AccountBoundaryGuard(WidgetFakeAccountStateStore(binding)), gate,
+        )
+        val model = taskFormViewModel(taskRepository = repository, accountBoundaryExecutor = boundary)
+        model.setTaskId(task.id)
+        runCurrent()
+        assertEquals(0, starts)
+        val editor = backgroundScope.launch { model.destinationState.collect() }
+        runCurrent()
+        reads.emit(TaskEditorSnapshot(task, range))
+        runCurrent()
+        val opening = TaskFormDestinationState.Ready(task, storedRange = range)
+        assertEquals(opening, model.destinationState.value)
+        editor.cancel()
+        advanceTimeBy(6_000)
+        runCurrent()
+        assertEquals(1, reads.subscriptionCount.value)
+        val revised = computeLocalMillis(2026, 3, 13, 9)
+        reads.emit(TaskEditorSnapshot(task.copy(title = "Remote edit", deadline = revised), StoredTaskRange(localToUtc(revised), null)))
+        reads.emit(null)
+        runCurrent()
+        backgroundScope.launch { model.destinationState.collect() }
+        runCurrent()
+        assertEquals(1, starts)
+        assertEquals(opening.afterDeletion(), model.destinationState.value)
+        model.viewModelScope.cancel()
+        runCurrent()
+        assertEquals(0, reads.subscriptionCount.value)
+    }
+
+    @Test
+    fun pocketBaseDeletionRetainsTheOpenEditAsADraftOnlyForItsOriginalServer() = runTest(dispatcher) {
+        withRecords { db ->
+            val binding = CacheBinding("https://sync.example", "instance-a", "owner", 1, 7, CacheMode.POCKETBASE_V1)
+            val owner = binding.syncOwner()
+            RoomAccountStateStore(db).writeCacheBinding(binding)
+            val task = testTask(title = "Original")
+            db.receiveTask(task.toTaskRecord(), 1, owner = owner)
+            val gate = MutexAccountMutationGate()
+            val session = AccountSessionState.Authenticated(
+                AuthenticatedAccount(binding.accountId), binding, AccountSessionFreshness.ONLINE,
+            )
+            val account = BoundaryAccountRepository(session, gate)
+            val store = WidgetFakeAccountStateStore(binding)
+            val executor = AccountBoundaryExecutor(account, AccountBoundaryGuard(store), gate)
+            val model = taskFormViewModel(taskRepository = db.taskWriter(gate), accountBoundaryExecutor = executor)
+            try {
+                model.setTaskId(task.id)
+                val opening = model.destinationState.first { it !is TaskFormDestinationState.Loading }
+                assertTrue(opening is TaskFormDestinationState.Ready)
+                val form = opening.task.toTaskFormData().copy(title = "Local draft", openingTask = opening.task)
+                db.receiveTask(task.copy(isDeleted = true).toTaskRecord(), 2, owner = owner)
+                assertEquals(opening.afterDeletion(), model.destinationState.first { it != opening })
+                model.saveExistingTask(task.id, form)
+                val saved = model.saveEvent.filterNotNull().first()
+                assertEquals(TaskFormSaveEvent.DraftRetained, saved)
+                assertTrue(model.consumeSaveEvent(saved))
+                val draft = db.syncStateDao().conflicts(owner, task.id).single().review()
+                assertTrue(draft.conflict.deleted)
+                assertEquals("Local draft", draft.conflict.mine.title)
+                assertEquals(null, db.taskDao().getTaskById(task.id))
+                assertEquals(0, db.syncStateDao().reviewCount(recordOwner))
+
+                val replacement = binding.copy(serverInstanceId = "instance-b")
+                account.publishState(session.copy(binding = replacement))
+                store.setBinding(replacement)
+                model.saveExistingTask(task.id, form.copy(title = "Stale callback"))
+                val rejected = model.saveEvent.filterNotNull().first()
+                assertTrue(rejected is TaskFormSaveEvent.Error && rejected.error is AccountBoundaryRejectedException)
+                assertEquals(draft, db.syncStateDao().conflicts(owner, task.id).single().review())
+                assertEquals(0, db.syncStateDao().reviewCount(replacement.syncOwner()))
+            } finally {
+                model.viewModelScope.coroutineContext.job.cancelAndJoin()
+            }
+        }
     }
 
     @Test
@@ -1014,6 +1227,7 @@ class FormViewModelTest : MainDispatcherRule() {
         attachmentRepository: FakeAttachmentRepository = FakeAttachmentRepository(),
         attachmentFileStorage: FakeAttachmentFileStorage = FakeAttachmentFileStorage(),
         pendingTaskImageHandoff: PendingTaskImageHandoff = PendingTaskImageHandoff(),
+        accountBoundaryExecutor: AccountBoundaryExecutor? = null,
     ): TaskFormViewModel {
         val scheduler = ScheduleTaskRemindersAction(NotificationScheduler(), taskRepository)
         return TaskFormViewModel(
@@ -1028,6 +1242,7 @@ class FormViewModelTest : MainDispatcherRule() {
             addCategoryAction = AddCategoryAction(categoryRepository),
             pendingTaskImageHandoff = pendingTaskImageHandoff,
             ioDispatcher = dispatcher,
+            accountBoundaryExecutor = accountBoundaryExecutor,
             setTaskShortlistedAction = SetTaskShortlistedAction(taskRepository),
         )
     }

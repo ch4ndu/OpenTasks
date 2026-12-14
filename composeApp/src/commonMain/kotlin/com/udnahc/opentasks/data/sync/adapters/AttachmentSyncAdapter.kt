@@ -1,1302 +1,540 @@
 package com.udnahc.opentasks.data.sync.adapters
 
-import com.udnahc.opentasks.data.attachment.AttachmentFilePolicy
 import com.udnahc.opentasks.data.attachment.AttachmentFileLeaseRecorder
+import com.udnahc.opentasks.data.attachment.AttachmentFilePolicy
 import com.udnahc.opentasks.data.attachment.AttachmentFileStorage
 import com.udnahc.opentasks.data.attachment.AttachmentFileTooLargeException
 import com.udnahc.opentasks.data.attachment.AttachmentImageDecodeException
 import com.udnahc.opentasks.data.attachment.AttachmentTombstoneFileCleanup
-import com.udnahc.opentasks.data.attachment.StoredAttachmentFile
-import com.udnahc.opentasks.data.dao.AttachmentDao
-import com.udnahc.opentasks.data.dao.AttachmentDownloadInstallBasis
-import com.udnahc.opentasks.data.dao.AttachmentTombstoneMergeResult
-import com.udnahc.opentasks.data.dao.TaskDao
-import com.udnahc.opentasks.data.model.ATTACHMENT_KIND_IMAGE
-import com.udnahc.opentasks.data.model.ATTACHMENT_OWNER_TASK
+import com.udnahc.opentasks.data.auth.FirebaseAccountFailure
+import com.udnahc.opentasks.data.auth.FirebaseAccountProblem
+import com.udnahc.opentasks.data.auth.FirebaseException
+import com.udnahc.opentasks.data.auth.FirebaseFailure
+import com.udnahc.opentasks.data.auth.malformed
+import com.udnahc.opentasks.data.database.AppDatabase
+import com.udnahc.opentasks.data.extensions.uuid4
 import com.udnahc.opentasks.data.model.Attachment
 import com.udnahc.opentasks.data.model.AttachmentSyncState
+import com.udnahc.opentasks.data.model.RecordSyncState
+import com.udnahc.opentasks.data.model.SyncCheckpoint
+import com.udnahc.opentasks.data.model.syncStateJson
 import com.udnahc.opentasks.data.model.withSyncState
-import com.udnahc.opentasks.data.sync.BaseSyncAdapter
-import com.udnahc.opentasks.data.sync.AuthoritativeLocalSeedSourceException
-import com.udnahc.opentasks.data.sync.AuthoritativeSeedConflictException
-import com.udnahc.opentasks.data.sync.RemoteMergeResult
-import com.udnahc.opentasks.data.sync.PocketBaseRecordGateway
+import com.udnahc.opentasks.data.settings.RoomAccountStateStore
+import com.udnahc.opentasks.data.sync.FirebaseCursor
+import com.udnahc.opentasks.data.sync.FirebaseKey
+import com.udnahc.opentasks.data.sync.FirebaseNamespaceState
+import com.udnahc.opentasks.data.sync.FirebaseRecord
+import com.udnahc.opentasks.data.sync.FirebaseSyncAdapter
 import com.udnahc.opentasks.data.sync.SyncPassContext
-import com.udnahc.opentasks.data.sync.SyncAdapterException
-import com.udnahc.opentasks.data.sync.SyncDegradedException
-import com.udnahc.opentasks.data.sync.attachmentRecordPayloadSchema
-import com.udnahc.opentasks.data.sync.rethrowSyncAuthenticationRejected
+import com.udnahc.opentasks.data.sync.ensureSyncOwner
+import com.udnahc.opentasks.data.sync.matchesImageType
+import com.udnahc.opentasks.data.sync.recordTransaction
 import com.udnahc.opentasks.data.sync.records.AttachmentRecord
-import com.udnahc.opentasks.data.sync.syncRecordJson
-import com.udnahc.opentasks.data.sync.records.toAttachment
+import com.udnahc.opentasks.data.sync.records.attachment
 import com.udnahc.opentasks.data.sync.records.toAttachmentRecord
-import io.github.agrevster.pocketbaseKotlin.PocketbaseClient
+import com.udnahc.opentasks.data.sync.records.validateImageMetadata
+import com.udnahc.opentasks.data.sync.requirePocketBaseSeedSize
+import com.udnahc.opentasks.domain.action.task.sha256
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.withContext
+import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
-import kotlinx.serialization.json.JsonObject
-import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonPrimitive
-import kotlinx.serialization.json.buildJsonObject
-import kotlinx.serialization.json.contentOrNull
-import kotlinx.serialization.json.decodeFromJsonElement
-import kotlinx.serialization.json.jsonPrimitive
-import kotlin.coroutines.cancellation.CancellationException
-import org.lighthousegames.logging.logging
 
-private val log = logging("AttachmentSyncAdapter")
+internal class AttachmentLocalFileMissingException : IllegalStateException("local_file_missing")
 
-internal class AttachmentFileDownloadException(val statusCode: Int) :
-    IllegalStateException("Attachment file download failed with HTTP $statusCode")
+@Serializable
+private data class ImageIntent(val source: String, val generation: Long? = null)
 
-internal class AttachmentLocalFileMissingException :
-    IllegalStateException("Attachment local file is missing")
-
-private enum class IncomingRecordDisposition {
-    Process,
-    SkipSilently,
-    SkipDegraded,
-}
-
-open class AttachmentSyncAdapter(
-    private val dao: AttachmentDao,
-    private val taskDao: TaskDao,
+internal class AttachmentSyncAdapter(
+    private val database: AppDatabase,
     private val fileStorage: AttachmentFileStorage,
-    private val tombstoneFileCleanup: AttachmentTombstoneFileCleanup =
-        AttachmentTombstoneFileCleanup(dao, fileStorage),
-    private val leaseRecorder: AttachmentFileLeaseRecorder = AttachmentFileLeaseRecorder(dao),
-) : BaseSyncAdapter<Attachment, AttachmentRecord>() {
-
+    private val leaseRecorder: AttachmentFileLeaseRecorder =
+        AttachmentFileLeaseRecorder(database.attachmentDao(), database.syncStateDao()),
+    private val cleanup: AttachmentTombstoneFileCleanup =
+        AttachmentTombstoneFileCleanup(database.attachmentDao(), fileStorage, leaseRecorder),
+) : FirebaseSyncAdapter {
     override val collectionName = "attachments"
-    override val order = 15
-    override val recordPayloadSchema = attachmentRecordPayloadSchema
+    private val dao = database.attachmentDao()
+    private val tasks = database.taskDao()
+    private val states = database.syncStateDao()
+    private val account = RoomAccountStateStore(database)
 
-    override suspend fun getUnsynced() = dao.getUnsynced()
-    override suspend fun getAllOnce() = dao.getAllOnce()
-    override suspend fun getById(localId: String) = dao.findByIdAnyState(localId)
-    override suspend fun markSyncedIfUnchanged(localId: String, updatedAt: Long, isDeleted: Boolean) =
-        dao.markSyncedIfUnchanged(localId, updatedAt, isDeleted)
+    private suspend fun <T> writer(pass: SyncPassContext, block: suspend () -> T): T =
+        database.recordTransaction {
+            // A reserved import still has the local source binding until promotion.
+            if (pass.importId == null) account.ensureSyncOwner(pass)
+            block()
+        }
 
-    override suspend fun updatePbId(localId: String, pbId: String) = dao.updatePbId(localId, pbId)
-    override suspend fun markUnsynced(localId: String) = dao.markUnsynced(localId)
-    override suspend fun hardDeleteLocalNeverSynced(entity: Attachment) {
-        tombstoneFileCleanup.cleanupThenHardDeleteNeverSynced(entity)
+    private suspend fun state(pass: SyncPassContext, id: String) = states.record(pass.owner, collectionName, id)
+
+    private fun stale(): Nothing = throw FirebaseException(FirebaseFailure.STALE)
+
+    private fun RecordSyncState.pointer() = acknowledgedSnapshot?.let {
+        syncStateJson.decodeFromString<AttachmentRecord>(it)
     }
 
-    override suspend fun upsert(entity: Attachment) = dao.upsert(entity)
-    override suspend fun mergeRemoteIfNewer(entity: Attachment): RemoteMergeResult =
-        if (entity.isDeleted) mergeRemoteTombstoneIfNewer(entity) else dao.mergeRemoteIfNewer(entity)
+    private fun RecordSyncState.intent() = original?.let { syncStateJson.decodeFromString<ImageIntent>(it) }
 
-    override fun copyForSyncRecovery(entity: Attachment, remoteId: String, updatedAt: Long): Attachment {
-        val blocked = !entity.isDeleted && (
-            entity.syncState == AttachmentSyncState.BLOCKED ||
-                entity.syncState == AttachmentSyncState.NEEDS_DOWNLOAD ||
-                entity.isRemoteOriginDownloadFailure()
-            )
-        if (blocked) {
-            throw SyncDegradedException(
-                "Cannot rebase an attachment that is blocked or missing its remote-origin file",
-            )
+    private suspend fun replace(old: RecordSyncState?, next: RecordSyncState) {
+        if (!states.replaceRecord(old, next)) stale()
+    }
+
+    private suspend fun checkLocal(row: Attachment, expected: RecordSyncState?) {
+        if (dao.findByIdAnyState(row.id) != row ||
+            expected != null && states.record(expected.owner, collectionName, row.id) != expected ||
+            !row.isDeleted && tasks.getTaskById(row.ownerId) == null) stale()
+    }
+
+    private fun checkParent(parent: FirebaseRecord?, taskId: String, importId: String?) {
+        if (parent == null || parent.id != taskId || parent.fields["isDeleted"] != JsonPrimitive(false) ||
+            importId != null && (parent.importId != importId || parent.revision != 1L)) stale()
+    }
+
+    private suspend fun checkMarker(pass: SyncPassContext) {
+        val marker = pass.namespace.read() ?: stale()
+        if (pass.importId == null) {
+            if (marker.state != FirebaseNamespaceState.READY) stale()
+        } else if (marker.importId != pass.importId || marker.state != FirebaseNamespaceState.IMPORTING) stale()
+    }
+
+    private suspend fun sourceBytes(row: Attachment): ByteArray {
+        if (row.fileSizeBytes > AttachmentFilePolicy.MAX_UPLOAD_BYTES) {
+            throw AttachmentFileTooLargeException(AttachmentFilePolicy.MAX_UPLOAD_BYTES)
         }
-        return entity.copy(
-            pbId = remoteId,
-            updatedAt = updatedAt,
-            isSynced = false,
-            syncState = AttachmentSyncState.LOCAL_ONLY,
-            lastSyncError = null,
+        row.validateImageMetadata()
+        if (row.isDeleted) return byteArrayOf()
+        require(tasks.getTaskById(row.ownerId) != null && !row.awaitingDownload())
+        val bytes = fileStorage.readBytes(row.localPath, AttachmentFilePolicy.MAX_UPLOAD_BYTES)
+            ?: throw AttachmentLocalFileMissingException()
+        require(bytes.size.toLong() == row.fileSizeBytes && matchesImageType(row.mimeType, bytes))
+        return bytes
+    }
+
+    private fun Attachment.awaitingDownload() = syncState == AttachmentSyncState.NEEDS_DOWNLOAD ||
+        syncState == AttachmentSyncState.BLOCKED || lastSyncError?.startsWith("download_") == true
+
+    private fun source(row: Attachment, bytes: ByteArray): String {
+        val canonical = row.copy(
+            localPath = "", thumbnailPath = "", remoteFileName = null, pbId = null,
+            syncState = AttachmentSyncState.LOCAL_ONLY, isSynced = false, lastSyncError = null,
         )
+        return Json.encodeToString(canonical) + sha256(bytes).toHexString()
     }
 
-    private suspend fun mergeRemoteTombstoneIfNewer(entity: Attachment): RemoteMergeResult =
-        when (val merged = dao.mergeRemoteTombstoneIfNewer(entity)) {
-            is AttachmentTombstoneMergeResult.Applied -> {
-                val retained = merged.replaced?.let { previous ->
-                    entity.copy(
-                        localPath = previous.localPath,
-                        thumbnailPath = previous.thumbnailPath,
-                    )
-                } ?: entity
-                tombstoneFileCleanup.retryRetainingRow(retained)
-                RemoteMergeResult.Applied
-            }
-            AttachmentTombstoneMergeResult.KeptLocal -> RemoteMergeResult.KeptLocal
-        }
+    override suspend fun localInventory() = localInventory(checkPocketBasePayload = false)
 
-    override fun localId(entity: Attachment) = entity.id
-    override fun pbId(entity: Attachment) = entity.pbId
-    override fun isDeleted(entity: Attachment) = entity.isDeleted
-    override fun isSynced(entity: Attachment) = entity.isSynced
-    override fun updatedAt(entity: Attachment) = entity.updatedAt
-    override fun recordLocalId(record: AttachmentRecord) = record.localId
-    override fun recordIsDeleted(record: AttachmentRecord) = record.isDeleted
-    override fun recordUpdatedAt(record: AttachmentRecord) = record.updatedAtUtc
-    override fun toRecord(entity: Attachment) = entity.toAttachmentRecord()
-    override fun toEntity(record: AttachmentRecord) = record.toAttachment()
-    override fun recordFromJson(json: JsonObject): AttachmentRecord = gatewayJson.decodeFromJsonElement(json)
-    override fun toJsonBody(entity: Attachment) = syncRecordJson.encodeToString(entity.toAttachmentRecord())
-
-    override suspend fun fetchAllRecords(client: PocketbaseClient) =
-        client.records.getFullList<AttachmentRecord>(collectionName, 200)
-
-    override suspend fun verifyCollection(client: PocketbaseClient) {
-        client.records.getList<AttachmentRecord>(collectionName, 1, 1, skipTotal = true)
-    }
-
-    override suspend fun createRecord(client: PocketbaseClient, body: String): AttachmentRecord =
-        throw SyncAdapterException("Attachment creates must use the guarded multipart gateway")
-
-    override suspend fun updateRecord(client: PocketbaseClient, pbId: String, body: String): AttachmentRecord =
-        throw SyncAdapterException("Attachment updates must use the guarded multipart gateway")
-
-    override suspend fun findRecordByLocalId(client: PocketbaseClient, localId: String): AttachmentRecord? =
-        throw SyncAdapterException("Attachment lookup must use the structured guarded gateway")
-
-    override suspend fun pullAll(client: PocketbaseClient) = pullAll(standalonePassContext(client))
-
-    override suspend fun pullAll(pass: SyncPassContext) {
-        tombstoneFileCleanup.retryAllRetainingRows()
-        val taskSnapshot = taskDao.getAllTasksOnce()
-        val activeTaskIds = taskSnapshot.filterNot { it.isDeleted }.map { it.id }.toSet()
-        val allTaskIds = taskSnapshot.map { it.id }.toSet()
-        val client = pass.client
-        val remoteRecords = if (allowsTestOnlyLegacySdkWrites()) {
-            fetchAllRecords(client)
-        } else {
-            fetchAllRecordsThroughGateway(requirePassGateway(pass))
-        }
-        val gateway = if (allowsTestOnlyLegacySdkWrites()) null else requirePassGateway(pass)
-        val localSnapshot = getAllOnce()
-        val localById = localSnapshot.associateBy { it.id }
-        var degraded = false
-        for (record in remoteRecords) {
-            val local = localById[record.localId]
-            when (
-                validateIncomingRecord(
-                    record,
-                    local,
-                    activeTaskIds,
-                    allTaskIds,
-                    allowNormalConflictRecovery = pass.allowNormalConflictRecovery,
-                )
-            ) {
-                IncomingRecordDisposition.Process -> Unit
-                IncomingRecordDisposition.SkipSilently -> continue
-                IncomingRecordDisposition.SkipDegraded -> {
-                    log.w { "Attachment pull skipped an invalid remote row" }
-                    degraded = true
-                    continue
-                }
-            }
-            if (pass.allowNormalConflictRecovery &&
-                local != null &&
-                record.updatedAtUtc == local.updatedAt &&
-                !equalTimestampMetadataMatches(local, record) &&
-                (record.isDeleted && record.file.isNullOrBlank() ||
-                    !record.isDeleted && !record.file.isNullOrBlank())
-            ) {
-                val remoteId = record.id?.trim()?.takeIf(String::isNotBlank)
-                    ?: throw SyncDegradedException("Remote attachment conflict has no record id")
-                val recovered = recoverLocalAfterEqualConflict(
-                    pass = pass,
-                    localId = record.localId,
-                    remote = record.toRemoteJson(),
-                    remoteId = remoteId,
-                    remoteUpdatedAt = record.updatedAtUtc,
-                )
-                if (recovered != null) continue
-            }
-            val installBasis = captureDownloadInstallBasis(record, local)
-            val skipIncoming = try {
-                shouldSkipIncomingRecord(record, local, installBasis)
+    suspend fun localInventory(checkPocketBasePayload: Boolean): Map<String, String> =
+        dao.getAllOnce().sortedBy { it.id }.associate { row ->
+            val fingerprint = try {
+                source(row, sourceBytes(row))
             } catch (error: CancellationException) {
                 throw error
-            } catch (_: SyncDegradedException) {
-                log.w { "Attachment pull skipped a conflicting remote row" }
-                degraded = true
-                true
+            } catch (_: Exception) {
+                throw FirebaseAccountProblem(FirebaseAccountFailure.INVALID_FILE)
             }
-            if (skipIncoming) continue
-            val incoming = record.toAttachment()
-            if (record.isDeleted) {
-                upsertRemoteTombstone(incoming, local)
-                continue
-            }
-            if (record.file.isNullOrBlank()) {
-                log.w { "Active remote attachment has no file; retaining local files" }
-                upsertRemoteDownloadFailure(
-                    incoming,
-                    SyncAdapterException("Active remote attachment has no file"),
-                    local,
-                )
-                degraded = true
-                continue
-            }
-            if (record.fileSizeBytes > AttachmentFilePolicy.MAX_UPLOAD_BYTES || record.kind != ATTACHMENT_KIND_IMAGE) {
-                upsertRemotePolicyBlock(incoming, local)
-                continue
-            }
-            val healthySameFile = installBasis?.allowsEqualTimestampRepair != true &&
-                local?.let {
-                    it.isSynced &&
-                        it.syncState == AttachmentSyncState.SYNCED &&
-                        it.remoteFileName == record.file &&
-                        hasCompleteLocalFiles(it)
-                } == true
-            if (healthySameFile) {
-                upsertRemoteSameFile(incoming)
-                continue
-            }
-            try {
-                val recordId = record.id ?: throw SyncAdapterException("Remote attachment has no record id")
-                val bytes = if (gateway != null) {
-                    val response = gateway.downloadProtectedFile(recordId, record.file)
-                    if (!response.isSuccess) throw AttachmentFileDownloadException(response.status.value)
-                    response.body ?: throw AttachmentFileDownloadException(response.status.value)
+            if (checkPocketBasePayload) {
+                // Only the pointer is sent. Reserve a UUID and the widest possible generation before upload.
+                val pointer = if (row.isDeleted) {
+                    row.toAttachmentRecord("", null)
                 } else {
-                    throw SyncAdapterException("Protected attachment downloads require the owner-scoped gateway")
+                    row.toAttachmentRecord("0".repeat(36), Long.MAX_VALUE.toString())
                 }
-                val stored = fileStorage.storeRemoteImage(record.file, bytes)
-                upsertRemoteDownloadSuccess(incoming, stored, local, installBasis)
+                requirePocketBaseSeedSize(Json.encodeToString(pointer))
+            }
+            row.id to fingerprint
+        }
+
+    override suspend fun pull(pass: SyncPassContext) {
+        account.ensureSyncOwner(pass)
+        var checkedMarker = false
+        suspend fun ensureReady() {
+            if (!checkedMarker) {
+                checkMarker(pass)
+                checkedMarker = true
+            }
+        }
+        var cursor = states.checkpoint(pass.owner, collectionName)?.let { FirebaseCursor(it.changedAt) }
+        do {
+            val page = pass.gateway.page(collectionName, cursor)
+            val rows = page.records.map { it to it.attachment() }
+            if (rows.isNotEmpty()) ensureReady()
+            if (rows.isNotEmpty()) writer(pass) {
+                for ((remote, record) in rows) merge(pass, remote, record)
+                states.putCheckpoint(SyncCheckpoint(pass.owner, collectionName, requireNotNull(page.last).changedAt))
+            }
+            cursor = page.last
+        } while (page.hasMore)
+
+        cleanup.retryAllRetainingRows()
+        val byId = states.records(pass.owner, collectionName).associateBy { it.id }
+        for (row in dao.getAllOnce()) {
+            val saved = byId[row.id] ?: continue
+            if (row.isDeleted) continue
+            if (saved.downloadVersion != null) {
+                if (!row.awaitingDownload()) stale()
+                ensureReady()
+                download(pass, row, saved)
+            } else if (row.isSynced && saved.uploadVersion == null &&
+                (row.localPath.isBlank() || row.thumbnailPath.isBlank() ||
+                    !fileStorage.exists(row.localPath) || !fileStorage.exists(row.thumbnailPath))) {
+                ensureReady()
+                val pointer = saved.pointer() ?: malformed()
+                if (pointer.isDeleted || row.remoteFileName != pointer.version) malformed()
+                val retry = saved.copy(downloadVersion = pointer.version)
+                val pending = row.withSyncState(AttachmentSyncState.NEEDS_DOWNLOAD)
+                writer(pass) {
+                    checkLocal(row, saved)
+                    replace(saved, retry)
+                    dao.update(pending)
+                }
+                download(pass, pending, retry)
+            }
+        }
+    }
+
+    // A locally deleted graph wins even when a delayed child page arrives after the task page.
+    private suspend fun merge(pass: SyncPassContext, remote: FirebaseRecord, record: AttachmentRecord) {
+        val old = state(pass, record.id)
+        if (old != null && old.acknowledgedRevision >= remote.revision) {
+            if (old.acknowledgedRevision == remote.revision && old.pointer() != record) malformed()
+            return
+        }
+        val local = dao.findByIdAnyState(record.id)
+        if (local != null && (local.ownerId != record.ownerId || local.ownerType != record.ownerType ||
+                local.kind != record.kind)) malformed()
+        val current = old ?: RecordSyncState(pass.owner, collectionName, record.id)
+        if (record.isDeleted) {
+            dao.upsert(record.toAttachment(local))
+            replace(old, acknowledged(current, remote, record))
+            return
+        }
+        val parent = tasks.findTaskByIdAnyState(record.ownerId) ?: stale()
+        if (local?.isDeleted == true || parent.isDeleted) {
+            val deleted = (local ?: record.toAttachment()).copy(
+                isDeleted = true, lastSyncError = null,
+                updatedAt = maxOf(local?.updatedAt ?: record.updatedAt, parent.updatedAt),
+            ).withSyncState(AttachmentSyncState.LOCAL_ONLY)
+            dao.upsert(deleted)
+            replace(old, current.copy(
+                acknowledgedRevision = remote.revision, acknowledgedSnapshot = syncStateJson.encodeToString(record),
+                downloadVersion = null,
+            ))
+            return
+        }
+        if (local != null && !local.isSynced && (current.downloadVersion == null || !local.awaitingDownload())) {
+            // A lost pointer acknowledgement is verified against local bytes by push.
+            if (current.uploadVersion != record.version || current.pendingOperationId != remote.operationId ||
+                current.pendingRevision != remote.revision || local.toAttachmentRecord(record.version, record.generation) != record
+            ) stale()
+            return
+        }
+        val previous = current.pointer()
+        val sameFile = previous != null && previous.version == record.version && previous.generation == record.generation
+        if (previous != null && previous.version == record.version &&
+            (!sameFile || previous.mimeType != record.mimeType || previous.fileSizeBytes != record.fileSizeBytes)) malformed()
+        val keep = sameFile && local?.isSynced == true && local.remoteFileName == record.version
+        val next = record.toAttachment(local)
+        dao.upsert(if (keep) next.withSyncState(AttachmentSyncState.SYNCED) else next)
+        replace(old, acknowledged(current, remote, record).copy(downloadVersion = if (keep) null else record.version))
+    }
+
+    private suspend fun download(pass: SyncPassContext, row: Attachment, saved: RecordSyncState) {
+        val pointer = saved.pointer() ?: malformed()
+        if (pointer.isDeleted || pointer.version != saved.downloadVersion || pointer.ownerId != row.ownerId) malformed()
+        try {
+            val remote = pass.gateway.read(collectionName, row.id) ?: stale()
+            if (remote.revision != saved.acknowledgedRevision || remote.attachment() != pointer) stale()
+            checkLocal(row, saved)
+            val bytes = pass.images.download(pointer, remote.importId)
+            val stored = fileStorage.storeRemoteImage(pointer.fileName, bytes)
+            val paths = listOf(stored.localPath, stored.thumbnailPath)
+            try {
+                leaseRecorder.lease(paths)
+                if (stored.fileSizeBytes > AttachmentFilePolicy.MAX_UPLOAD_BYTES) {
+                    throw AttachmentFileTooLargeException(AttachmentFilePolicy.MAX_UPLOAD_BYTES)
+                }
+                if (paths.any(String::isBlank) || stored.localPath == stored.thumbnailPath ||
+                    !fileStorage.exists(stored.localPath) || !fileStorage.exists(stored.thumbnailPath)
+                ) throw AttachmentImageDecodeException()
+                val latest = pass.gateway.read(collectionName, row.id) ?: stale()
+                if (latest.revision != remote.revision || latest.importId != remote.importId ||
+                    latest.operationId != remote.operationId || latest.attachment() != pointer) stale()
+                checkParent(pass.gateway.task(row.ownerId), row.ownerId, null)
+                val replacement = pointer.toAttachment().copy(
+                    localPath = stored.localPath, thumbnailPath = stored.thumbnailPath,
+                    fileName = stored.fileName, fileSizeBytes = stored.fileSizeBytes, mimeType = stored.mimeType,
+                    width = stored.width, height = stored.height,
+                ).withSyncState(AttachmentSyncState.SYNCED)
+                writer(pass) {
+                    checkLocal(row, saved)
+                    leaseRecorder.lease(listOf(row.localPath, row.thumbnailPath).filterNot(paths::contains))
+                    dao.update(replacement)
+                    check(dao.findByIdAnyState(row.id) == replacement)
+                    replace(saved, saved.copy(downloadVersion = null))
+                }
+            } finally {
+                withContext(NonCancellable) { cleanup.retryLeasedPaths(paths) }
+            }
+            cleanup.retryRecordedFileCleanup()
+        } catch (error: CancellationException) {
+            throw error
+        } catch (error: Exception) {
+            fail(pass, row, error, downloading = true)
+            throw error
+        }
+    }
+
+    private suspend fun fail(pass: SyncPassContext, row: Attachment, error: Exception, downloading: Boolean) {
+        if (error is FirebaseException && error.failure in setOf(FirebaseFailure.REJECTED, FirebaseFailure.STALE)) return
+        val code = when {
+            error is AttachmentImageDecodeException -> "blocked_decode_failed"
+            error is AttachmentLocalFileMissingException -> "local_file_missing"
+            error is AttachmentFileTooLargeException ||
+                error is FirebaseException && error.failure == FirebaseFailure.TOO_LARGE -> "blocked_policy"
+            downloading -> "download_failed"
+            else -> "upload_failed"
+        }
+        val status = if (code.startsWith("blocked_")) AttachmentSyncState.BLOCKED else AttachmentSyncState.FAILED
+        writer(pass) {
+            if (dao.findByIdAnyState(row.id) == row && (!downloading || state(pass, row.id)?.downloadVersion != null)) {
+                dao.markSyncFailed(row.id, status.name, code)
+            }
+        }
+    }
+
+    override suspend fun push(pass: SyncPassContext) {
+        account.ensureSyncOwner(pass)
+        val (deleted, active) = dao.getUnsynced().partition { it.isDeleted }
+        for (row in deleted) publish(pass, row, sourceBytes(row))
+        retryCleanup(pass)
+        for (row in active) {
+            if (row.awaitingDownload() || state(pass, row.id)?.downloadVersion != null) continue
+            try {
+                publish(pass, row, sourceBytes(row))
             } catch (error: CancellationException) {
                 throw error
             } catch (error: Exception) {
-                error.rethrowSyncAuthenticationRejected()
-                log.e { "Attachment download failed" }
-                if (error is AttachmentFileTooLargeException) {
-                    upsertRemotePolicyBlock(incoming, local)
-                } else {
-                    upsertRemoteDownloadFailure(incoming, error, local)
-                }
+                fail(pass, row, error, downloading = false)
+                throw error
             }
         }
-        if (degraded) {
-            throw SyncDegradedException(ATTACHMENT_PULL_DEGRADED_MESSAGE)
-        }
-        recoverMissingRemoteRows(remoteRecords, localSnapshot, pass)
     }
 
-    private fun validateIncomingRecord(
-        record: AttachmentRecord,
-        local: Attachment?,
-        activeTaskIds: Set<String>,
-        allTaskIds: Set<String>,
-        allowNormalConflictRecovery: Boolean,
-    ): IncomingRecordDisposition {
-        val supported = record.localId.isNotBlank() &&
-            record.ownerType == ATTACHMENT_OWNER_TASK &&
-            record.kind == ATTACHMENT_KIND_IMAGE
-        val identityMatches = local == null ||
-            (local.ownerType == record.ownerType && local.ownerId == record.ownerId && local.kind == record.kind)
-        if (!record.isDeleted) {
-            if (allowNormalConflictRecovery &&
-                local?.isDeleted == true &&
-                supported &&
-                identityMatches &&
-                !record.id.isNullOrBlank() &&
-                record.ownerId in allTaskIds &&
-                local.updatedAt >= record.updatedAtUtc
-            ) {
-                return IncomingRecordDisposition.Process
+    private suspend fun publish(pass: SyncPassContext, row: Attachment, bytes: ByteArray) {
+        val key = FirebaseKey(collectionName, row.id)
+        val parent = FirebaseKey("tasks", row.ownerId)
+        val old = state(pass, row.id)
+        val current = old ?: RecordSyncState(pass.owner, collectionName, row.id)
+        val remote = pass.gateway.read(collectionName, row.id)
+        val existing = remote?.attachment()
+        if (existing != null && existing.ownerId != row.ownerId) malformed()
+        if (current.acknowledgedRevision > (remote?.revision ?: 0L)) stale()
+        if (remote != null && remote.revision == current.acknowledgedRevision && existing != current.pointer()) malformed()
+        if (remote != null && existing != null && (pass.importId != null || existing.isDeleted || !row.isDeleted)) {
+            if (pass.importId != null) {
+                verifyImported(pass, row, bytes, remote)
+                return
             }
-            return if (supported && identityMatches && record.ownerId in activeTaskIds) {
-                IncomingRecordDisposition.Process
-            } else {
-                IncomingRecordDisposition.SkipDegraded
+            checkMarker(pass)
+            if (!existing.isDeleted) {
+                val intent = current.intent() ?: stale()
+                if (current.uploadVersion != existing.version || current.pendingOperationId != remote.operationId ||
+                    current.pendingRevision != remote.revision || remote.importId != null ||
+                    intent.generation?.toString() != existing.generation || intent.source != source(row, bytes) ||
+                    row.toAttachmentRecord(existing.version, existing.generation) != existing ||
+                    !pass.images.download(existing, null).contentEquals(bytes)) stale()
+                checkParent(pass.gateway.task(row.ownerId), row.ownerId, null)
             }
-        }
-        if (local != null) {
-            return if (supported && identityMatches) {
-                IncomingRecordDisposition.Process
-            } else {
-                IncomingRecordDisposition.SkipDegraded
+            writer(pass) {
+                checkLocal(row, old)
+                if (existing.isDeleted) merge(pass, remote, existing)
+                else acknowledgeRow(row, old, current, remote, existing)
             }
-        }
-        return if (supported && record.ownerId in allTaskIds) {
-            IncomingRecordDisposition.Process
-        } else {
-            IncomingRecordDisposition.SkipSilently
-        }
-    }
-
-    internal suspend fun upsertRemoteDownloadFailure(
-        incoming: Attachment,
-        error: Throwable,
-        local: Attachment? = null,
-    ) {
-        val (syncState, errorCode) = when (error) {
-            is AttachmentImageDecodeException -> AttachmentSyncState.BLOCKED to "blocked_decode_failed"
-            is AttachmentFileDownloadException -> AttachmentSyncState.FAILED to error.downloadErrorCode()
-            else -> AttachmentSyncState.FAILED to "download_failed"
-        }
-        dao.mergeRemoteWithRetainedFilesIfNewer(incoming, syncState, errorCode)
-    }
-
-    internal suspend fun upsertRemotePolicyBlock(
-        incoming: Attachment,
-        local: Attachment? = null,
-    ) {
-        dao.mergeRemoteWithRetainedFilesIfNewer(
-            incoming,
-            AttachmentSyncState.BLOCKED,
-            "blocked_policy",
-        )
-    }
-
-    internal suspend fun upsertRemoteSameFile(incoming: Attachment) {
-        dao.mergeSameFileRemoteIfNewer(incoming)
-    }
-
-    internal suspend fun upsertRemoteDownloadSuccess(
-        incoming: Attachment,
-        stored: StoredAttachmentFile,
-        local: Attachment?,
-        basis: AttachmentDownloadInstallBasis? = null,
-    ) {
-        val replacement = incoming.copy(
-            localPath = stored.localPath,
-            thumbnailPath = stored.thumbnailPath,
-            fileName = stored.fileName,
-            mimeType = stored.mimeType,
-            fileSizeBytes = stored.fileSizeBytes,
-            width = stored.width,
-            height = stored.height,
-        ).withSyncState(AttachmentSyncState.SYNCED)
-        val candidatePaths = replacement.filePaths()
-        try {
-            leaseRecorder.lease(candidatePaths)
-            dao.installDownloadedRemoteIfNewer(
-                replacement,
-                basis ?: local?.let { AttachmentDownloadInstallBasis(it, false) },
-            )
-        } catch (error: CancellationException) {
-            resolveDownloadInstall(replacement)
-            throw error
-        } catch (error: Exception) {
-            resolveDownloadInstall(replacement)
-            throw error
-        }
-        when (resolveDownloadInstall(replacement)) {
-            DownloadInstallState.Committed,
-            DownloadInstallState.Kept,
-            -> Unit
-            DownloadInstallState.Unknown ->
-                throw SyncAdapterException("Attachment install state could not be verified")
-        }
-    }
-
-    internal suspend fun shouldSkipIncomingRecord(
-        record: AttachmentRecord,
-        local: Attachment?,
-        installBasis: AttachmentDownloadInstallBasis? = null,
-    ): Boolean {
-        if (record.isDeleted && !record.file.isNullOrBlank()) {
-            throw SyncDegradedException("Attachment tombstone retained a remote file")
-        }
-        if (local == null) return false
-        if (record.updatedAtUtc < local.updatedAt) return true
-        if (record.updatedAtUtc == local.updatedAt && !equalTimestampMetadataMatches(local, record)) {
-            throw SyncDegradedException("Attachment has an equal-timestamp divergent metadata payload")
-        }
-        if (record.updatedAtUtc > local.updatedAt) return false
-        val localFileMissing = (installBasis ?: captureDownloadInstallBasis(record, local))
-            ?.allowsEqualTimestampRepair == true
-        val retryRemoteDownload = local.syncState == AttachmentSyncState.NEEDS_DOWNLOAD ||
-            local.isRemoteOriginDownloadFailure()
-        return !localFileMissing && !retryRemoteDownload
-    }
-
-    private suspend fun captureDownloadInstallBasis(
-        record: AttachmentRecord,
-        local: Attachment?,
-    ): AttachmentDownloadInstallBasis? {
-        if (local == null ||
-            local.isDeleted ||
-            record.isDeleted ||
-            record.file.isNullOrBlank() ||
-            record.id.isNullOrBlank() ||
-            local.pbId != record.id ||
-            local.updatedAt != record.updatedAtUtc ||
-            local.remoteFileName != record.file ||
-            !equalTimestampMetadataMatches(local, record) ||
-            !local.isSynced ||
-            local.syncState != AttachmentSyncState.SYNCED
-        ) {
-            return null
-        }
-        return AttachmentDownloadInstallBasis(
-            expectedLocal = local,
-            allowsEqualTimestampRepair = !hasCompleteLocalFiles(local),
-        )
-    }
-
-    private suspend fun hasCompleteLocalFiles(attachment: Attachment): Boolean =
-        attachment.localPath.isNotBlank() &&
-            attachment.thumbnailPath.isNotBlank() &&
-            fileStorage.exists(attachment.localPath) &&
-            fileStorage.exists(attachment.thumbnailPath)
-
-    /**
-     * Attachment bytes and their derived local media details are not stable
-     * across platform decoders/encoders. Compare only metadata that is
-     * durably canonical on both the local row and PocketBase record; the
-     * active server-owned `file` is intentionally excluded.
-     */
-    private fun equalTimestampMetadataMatches(local: Attachment, remote: AttachmentRecord): Boolean =
-        local.canonicalSyncMetadata() == remote.toAttachment().canonicalSyncMetadata()
-
-    private fun Attachment.canonicalSyncMetadata(): JsonObject =
-        JsonObject(toBody().filterKeys { it in CANONICAL_SYNC_METADATA_KEYS })
-
-    private fun AttachmentRecord.toRemoteJson(): JsonObject = buildJsonObject {
-        put("id", JsonPrimitive(id ?: ""))
-        toAttachment().toBody().forEach { (key, value) -> put(key, value) }
-        put("file", file?.let(::JsonPrimitive) ?: JsonNull)
-    }
-
-    /** Active attachment responses carry a server-generated file name separately from metadata. */
-    override fun canonicalPayloadEquals(local: JsonObject, remote: JsonObject): Boolean =
-        runCatching {
-            attachmentRecordPayloadSchema.project(
-                local,
-                requireId = false,
-                ignoredFields = setOf("file"),
-            ) == attachmentRecordPayloadSchema.project(
-                remote,
-                requireId = true,
-                ignoredFields = setOf("file"),
-            )
-        }.getOrDefault(false)
-
-    internal suspend fun upsertRemoteTombstone(incoming: Attachment, local: Attachment?) {
-        mergeRemoteIfNewer(incoming.withSyncState(AttachmentSyncState.SYNCED))
-    }
-
-    private suspend fun resolveDownloadInstall(replacement: Attachment): DownloadInstallState =
-        withContext(NonCancellable) {
-            val persisted = try {
-                dao.findByIdAnyState(replacement.id)
-            } catch (_: Exception) {
-                return@withContext DownloadInstallState.Unknown
-            }
-            val state = when {
-                persisted == replacement -> DownloadInstallState.Committed
-                persisted?.filePaths().orEmpty().none(replacement.filePaths()::contains) ->
-                    DownloadInstallState.Kept
-                else -> DownloadInstallState.Unknown
-            }
-            if (state != DownloadInstallState.Unknown) {
-                tombstoneFileCleanup.retryLeasedPaths(replacement.filePaths())
-                tombstoneFileCleanup.retryRecordedFileCleanup()
-            }
-            state
-        }
-
-    private fun Attachment.filePaths(): List<String> = listOf(localPath, thumbnailPath)
-
-    private enum class DownloadInstallState {
-        Committed,
-        Kept,
-        Unknown,
-    }
-
-    override suspend fun pushAll(client: PocketbaseClient) = pushAll(standalonePassContext(client))
-
-    override suspend fun pushAll(pass: SyncPassContext) {
-        pushAttachments(pass, seedMode = false, allowRemoteMerge = true)
-    }
-
-    /**
-     * Seed mode preserves never-synced tombstones so the replacement server
-     * receives durable deletion metadata. Normal sync retains the local-only
-     * cleanup shortcut before any parent or gateway work.
-     */
-    override suspend fun seedAll(client: PocketbaseClient) = seedAll(standalonePassContext(client))
-
-    override suspend fun seedAll(pass: SyncPassContext) {
-        pushAttachments(pass, seedMode = true, allowRemoteMerge = true)
-    }
-
-    override suspend fun seedAllAuthoritative(client: PocketbaseClient) =
-        seedAllAuthoritative(standalonePassContext(client))
-
-    override suspend fun seedAllAuthoritative(pass: SyncPassContext) {
-        pushAttachments(pass, seedMode = true, allowRemoteMerge = false)
-    }
-
-    override suspend fun validateLocalSeedSource() {
-        for (attachment in getAllOnce()) {
-            validateAttachmentSeedSource(attachment)
-        }
-    }
-
-    private suspend fun pushAttachments(
-        pass: SyncPassContext,
-        seedMode: Boolean,
-        allowRemoteMerge: Boolean,
-    ) {
-        val failures = mutableListOf<Throwable>()
-        for (snapshot in getUnsynced()) {
-            var attachment = snapshot
-            try {
-                if (!seedMode && attachment.isDeleted && attachment.pbId == null) {
-                    val gateway = requirePassGateway(pass)
-                    val remote = findAttachmentRecordByLocalId(gateway, attachment.id)
-                    if (remote == null) {
-                        hardDeleteLocalNeverSynced(attachment)
-                        continue
-                    }
-                    val validatedRemote = validateAttachmentPreflightResponse(remote, attachment, null)
-                        ?: throw SyncDegradedException(ATTACHMENT_TOMBSTONE_RECOVERY_DEGRADED_MESSAGE)
-                    val record = recordFromJson(validatedRemote)
-                    val remoteId = remote["id"]?.jsonPrimitive?.contentOrNull
-                        ?.takeIf(String::isNotBlank)
-                        ?: throw SyncDegradedException(ATTACHMENT_TOMBSTONE_RECOVERY_DEGRADED_MESSAGE)
-                    val identityMatches = record.localId == attachment.id &&
-                        record.ownerType == attachment.ownerType &&
-                        record.ownerId == attachment.ownerId &&
-                        record.kind == attachment.kind
-                    if (!identityMatches) {
-                        throw SyncDegradedException(ATTACHMENT_TOMBSTONE_RECOVERY_DEGRADED_MESSAGE)
-                    }
-                    val adopted = dao.adoptRemoteIdentityForTombstoneIfUnchanged(
-                        id = attachment.id,
-                        updatedAt = attachment.updatedAt,
-                        pbId = remoteId,
-                    )
-                    if (adopted == 0) continue
-                    attachment = attachment.copy(pbId = remoteId)
-                }
-                if (!allowRemoteMerge) validateAttachmentSeedSource(attachment)
-                if (!shouldPush(attachment)) continue
-                pushOne(
-                    pass = pass,
-                    attachment = attachment,
-                    allowRemoteMerge = allowRemoteMerge,
-                    allowConflictRecovery = !seedMode && pass.allowNormalConflictRecovery,
-                )
-            } catch (e: Exception) {
-                if (e is CancellationException) throw e
-                e.rethrowSyncAuthenticationRejected()
-                if (e is AuthoritativeSeedConflictException) throw e
-                if (e is AuthoritativeLocalSeedSourceException) throw e
-                log.e { "Attachment push failed" }
-                failures += e
-                dao.markSyncFailed(
-                    attachment.id,
-                    AttachmentSyncState.FAILED.name,
-                    if (e is AttachmentLocalFileMissingException) "local_file_missing" else "sync_failed",
-                )
-            }
-        }
-        if (failures.isNotEmpty()) {
-            throw SyncAdapterException("Failed to push $collectionName", failures.first())
-        }
-    }
-
-    override suspend fun isSeedComplete(rows: List<JsonObject>): Boolean =
-        super.isSeedComplete(rows) && rows.all { row ->
-            val record = runCatching { recordFromJson(validateRecordPayload(row)) }.getOrNull()
-                ?: return@all false
-            if (record.isDeleted) record.file.isNullOrBlank() else !record.file.isNullOrBlank()
-        }
-
-    /** PocketBase assigns active attachment file names, so only that server-owned field may differ on resume. */
-    override suspend fun validateSeedInventory(rows: List<JsonObject>): Boolean {
-        for (row in rows) {
-            val record = runCatching {
-                recordFromJson(validateRecordPayload(row))
-            }.getOrElse { return false }
-            val local = getById(record.localId) ?: return false
-            when {
-                record.updatedAtUtc > local.updatedAt -> return false
-                record.updatedAtUtc == local.updatedAt &&
-                    !attachmentSeedPayloadEquals(local, row, record.isDeleted) -> return false
-                record.isDeleted && !record.file.isNullOrBlank() -> return false
-            }
-        }
-        return true
-    }
-
-    private fun attachmentSeedPayloadEquals(
-        local: Attachment,
-        remote: JsonObject,
-        isDeleted: Boolean,
-    ): Boolean {
-        val localBody = JsonObject(local.toBody()).let { body ->
-            if (isDeleted) body else JsonObject(body.filterKeys { it != "file" })
-        }
-        val remoteBody = if (isDeleted) remote else JsonObject(remote.filterKeys { it != "file" })
-        return canonicalPayloadEquals(localBody, remoteBody)
-    }
-
-    private suspend fun shouldPush(attachment: Attachment): Boolean {
-        if (attachment.isDeleted) return true
-        if (attachment.syncState == AttachmentSyncState.BLOCKED ||
-            attachment.syncState == AttachmentSyncState.NEEDS_DOWNLOAD ||
-            attachment.isRemoteOriginDownloadFailure()
-        ) {
-            return false
-        }
-        return true
-    }
-
-    private fun Attachment.isRemoteOriginDownloadFailure(): Boolean =
-        !isDeleted && (lastSyncError == "download_failed" || lastSyncError?.startsWith("download_http_") == true)
-
-    private suspend fun validateAttachmentSeedSource(attachment: Attachment) {
-        if (attachment.isDeleted) return
-        val parent = if (attachment.ownerType == ATTACHMENT_OWNER_TASK) {
-            taskDao.findTaskByIdAnyState(attachment.ownerId)
-        } else {
-            null
-        }
-        if (attachment.syncState == AttachmentSyncState.BLOCKED ||
-            attachment.syncState == AttachmentSyncState.NEEDS_DOWNLOAD ||
-            attachment.isRemoteOriginDownloadFailure() ||
-            attachment.id.isBlank() ||
-            attachment.ownerId.isBlank() ||
-            attachment.ownerType != ATTACHMENT_OWNER_TASK ||
-            attachment.kind != ATTACHMENT_KIND_IMAGE ||
-            parent == null ||
-            parent.isDeleted
-        ) {
-            throw AuthoritativeLocalSeedSourceException()
-        }
-        val bytes = try {
-            fileStorage.readBytes(attachment.localPath, AttachmentFilePolicy.MAX_UPLOAD_BYTES)
-        } catch (error: CancellationException) {
-            throw error
-        } catch (_: Exception) {
-            throw AuthoritativeLocalSeedSourceException()
-        }
-        if (bytes == null) throw AuthoritativeLocalSeedSourceException()
-    }
-
-    private fun AttachmentFileDownloadException.downloadErrorCode(): String =
-        when (statusCode) {
-            in 300..399 -> "download_http_3xx"
-            in 400..499 -> "download_http_4xx"
-            in 500..599 -> "download_http_5xx"
-            else -> "download_http_other"
-        }
-
-    private suspend fun pushOne(
-        pass: SyncPassContext,
-        attachment: Attachment,
-        allowRemoteMerge: Boolean,
-        allowConflictRecovery: Boolean,
-    ) {
-        val body = JsonObject(attachment.toBody())
-        if (attachment.isDeleted) {
-            pushAttachmentTombstone(
-                pass,
-                attachment,
-                body,
-                allowRemoteMerge,
-                allowConflictRecovery,
-            )
             return
         }
 
-        if (attachment.id.isBlank() ||
-            attachment.ownerId.isBlank() ||
-            attachment.ownerType != ATTACHMENT_OWNER_TASK ||
-            attachment.kind != ATTACHMENT_KIND_IMAGE
-        ) {
-            if (!allowRemoteMerge) throw AuthoritativeLocalSeedSourceException()
-            throw SyncDegradedException(ATTACHMENT_ACTIVE_IDENTITY_DEGRADED_MESSAGE)
-        }
-        val parent = taskDao.findTaskByIdAnyState(attachment.ownerId)
-        if (parent == null || parent.isDeleted) {
-            if (!allowRemoteMerge) throw AuthoritativeLocalSeedSourceException()
-            throw SyncDegradedException(ATTACHMENT_ACTIVE_PARENT_DEGRADED_MESSAGE)
-        }
-        if (parent.pbId.isNullOrBlank()) {
-            if (!allowRemoteMerge) throw AuthoritativeLocalSeedSourceException()
-            return
-        }
-
-        val bytes = try {
-            fileStorage.readBytes(attachment.localPath, AttachmentFilePolicy.MAX_UPLOAD_BYTES)
-        } catch (error: CancellationException) {
-            throw error
-        } catch (error: Exception) {
-            if (!allowRemoteMerge) throw AuthoritativeLocalSeedSourceException()
-            throw error
-        }
-        if (bytes == null) {
-            if (!allowRemoteMerge) throw AuthoritativeLocalSeedSourceException()
-            dao.markSyncFailed(attachment.id, AttachmentSyncState.FAILED.name, "local_file_missing")
-            throw AttachmentLocalFileMissingException()
-        }
-        val gateway = requirePassGateway(pass)
-        val updated = pushActiveAttachment(
-            pass = pass,
-            gateway = gateway,
-            attachment = attachment,
-            body = body,
-            bytes = bytes,
-            allowRemoteMerge = allowRemoteMerge,
-            allowConflictRecovery = allowConflictRecovery,
-        ) ?: return
-        val remoteId = updated["id"]?.jsonPrimitive?.contentOrNull
-            ?.takeIf(String::isNotBlank)
-            ?: throw SyncAdapterException("Attachment multipart acknowledgement has no record id")
-        val acknowledgedUpdatedAt = recordFromJson(updated).updatedAtUtc
-        dao.updatePbId(attachment.id, remoteId)
-        val changed = dao.confirmActiveSyncedIfUnchanged(
-            id = attachment.id,
-            updatedAt = acknowledgedUpdatedAt,
-            pbId = remoteId,
-            remoteFileName = updated["file"]?.jsonPrimitive?.contentOrNull,
+        val fingerprint = source(row, bytes)
+        val revision = (remote?.revision ?: 0L) + 1
+        val resume = current.pendingRevision == revision && current.intent()?.source == fingerprint
+        if (!resume && !row.isDeleted && current.uploadVersion != null) stale()
+        val operation = if (resume) requireNotNull(current.pendingOperationId) else uuid4()
+        val attempt = if (resume) current else current.copy(
+            generation = current.generation + 1, original = syncStateJson.encodeToString(ImageIntent(fingerprint)),
+            pendingOperationId = operation, pendingRevision = revision,
+            uncertainOperationId = null, uncertainGeneration = null, uncertainRevision = null,
+            uploadVersion = if (row.isDeleted) null else uuid4(), downloadVersion = null,
+            cleanupVersions = if (row.isDeleted) current.obsolete() else current.cleanupVersions,
         )
-        if (changed == 0) log.w { "Attachment changed during multipart upload; leaving it unsynced" }
-    }
-
-    /**
-     * Resolve every rejected multipart write from structured gateway responses.
-     * A newer remote row is never overwritten by an SDK retry; normal equal
-     * divergence uses the single bounded local rebase path.
-     */
-    private suspend fun pushActiveAttachment(
-        pass: SyncPassContext,
-        gateway: PocketBaseRecordGateway,
-        attachment: Attachment,
-        body: JsonObject,
-        bytes: ByteArray,
-        allowRemoteMerge: Boolean,
-        allowConflictRecovery: Boolean,
-        allowConflictRetry: Boolean = true,
-    ): JsonObject? {
-        val preflight = attachment.pbId?.let { gateway.getRecord(collectionName, it) }
-        if (preflight?.isSuccess == true) {
-            val remote = preflight.body
-                ?: throw SyncAdapterException("Attachment preflight returned no record")
-            return reconcileActiveAttachment(
-                gateway = gateway,
-                attachment = attachment,
-                body = body,
-                bytes = bytes,
-                remote = remote,
-                allowRemoteMerge = allowRemoteMerge,
-                pass = pass,
-                allowConflictRecovery = allowConflictRecovery,
-                allowConflictRetry = allowConflictRetry,
-                expectedRemoteId = attachment.pbId,
+        writer(pass) {
+            checkLocal(row, old)
+            replace(old, attempt)
+        }
+        val proposed = if (row.isDeleted) {
+            existing?.copy(isDeleted = true, updatedAt = row.updatedAt) ?: row.toAttachmentRecord("", null)
+        } else {
+            checkMarker(pass)
+            checkParent(pass.gateway.task(row.ownerId), row.ownerId, pass.importId)
+            val version = requireNotNull(attempt.uploadVersion)
+            val uploaded = pass.images.upload(
+                row.id, version, row.mimeType, bytes, row.ownerId, pass.importId,
             )
+            val known = attempt.intent()?.generation
+            if (known != null && known != uploaded.generation) stale()
+            row.toAttachmentRecord(version, uploaded.generation.toString())
         }
-        if (preflight != null && !preflight.isNotFound) {
-            throw SyncAdapterException("Attachment preflight failed with HTTP ${preflight.status.value}")
-        }
-
-        val lookup = gateway.findByLocalId(collectionName, attachment.id)
-        if (!lookup.isSuccess) {
-            throw SyncAdapterException("Attachment lookup failed with HTTP ${lookup.status.value}")
-        }
-        val existing = lookup.body
-        if (existing == null) {
-            val created = gateway.createAttachment(body, attachment.fileName, bytes)
-            if (created.isSuccess) {
-                validateActiveMultipartResponse(
-                    response = created.body,
-                    attachment = attachment,
-                    body = body,
-                    expectedUpdateId = null,
-                )?.let { return it }
-            }
-            val recovery = gateway.findByLocalId(collectionName, attachment.id)
-            if (!recovery.isSuccess) {
-                throw SyncAdapterException("Attachment create rejected with HTTP ${created.status.value}; recovery failed with HTTP ${recovery.status.value}")
-            }
-            val recovered = recovery.body
-                ?: throw SyncAdapterException("Attachment create rejected with HTTP ${created.status.value}")
-            return reconcileActiveAttachment(
-                gateway = gateway,
-                attachment = attachment,
-                body = body,
-                bytes = bytes,
-                remote = recovered,
-                allowRemoteMerge = allowRemoteMerge,
-                pass = pass,
-                allowConflictRecovery = allowConflictRecovery,
-                allowConflictRetry = allowConflictRetry,
-            )
-        }
-        return reconcileActiveAttachment(
-            gateway = gateway,
-            attachment = attachment,
-            body = body,
-            bytes = bytes,
-            remote = existing,
-            allowRemoteMerge = allowRemoteMerge,
-            pass = pass,
-            allowConflictRecovery = allowConflictRecovery,
-            allowConflictRetry = allowConflictRetry,
+        // Journal the exact attempt before a commit whose reply may never reach this process.
+        val sent = attempt.copy(
+            original = syncStateJson.encodeToString(ImageIntent(fingerprint, proposed.generation?.toLong())),
+            uncertainOperationId = operation, uncertainGeneration = attempt.generation, uncertainRevision = revision,
         )
-    }
-
-    private suspend fun reconcileActiveAttachment(
-        gateway: PocketBaseRecordGateway,
-        attachment: Attachment,
-        body: JsonObject,
-        bytes: ByteArray,
-        remote: JsonObject,
-        allowRemoteMerge: Boolean,
-        pass: SyncPassContext,
-        allowConflictRecovery: Boolean,
-        allowConflictRetry: Boolean,
-        expectedRemoteId: String? = null,
-    ): JsonObject? {
-        val validatedRemote = validateAttachmentPreflightResponse(
-            response = remote,
-            attachment = attachment,
-            expectedUpdateId = expectedRemoteId,
-        ) ?: throw SyncAdapterException("Attachment multipart response did not acknowledge the requested row")
-        val record = recordFromJson(validatedRemote)
-        when {
-            record.updatedAtUtc > attachment.updatedAt -> {
-                if (!allowRemoteMerge) {
-                    throw AuthoritativeSeedConflictException(
-                        "Authoritative seed rejected a newer remote attachment row",
-                    )
-                }
-                throw SyncDegradedException(ATTACHMENT_PUSH_REQUIRES_PULL_MESSAGE)
-            }
-            record.updatedAtUtc == attachment.updatedAt && canonicalPayloadEquals(body, validatedRemote) ->
-                return validateActiveMultipartResponse(
-                    response = validatedRemote,
-                    attachment = attachment,
-                    body = body,
-                    expectedUpdateId = validatedRemote["id"]?.jsonPrimitive?.contentOrNull,
-                ) ?: throw SyncAdapterException(
-                    "Attachment equal-timestamp acknowledgement did not contain an active file",
-                )
-            record.updatedAtUtc < attachment.updatedAt -> {
-                val remoteId = validatedRemote["id"]?.jsonPrimitive?.contentOrNull
-                    ?: throw SyncAdapterException("Attachment recovery has no record id")
-                val retried = gateway.updateAttachment(remoteId, body, attachment.fileName, bytes)
-                if (retried.isSuccess) {
-                    return validateActiveMultipartResponse(
-                        response = retried.body,
-                        attachment = attachment,
-                        body = body,
-                        expectedUpdateId = remoteId,
-                    ) ?: throw SyncAdapterException(
-                        "Attachment multipart update acknowledgement did not match the target row",
-                    )
-                }
-            }
+        writer(pass) {
+            checkLocal(row, attempt)
+            replace(attempt, sent)
         }
-        if (record.updatedAtUtc == attachment.updatedAt &&
-            allowConflictRecovery &&
-            allowConflictRetry
-        ) {
-            val remoteId = validatedRemote["id"]?.jsonPrimitive?.contentOrNull
-                ?.takeIf(String::isNotBlank)
-                ?: throw SyncAdapterException("Attachment conflict has no remote id")
-            val rebased = recoverLocalAfterEqualConflict(
-                pass = pass,
-                localId = attachment.id,
-                remote = validatedRemote,
-                remoteId = remoteId,
-                remoteUpdatedAt = record.updatedAtUtc,
-            ) ?: throw SyncAdapterException("Attachment equal-timestamp conflict could not be rebased")
-            val current = getById(attachment.id)
-                ?: throw SyncAdapterException("Attachment disappeared during equal-timestamp recovery")
-            if (current.isDeleted) {
-                throw SyncAdapterException("Attachment changed to a tombstone during active recovery")
-            }
-            val currentBytes = fileStorage.readBytes(
-                current.localPath,
-                AttachmentFilePolicy.MAX_UPLOAD_BYTES,
-            ) ?: throw AttachmentLocalFileMissingException()
-            return pushActiveAttachment(
-                pass = pass,
-                gateway = gateway,
-                attachment = current,
-                body = JsonObject(current.toBody()),
-                bytes = currentBytes,
-                allowRemoteMerge = allowRemoteMerge,
-                allowConflictRecovery = allowConflictRecovery,
-                allowConflictRetry = false,
-            )
+        val committed = pass.transaction.writeRecords(
+            targets = setOf(key), operationId = operation,
+            dependencies = if (row.isDeleted) emptySet() else setOf(parent),
+            uncertainRevisions = mapOf(key.path to revision), importId = pass.importId,
+        ) { records ->
+            val before = records[key]
+            if (before?.revision != remote?.revision || before?.attachment() != existing) stale()
+            if (!row.isDeleted) checkParent(records[parent], row.ownerId, pass.importId)
+            mapOf(key to proposed.fields())
         }
-        if (!allowRemoteMerge) {
-            throw AuthoritativeSeedConflictException(
-                "Authoritative seed found a divergent remote attachment row",
-            )
+        val confirmed = pass.gateway.read(collectionName, row.id) ?: stale()
+        if (committed[key.path] != revision || confirmed.revision != revision || confirmed.operationId != operation ||
+            confirmed.importId != pass.importId || confirmed.attachment() != proposed) stale()
+        if (pass.importId == null) writer(pass) {
+            checkLocal(row, sent)
+            acknowledgeRow(row, sent, sent, confirmed, proposed)
         }
-        throw SyncAdapterException("Attachment guarded write conflict was not safely resolvable")
     }
 
-    private fun validateAttachmentPreflightResponse(
-        response: JsonObject?,
-        attachment: Attachment,
-        expectedUpdateId: String?,
-    ): JsonObject? {
-        val returned = response ?: return null
-        val returnedId = returned["id"]?.jsonPrimitive?.contentOrNull
-            ?.trim()
-            ?.takeIf(String::isNotBlank)
-            ?: return null
-        if (expectedUpdateId != null && returnedId != expectedUpdateId) return null
-        val record = runCatching {
-            validateRecordPayload(returned)
-            recordFromJson(returned)
-        }.getOrNull() ?: return null
-        if (record.localId != attachment.id ||
-            record.ownerType != attachment.ownerType ||
-            record.ownerId != attachment.ownerId ||
-            record.kind != attachment.kind
-        ) return null
-        if (record.isDeleted && !record.file.isNullOrBlank()) return null
-        return returned
-    }
-
-    private fun validateActiveMultipartResponse(
-        response: JsonObject?,
-        attachment: Attachment,
-        body: JsonObject,
-        expectedUpdateId: String?,
-        requireMetadataMatch: Boolean = true,
-        requireTimestampMatch: Boolean = true,
-    ): JsonObject? {
-        val returned = response ?: return null
-        val returnedId = returned["id"]?.jsonPrimitive?.contentOrNull
-            ?.takeIf(String::isNotBlank)
-            ?: return null
-        if (expectedUpdateId != null && returnedId != expectedUpdateId) return null
-        val record = runCatching {
-            validateRecordPayload(returned)
-            recordFromJson(returned)
-        }.getOrNull() ?: return null
-        if (record.localId != attachment.id ||
-            (requireTimestampMatch && record.updatedAtUtc != attachment.updatedAt) ||
-            record.isDeleted ||
-            record.file.isNullOrBlank() ||
-            (requireMetadataMatch && !canonicalPayloadEquals(body, returned))
-        ) {
-            return null
-        }
-        return returned
-    }
-
-    private fun validateTombstoneAcknowledgement(
-        response: JsonObject?,
-        attachment: Attachment,
-        body: JsonObject,
-        expectedUpdateId: String?,
-    ): JsonObject? {
-        val returned = validateAttachmentPreflightResponse(response, attachment, expectedUpdateId)
-            ?: return null
-        val record = runCatching { recordFromJson(returned) }.getOrNull() ?: return null
-        if (!record.isDeleted ||
-            !record.file.isNullOrBlank() ||
-            record.updatedAtUtc != attachment.updatedAt ||
-            !canonicalPayloadEquals(body, returned)
-        ) return null
-        return returned
-    }
-
-    private suspend fun pushAttachmentTombstone(
-        pass: SyncPassContext,
-        attachment: Attachment,
-        body: JsonObject,
-        allowRemoteMerge: Boolean,
-        allowConflictRecovery: Boolean,
+    private suspend fun acknowledgeRow(
+        row: Attachment, old: RecordSyncState?, current: RecordSyncState,
+        remote: FirebaseRecord, record: AttachmentRecord,
     ) {
-        val gateway = requirePassGateway(pass)
-        val byPbId = attachment.pbId?.let { pbId ->
-            val preflight = gateway.getRecord(collectionName, pbId)
-            when {
-                preflight.isSuccess -> preflight.body
-                preflight.isNotFound -> null
-                else -> throw SyncAdapterException(
-                    "Attachment tombstone preflight failed with HTTP ${preflight.status.value}",
-                )
-            }
-        }
-        var currentRecord = byPbId?.let { record ->
-            validateAttachmentPreflightResponse(record, attachment, attachment.pbId)
-                ?: throw SyncAdapterException("Attachment tombstone preflight did not acknowledge the target row")
-        } ?: findAttachmentRecordByLocalId(gateway, attachment.id)?.let { record ->
-            validateAttachmentPreflightResponse(record, attachment, null)
-                ?: throw SyncAdapterException("Attachment tombstone lookup returned an invalid row")
-        }
-        if (currentRecord == null) {
-            val created = gateway.createAttachmentTombstone(body)
-            if (created.isSuccess) {
-                currentRecord = validateTombstoneAcknowledgement(
-                    response = created.body,
-                    attachment = attachment,
-                    body = body,
-                    expectedUpdateId = null,
-                ) ?: findAttachmentRecordByLocalId(gateway, attachment.id)?.let { record ->
-                    validateAttachmentPreflightResponse(record, attachment, null)
-                        ?: throw SyncAdapterException("Attachment tombstone recovery returned an invalid row")
-                }
-            } else {
-                // A process death after create can surface as a unique-create conflict.
-                currentRecord = findAttachmentRecordByLocalId(gateway, attachment.id)?.let { record ->
-                    validateAttachmentPreflightResponse(record, attachment, null)
-                        ?: throw SyncAdapterException("Attachment tombstone recovery returned an invalid row")
-                }
-                    ?: throw SyncAdapterException("Attachment tombstone was rejected with HTTP ${created.status.value}")
-            }
-        }
-        val current = currentRecord
-            ?: throw SyncAdapterException("Unable to resolve attachment before tombstone")
-        val updated = reconcileAttachmentTombstone(
-            gateway = gateway,
-            attachment = attachment,
-            body = body,
-            remote = current,
-            allowRemoteMerge = allowRemoteMerge,
-            pass = pass,
-            allowConflictRecovery = allowConflictRecovery,
-        ) ?: return
-        val pushed = getById(attachment.id)
-            ?: throw SyncAdapterException("Attachment disappeared after tombstone write")
-        val pushedBody = JsonObject(pushed.toBody())
-        validateTombstoneAcknowledgement(
-            response = updated,
-            attachment = pushed,
-            body = pushedBody,
-            expectedUpdateId = updated["id"]?.jsonPrimitive?.contentOrNull,
-        ) ?: throw SyncAdapterException("Attachment tombstone acknowledgement did not match the target row")
-        val confirmed = dao.confirmTombstoneSyncedIfUnchanged(
-            id = attachment.id,
-            updatedAt = pushed.updatedAt,
-            pbId = updated["id"]?.jsonPrimitive?.contentOrNull,
-        )
-        if (confirmed > 0) tombstoneFileCleanup.retryRetainingRow(pushed)
+        replace(old, acknowledged(current, remote, record))
+        dao.update(row.copy(
+            remoteFileName = record.version.takeUnless { record.isDeleted }, lastSyncError = null,
+        ).withSyncState(AttachmentSyncState.SYNCED))
     }
 
-    private suspend fun findAttachmentRecordByLocalId(
-        gateway: PocketBaseRecordGateway,
-        localId: String,
-    ): JsonObject? {
-        val lookup = gateway.findByLocalId(collectionName, localId)
-        if (!lookup.isSuccess) {
-            throw SyncAdapterException("Attachment lookup failed with HTTP ${lookup.status.value}")
+    private fun acknowledged(
+        current: RecordSyncState, remote: FirebaseRecord, record: AttachmentRecord,
+    ) = RecordSyncState(
+        current.owner, collectionName, record.id,
+        acknowledgedRevision = remote.revision, acknowledgedSnapshot = syncStateJson.encodeToString(record),
+        generation = current.generation,
+        cleanupVersions = if (record.isDeleted) current.obsolete(record) else current.cleanupVersions,
+    )
+
+    // A slash cannot occur in a version. Missing generation means the upload reply was interrupted.
+    private fun RecordSyncState.obsolete(tombstone: AttachmentRecord? = null): List<String> {
+        val obsolete = cleanupVersions.associate { it.substringBefore('/') to it.substringAfter('/') }.toMutableMap()
+        uploadVersion?.let { obsolete[it] = intent()?.generation?.toString().orEmpty() }
+        for (record in listOfNotNull(pointer(), tombstone)) {
+            if (record.version.isEmpty()) continue
+            val known = obsolete[record.version]
+            if (!known.isNullOrEmpty() && known != record.generation) malformed()
+            obsolete[record.version] = requireNotNull(record.generation)
         }
-        return lookup.body
+        return obsolete.map { (version, generation) -> "$version/$generation" }
     }
 
-    /** Re-read a rejected tombstone write, but never retry without reapplying timestamp guards. */
-    private suspend fun reconcileAttachmentTombstone(
-        gateway: PocketBaseRecordGateway,
-        attachment: Attachment,
-        body: JsonObject,
-        remote: JsonObject,
-        mayWrite: Boolean = true,
-        allowRemoteMerge: Boolean = true,
-        pass: SyncPassContext,
-        allowConflictRecovery: Boolean,
-        allowConflictRetry: Boolean = true,
-    ): JsonObject? {
-        val validatedRemote = validateAttachmentPreflightResponse(remote, attachment, null)
-            ?: throw SyncAdapterException("Attachment tombstone preflight returned an invalid row")
-        val remoteRecord = recordFromJson(validatedRemote)
-        return when {
-            remoteRecord.updatedAtUtc > attachment.updatedAt -> {
-                if (!allowRemoteMerge) {
-                    throw AuthoritativeSeedConflictException(
-                        "Authoritative seed rejected a newer remote attachment tombstone",
-                    )
-                }
-                if (!remoteRecord.isDeleted) {
-                    throw SyncDegradedException(ATTACHMENT_PUSH_REQUIRES_PULL_MESSAGE)
-                }
-                mergeRemoteIfNewer(remoteRecord.toAttachment())
-                null
-            }
-            remoteRecord.updatedAtUtc == attachment.updatedAt &&
-                canonicalPayloadEquals(body, validatedRemote) ->
-                validateTombstoneAcknowledgement(
-                    response = validatedRemote,
-                    attachment = attachment,
-                    body = body,
-                    expectedUpdateId = validatedRemote["id"]?.jsonPrimitive?.contentOrNull,
-                )
-            remoteRecord.updatedAtUtc == attachment.updatedAt -> {
-                if (!allowRemoteMerge) {
-                    throw AuthoritativeSeedConflictException(
-                        "Authoritative seed found an equal-timestamp divergent attachment tombstone",
-                    )
-                }
-                if (allowConflictRecovery && allowConflictRetry) {
-                    val remoteId = validatedRemote["id"]?.jsonPrimitive?.contentOrNull
-                        ?.takeIf(String::isNotBlank)
-                        ?: throw SyncAdapterException("Attachment tombstone conflict has no remote id")
-                    recoverLocalAfterEqualConflict(
-                        pass = pass,
-                        localId = attachment.id,
-                        remote = validatedRemote,
-                        remoteId = remoteId,
-                        remoteUpdatedAt = remoteRecord.updatedAtUtc,
-                    ) ?: throw SyncAdapterException("Attachment tombstone conflict could not be rebased")
-                    val current = getById(attachment.id)
-                        ?: throw SyncAdapterException("Attachment disappeared during tombstone recovery")
-                    if (!current.isDeleted) {
-                        throw SyncAdapterException("Attachment changed to active during tombstone recovery")
+    private suspend fun retryCleanup(pass: SyncPassContext) {
+        val store = pass.images
+        val pending = states.records(pass.owner, collectionName).filter { it.cleanupVersions.isNotEmpty() }
+        if (pending.isEmpty()) return
+        checkMarker(pass)
+        for (saved in pending) {
+            val tombstone = saved.pointer()?.takeIf { it.isDeleted } ?: continue
+            var current = saved
+            for (entry in saved.cleanupVersions) {
+                val row = dao.findByIdAnyState(saved.id) ?: stale()
+                if (!row.isDeleted || !row.isSynced || row.ownerId != tombstone.ownerId) stale()
+                val version = entry.substringBefore('/')
+                var generation = entry.substringAfter('/').takeIf(String::isNotEmpty)?.toLong()
+                var target = entry
+                if (generation == null) {
+                    val found = store.metadata(saved.id, version)
+                    if (found != null) {
+                        if (found.taskId != tombstone.ownerId) stale()
+                        generation = found.generation
+                        target = "$version/$generation"
+                        val pinned = current.copy(cleanupVersions = current.cleanupVersions - entry + target)
+                        writer(pass) {
+                            checkLocal(row, current)
+                            replace(current, pinned)
+                        }
+                        current = pinned
                     }
-                    val refreshedRemote = findAttachmentRecordByLocalId(gateway, current.id)
-                        ?: throw SyncAdapterException("Attachment disappeared during tombstone recovery")
-                    val validatedRefreshedRemote = validateAttachmentPreflightResponse(
-                        refreshedRemote,
-                        current,
-                        null,
-                    ) ?: throw SyncAdapterException("Attachment tombstone recovery returned an invalid row")
-                    return reconcileAttachmentTombstone(
-                        gateway = gateway,
-                        attachment = current,
-                        body = JsonObject(current.toBody()),
-                        remote = validatedRefreshedRemote,
-                        allowRemoteMerge = allowRemoteMerge,
-                        pass = pass,
-                        allowConflictRecovery = allowConflictRecovery,
-                        allowConflictRetry = false,
-                    )
                 }
-                throw SyncAdapterException(
-                    "Attachment equal-timestamp tombstone payload differs remotely",
-                )
-            }
-            !mayWrite -> {
-                if (!allowRemoteMerge) {
-                    throw AuthoritativeSeedConflictException(
-                        "Authoritative seed could not prove the remote attachment tombstone",
-                    )
+                store.delete(tombstone, saved.acknowledgedRevision, version, generation)
+                val next = current.copy(cleanupVersions = current.cleanupVersions - target)
+                writer(pass) {
+                    checkLocal(row, current)
+                    replace(current, next)
                 }
-                throw SyncAdapterException(
-                    "Attachment tombstone write was rejected without a safely newer remote row",
-                )
-            }
-            else -> {
-                val remoteId = remote["id"]?.jsonPrimitive?.contentOrNull
-                    ?: throw SyncAdapterException("Resolved attachment has no record id")
-                val response = gateway.updateAttachmentTombstone(
-                    remoteId,
-                    body,
-                    remote["file"]?.jsonPrimitive?.contentOrNull,
-                )
-                if (response.isSuccess) {
-                    validateTombstoneAcknowledgement(
-                        response = response.body,
-                        attachment = attachment,
-                        body = body,
-                        expectedUpdateId = remoteId,
-                    ) ?: run {
-                        val reread = findAttachmentRecordByLocalId(gateway, attachment.id)
-                            ?: throw SyncAdapterException("Attachment tombstone update returned an invalid record")
-                        reconcileAttachmentTombstone(
-                            gateway = gateway,
-                            attachment = attachment,
-                            body = body,
-                            remote = reread,
-                            mayWrite = false,
-                            allowRemoteMerge = allowRemoteMerge,
-                            pass = pass,
-                            allowConflictRecovery = false,
-                            allowConflictRetry = false,
-                        )
-                    }
-                } else {
-                    val reread = findAttachmentRecordByLocalId(gateway, attachment.id)
-                        ?: throw SyncAdapterException("Attachment tombstone was rejected with HTTP ${response.status.value}")
-                    reconcileAttachmentTombstone(
-                        gateway = gateway,
-                        attachment = attachment,
-                        body = body,
-                        remote = reread,
-                        mayWrite = false,
-                        allowRemoteMerge = allowRemoteMerge,
-                        pass = pass,
-                        allowConflictRecovery = false,
-                        allowConflictRetry = false,
-                    )
-                }
+                current = next
             }
         }
     }
 
-    internal suspend fun recoverMissingRemoteRows(
-        remoteRecords: List<AttachmentRecord>,
-        localSnapshot: List<Attachment>,
-        pass: SyncPassContext? = null,
-    ) {
-        val localSyncedActive = localSnapshot.filter { it.isSynced && !it.isDeleted }
-        if (localSyncedActive.isEmpty()) return
-        if (remoteRecords.isEmpty()) {
-            val message =
-                "Degraded $collectionName sync: server returned 0 records but ${localSyncedActive.size} local synced exist; skipping missing-row recovery"
-            log.w { message }
-            throw SyncDegradedException(message)
+    override suspend fun seed(pass: SyncPassContext) {
+        requireNotNull(pass.importId)
+        checkMarker(pass)
+        for (row in dao.getAllOnce().sortedBy { it.id }) {
+            publish(pass, row, sourceBytes(row))
         }
-        if (remoteRecords.size < localSyncedActive.size * MISSING_ROW_RECOVERY_MIN_RATIO) {
-            val message =
-                "Degraded $collectionName sync: server returned ${remoteRecords.size} records but ${localSyncedActive.size} local synced exist -- possible partial response"
-            log.w { message }
-            throw SyncDegradedException(message)
-        }
-        val remoteIds = remoteRecords.map { it.localId }.toSet()
-        val missingCandidateIds = localSyncedActive
-            .map { it.id }
-            .filterNot(remoteIds::contains)
-            .toSet()
-        if (missingCandidateIds.isNotEmpty()) {
-            log.w { "Recovering ${missingCandidateIds.size} missing attachment row(s)" }
-        }
-        if (missingCandidateIds.isEmpty()) return
-        val recover: suspend () -> Unit = {
-            for (id in missingCandidateIds) {
-                val current = dao.findByIdAnyState(id) ?: continue
-                if (current.isSynced && !current.isDeleted) {
-                    dao.markUnsynced(current.id)
-                }
-            }
-        }
-        if (pass == null) recover() else pass.runMissingRowTransaction(recover)
     }
 
-    private fun Attachment.toBody(): Map<String, JsonPrimitive> =
-        mapOf(
-            "localId" to JsonPrimitive(id),
-            "ownerType" to JsonPrimitive(ownerType),
-            "ownerId" to JsonPrimitive(ownerId),
-            "kind" to JsonPrimitive(kind),
-            "mimeType" to JsonPrimitive(mimeType),
-            "fileName" to JsonPrimitive(fileName),
-            "fileSizeBytes" to JsonPrimitive(fileSizeBytes),
-            "width" to JsonPrimitive(width),
-            "height" to JsonPrimitive(height),
-            "sortOrder" to JsonPrimitive(sortOrder),
-            "isDeleted" to JsonPrimitive(isDeleted),
-            "localCreatedAt" to JsonPrimitive(createdAt),
-            "localUpdatedAt" to JsonPrimitive(updatedAt),
-        )
+    private suspend fun verifyImported(
+        pass: SyncPassContext, row: Attachment, bytes: ByteArray, remote: FirebaseRecord,
+    ): AttachmentRecord {
+        val record = remote.attachment()
+        if (remote.importId != pass.importId || remote.revision != 1L ||
+            row.toAttachmentRecord(record.version, record.generation) != record ||
+            row.isDeleted && record.version.isNotEmpty()) stale()
+        val saved = state(pass, row.id)
+        if (saved?.pendingOperationId != null) {
+            val intent = saved.intent() ?: stale()
+            if (saved.pendingOperationId != remote.operationId || saved.pendingRevision != remote.revision ||
+                saved.uploadVersion.orEmpty() != record.version || intent.source != source(row, bytes) ||
+                intent.generation?.toString() != record.generation) stale()
+        }
+        if (saved?.acknowledgedRevision == 1L && saved.pointer() != record) stale()
+        if (!row.isDeleted) {
+            checkParent(pass.gateway.task(row.ownerId), row.ownerId, pass.importId)
+            if (!pass.images.download(record, pass.importId).contentEquals(bytes)) stale()
+        }
+        return record
+    }
 
-    private companion object {
-        const val ATTACHMENT_PULL_DEGRADED_MESSAGE = "Attachment pull was degraded"
-        const val ATTACHMENT_ACTIVE_IDENTITY_DEGRADED_MESSAGE =
-            "Attachment push found an unsupported active identity"
-        const val ATTACHMENT_ACTIVE_PARENT_DEGRADED_MESSAGE =
-            "Attachment push found an invalid active parent relation"
-        const val ATTACHMENT_TOMBSTONE_RECOVERY_DEGRADED_MESSAGE =
-            "Attachment tombstone recovery found a divergent remote identity"
-        const val ATTACHMENT_PUSH_REQUIRES_PULL_MESSAGE =
-            "Attachment push found a newer remote row and requires pull reconciliation"
-        const val MISSING_ROW_RECOVERY_MIN_RATIO = 0.1
-        val CANONICAL_SYNC_METADATA_KEYS = setOf(
-            "localId",
-            "ownerType",
-            "ownerId",
-            "kind",
-            "sortOrder",
-            "isDeleted",
-            "localCreatedAt",
-            "localUpdatedAt",
-        )
+    override suspend fun verifySeed(pass: SyncPassContext) {
+        requireNotNull(pass.importId)
+        // ServerSeedExecutor pins the namespace sequence for the entire verification pass.
+        val local = dao.getAllOnce().associateBy { it.id }
+        val remote = mutableMapOf<String, FirebaseRecord>()
+        var cursor: FirebaseCursor? = null
+        do {
+            val page = pass.gateway.page(collectionName, cursor)
+            for (row in page.records) if (remote.put(row.id, row) != null) malformed()
+            cursor = page.last
+        } while (page.hasMore)
+        if (remote.keys != local.keys) stale()
+        val expected = states.records(pass.owner, collectionName).associateBy { it.id }
+        val records = local.mapValues { (id, row) -> verifyImported(pass, row, sourceBytes(row), remote.getValue(id)) }
+        writer(pass) {
+            if (dao.getAllOnce().associateBy { it.id } != local) stale()
+            for ((id, row) in local) {
+                val old = expected[id]
+                val current = old ?: RecordSyncState(pass.owner, collectionName, id)
+                acknowledgeRow(row, old, current, remote.getValue(id), records.getValue(id))
+            }
+        }
     }
 }

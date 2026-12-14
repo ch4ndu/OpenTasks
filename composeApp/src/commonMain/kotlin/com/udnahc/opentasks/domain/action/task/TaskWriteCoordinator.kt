@@ -20,6 +20,7 @@ private const val MAX_OCCURRENCE_ADVANCES_PER_LOOKUP = 4096
 sealed interface TaskWriteResult {
     data class Updated(val task: Task) : TaskWriteResult
     data class CompletionChoiceRequired(val expectedOccurrence: Long) : TaskWriteResult
+    data object DraftRetained : TaskWriteResult
     data object Missing : TaskWriteResult
     data object StaleOccurrence : TaskWriteResult
     data object NoOp : TaskWriteResult
@@ -57,14 +58,20 @@ class TaskWriteCoordinator(
         }
         val now = localNow()
         var outcome: TaskWriteResult = TaskWriteResult.NoOp
-        val stored = repository.mutateExisting(id, completion = { previous, next ->
+        val editor = when (intent) {
+            is TaskWriteIntent.FormUpdate -> intent.formData
+            is TaskWriteIntent.ApplyFormAndComplete -> intent.formData
+            else -> null
+        }
+        val completion = { previous: Task, next: Task ->
             completionForWrite(previous, next, intent, now)
-        }) { previous ->
+        }
+        val transform: (Task) -> Task? = transform@{ previous ->
             val proposal = when (intent) {
                 is TaskWriteIntent.FormUpdate -> {
                     val form = normalizer.overlayForm(previous, intent.formData)
                     if (requiresCompletionChoice(previous, form.status)) {
-                        outcome = TaskWriteResult.CompletionChoiceRequired(previous.deadline ?: return@mutateExisting null)
+                        outcome = TaskWriteResult.CompletionChoiceRequired(previous.deadline ?: return@transform null)
                         null
                     } else form
                 }
@@ -75,8 +82,9 @@ class TaskWriteCoordinator(
                     } else completeForm(previous, intent, now)
                 }
                 is TaskWriteIntent.SetStatus -> {
+                    if (previous.status == intent.status) return@transform null
                     if (requiresCompletionChoice(previous, intent.status)) {
-                        outcome = TaskWriteResult.CompletionChoiceRequired(previous.deadline ?: return@mutateExisting null)
+                        outcome = TaskWriteResult.CompletionChoiceRequired(previous.deadline ?: return@transform null)
                         null
                     } else previous.copy(status = intent.status)
                 }
@@ -84,7 +92,8 @@ class TaskWriteCoordinator(
                     else previous.copy(categoryId = intent.categoryId, section = null)
                 is TaskWriteIntent.SetPriority -> if (previous.priority == intent.priority) null
                     else previous.copy(priority = intent.priority)
-                TaskWriteIntent.ToggleStar -> previous.copy(isStarred = !previous.isStarred)
+                is TaskWriteIntent.SetStarred -> if (previous.isStarred == intent.starred) null
+                    else previous.copy(isStarred = intent.starred)
                 is TaskWriteIntent.SetShortlisted -> {
                     // A DONE task cannot hold membership, so adding one would only bump updatedAt.
                     if (previous.isShortlisted == intent.shortlisted ||
@@ -93,13 +102,9 @@ class TaskWriteCoordinator(
                         null
                     } else previous.copy(isShortlisted = intent.shortlisted)
                 }
-                TaskWriteIntent.ToggleCompletion -> {
-                    if (previous.status == TaskStatus.DONE) previous.copy(status = TaskStatus.TODO)
-                    else if (previous.recurrenceType != RecurrenceType.NONE && previous.deadline != null) {
-                        outcome = TaskWriteResult.CompletionChoiceRequired(previous.deadline)
-                        null
-                    } else previous.copy(status = TaskStatus.DONE)
-                }
+                // A concurrent reopen may already have moved the task to IN_PROGRESS.
+                TaskWriteIntent.Reopen -> if (previous.status == TaskStatus.DONE) previous.copy(status = TaskStatus.TODO)
+                    else null
                 is TaskWriteIntent.CompleteOccurrence -> {
                     if (!isCurrentOccurrence(previous, intent.expectedOccurrence)) {
                         outcome = TaskWriteResult.StaleOccurrence
@@ -140,7 +145,10 @@ class TaskWriteCoordinator(
                 )
             }
         }
+        val stored = if (editor?.openingTask == null) repository.mutateExisting(id, completion, transform)
+            else repository.mutateFromEditor(id, editor, completion, transform)
         val result = when (val value = stored.value) {
+            TaskMutationResult.DraftRetained -> TaskWriteResult.DraftRetained
             TaskMutationResult.Missing -> TaskWriteResult.Missing
             is TaskMutationResult.Existing -> value.next?.let(TaskWriteResult::Updated) ?: outcome
         }

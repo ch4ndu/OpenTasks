@@ -1,79 +1,35 @@
-# Sync and Storage
+# Sync and storage
 
-## Overview
+## Using the app
 
-OpenTasks is local-first. Room is the primary persistence layer. PocketBase is optional: Local only mode provides the complete local feature set without creating a PocketBase client, while PocketBase mode adds authenticated identity and multi-device synchronization.
+Room stores the active library on each device. Choose Get started for Local only, or Connect a backend for an existing Firebase or PocketBase account. See [setup](../../../README.md#optional-sync) and [end-to-end checks](../../runbooks/sync-provider-verification.md). The last verified settings can prefill setup after sign-out. Clear Local Data removes those settings.
 
-The first multi-user release supports two pre-created PocketBase accounts. Every synchronized record has a required owner; server rules and the owner-scoped client gateway prevent one account from reading or writing the other account's records.
+Connecting a local library is optional. Sign in from Settings, check the destination and review the counts. If the account already contains data, keep using the local library, try another account, or open the cloud library on a clean installation. Neither copy replaces the other.
 
-## Local Storage
+On confirmation OpenTasks checks the local content again and reserves an empty account. A marker in Firebase `users/{uid}` or PocketBase `ot_accounts` identifies the import while the app copies and verifies the library. Other clients must wait until the marker becomes ready. If interrupted, [retry from the original device](../../runbooks/firebase-import-recovery.md).
 
-The shared database is `AppDatabase`, backed by Room and `BundledSQLiteDriver`. Entities include tasks, categories, notes, tags, task-tag assignments, app settings, countdowns, attachments, and the attachment file-cleanup ledger.
+## Concurrent task changes
 
-Repositories wrap DAOs for normal app reads and writes. Repositories convert between local app timestamps and UTC database timestamps. DAOs are used directly only at explicit boundary layers such as sync and Android widgets.
+Each editing device keeps the version it started from. Changes to independent fields can merge. If two devices change the same value differently, **Review changes** shows the original value, the synced value and this device’s edit. Choose the desired value or leave the review for later. A newer edit can require a fresh comparison.
 
-Schema changes require explicit Room migrations. The current Room schema is version 14. Account ownership does not add an account column to every local entity; one durable `CacheBinding` authorizes the installation's single active cache. Its mode is either `LOCAL_ONLY`, using the reserved local owner marker and no server identity, or `POCKETBASE`, using canonical endpoint/server/account/capability identity. Both modes carry a positive boundary epoch.
+If a task was deleted elsewhere, it stays deleted. The device holding the unsynced edit keeps a local recovery draft, including its retained images. Open **Review changes** from the banner or Settings → Sync. **Save as new task** opens a prefilled editor. Cancel to leave the draft pending, or save to create a new task with a new ID. **Discard edit** requires confirmation. Drafts survive an app restart on that device. Clearing app storage or losing the device can lose a draft.
 
-## Soft Deletes
+Categories, tags, notes and countdowns still use the latest whole record by UTC update time. A device with an incorrect clock can win a simultaneous edit to one of these records. Review changes covers tasks only.
 
-User deletes are soft deletes for synced durable entities. Rows are marked `isDeleted = true` and `isSynced = false` so the delete can propagate to PocketBase as a tombstone.
+## Data and sync protocol
 
-Never-synced local tombstones without a PocketBase id may be hard-deleted locally. Normal synced deletes remain tombstones. The only remote hard-delete path is the explicitly confirmed local-authoritative replacement described below.
+Room schema 18 adds per-record sync state, pull checkpoints, reviews and protected image references. One active cache is bound to a local owner or to a Firebase project and UID, or to a PocketBase origin, instance and user. A boundary epoch invalidates stale actions after a reset or switch. Old PocketBase credentials and records are never imported. Ambiguous or legacy caches stay blocked until explicitly reset on that device. Keep older installations and backups separate.
 
-## PocketBase Sync
+Shared Ktor clients use Firebase Authentication, Cloud Firestore and private Cloud Storage over HTTPS for Firebase. PocketBase uses its users collection and authenticated OpenTasks routes with conditional, transactional writes. The owner’s collections are `categories`, `tags`, `tasks`, `attachments`, `task_tags`, `notes`, `countdowns` and `task_completions`. App preferences stay local. The eight collections are checked for emptiness, including deletion markers, before claiming an unused namespace.
 
-Sync is collection-based and runs through `SyncService` only with an authenticated PocketBase binding. Local-only operations never initialize the provider or report network-refresh success. Each adapter pulls owner-scoped remote records before pushing local unsynced rows. The current dependency order is:
+Pulls are ordered by server change time and document ID. Revisions protect against reapplying delivered records. A write reads the current document in a transaction and carries its operation ID so the client can reconcile a lost reply. Server deletions are tombstones. A missing response or incomplete page cannot authorize resurrection. Task completion and its history event are committed together during normal sync. Images use private versioned objects and separate metadata. See [attachments](attachments.md).
 
-1. categories
-2. tags
-3. tasks
-4. attachments
-5. task_tags
-6. notes
-7. countdowns
+If you mark an oversized task Done and delete it before it syncs, OpenTasks can send the deletion and completion together. If the two devices also have competing edits, you may see separate drafts in **Review changes**. Saving one as a new task leaves the other available. Shorten an oversized draft before syncing a new copy. The original device keeps the full history labels. If the history entry itself is too large, other devices may show an ellipsis for the title or list name.
 
-Conflict resolution is last-write-wins using app-managed `updatedAt` values stored remotely as `localUpdatedAt`. Equal timestamps are accepted only when canonical payloads match. Device clock skew can make the wrong edit win because there is no conflict UI.
+If several completions are waiting, OpenTasks sends them in order. Another device syncing between those writes may briefly see the next occurrence before it receives the deletion. An oversized intermediate task may omit its description or other details. The original device keeps the full local copy.
 
-If a collection pull fails, that collection push is skipped. Dependent pushes are also skipped when a parent pull fails. For example, attachments depend on tasks, and task-tag assignments depend on tasks and tags.
+Sign-out and account switch require a successful online sync and no pending local work. A confirmed transition blocks normal use until the replacement cache and file cleanup are safe. Local clear applies only to this installation. Switching accounts stays on the current backend. To select a different backend, sign out first. If the backend is permanently unavailable, sign-out may remain blocked to protect unsynced work.
 
-After a successful non-empty full fetch, a synced active local row missing from the remote collection is treated as server damage/manual deletion and marked unsynced so the next push can recreate it. If the server returns zero records while synced active local rows exist, sync treats the collection as degraded and skips missing-row recovery.
+## Platform credential storage
 
-## Account and Cache Boundary
-
-Fresh or unbound storage can be adopted into a durable local-only binding without token or server access. A local binding combined with a PocketBase token, or a remote binding without its required token, fails closed. Task navigation is created for either a valid local-only session or an authenticated PocketBase session. Both use the same account/epoch checks for foreground writes, reminders, callbacks, widgets, imports, attachments, and local maintenance; network sync remains strictly authenticated-only.
-
-Signed-out PocketBase login authenticates a detached client and validates capability plus complete owner-scoped inventory before activation. A connectivity-only refresh failure may use a previously proven remote cache offline; authentication or binding failure keeps task UI hidden.
-
-Every account/cache transition and account-owned write runs through the single process-wide `AccountMutationGate`. Account switch and logout refresh and fully synchronize the source online, require zero unsynced rows, invalidate account-bound platform work, and replace the one local cache. Local clear uses durable `PRE_RESET` and `FILES_PENDING` phases so Room reset and attachment cleanup resume independently after failure or process death.
-
-## Local-Authoritative PocketBase Replacement
-
-Connecting from Local only mode is a destructive replacement, not a merge. Detached preflight requires `capabilityVersion = 2` and `authoritativeReplaceVersion = 1`, then shows only sanitized per-collection active/tombstone counts, attachment count, endpoint, account identity, and opaque inventory fingerprints. Passwords and payload data are not retained or displayed.
-
-Confirmation re-inventories the complete local snapshot and the complete destination-owner rows under `AccountMutationGate`. If either opaque fingerprint or the endpoint/server/account boundary changed, the refreshed preview is returned and no durable transition or remote mutation occurs. A matching confirmation durably records the destination binding and `LOCAL_AUTHORITATIVE_REPLACEMENT/REMOTE_DELETE_PENDING` before any remote delete.
-
-Recovery then:
-
-1. Deletes only the authenticated owner's rows in reverse dependency order: task tags, attachments, tasks, tags, categories, notes, countdowns.
-2. Requires the complete owner-scoped inventory to be empty.
-3. Atomically clears every local PocketBase ID/sync acknowledgement while retaining task content and local attachment files.
-4. Exact-seeds the complete local snapshot in normal dependency order and verifies final active/tombstone inventory equality.
-5. Promotes and activates the PocketBase session only after exact verification.
-
-The transition is the crash authority and cannot be cancelled after confirmation. A delete, seed, process-death, or concurrent-remote-write failure keeps task UI unmounted. Retry re-inventories, fully deletes the destination owner again, resets all local sync metadata again, and reseeds; it never pulls unexpected destination data into the authoritative local snapshot. Other owners are excluded by PocketBase rules and by the structured owner-scoped gateway.
-
-## Attachment Files
-
-Attachment metadata syncs as an owner-scoped PocketBase record. Attachment binary content uses a protected PocketBase file field and short-lived file tokens. Local optimized files and thumbnails are stored outside Room and referenced by path.
-
-See [Attachments](attachments.md) for image policy, sync states, and file-specific behavior.
-
-## Platform Credential Storage
-
-Android stores tokens behind an Android Keystore AES/GCM key, iOS uses a device-only Keychain item, and macOS desktop uses the login keychain. Windows/Linux use an owner-only application file when supported and display a weaker-storage warning. Passwords are never persisted.
-
-## Related Docs
-
-- [Attachments](attachments.md)
-- [Import and Export](import-export.md)
-- [Settings](../settings.md)
+Android protects tokens with Android Keystore, iOS uses a device-only Keychain item and macOS uses the login keychain. Windows and Linux use an owner-only application file where supported and display a weaker-storage warning. Passwords are never persisted.

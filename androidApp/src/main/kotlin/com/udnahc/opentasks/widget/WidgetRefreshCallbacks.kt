@@ -37,6 +37,7 @@ class TaskRefreshCallback : ActionCallback, KoinComponent {
             val refreshed = refreshWidgetAfterSync(
                 context,
                 glanceId,
+                parameters,
                 triggerSyncAction,
                 widgetAccountGate,
             ) { appWidgetId, boundary ->
@@ -67,6 +68,7 @@ class CalendarRefreshCallback : ActionCallback, KoinComponent {
             val refreshed = refreshWidgetAfterSync(
                 context,
                 glanceId,
+                parameters,
                 triggerSyncAction,
                 widgetAccountGate,
             ) { appWidgetId, boundary ->
@@ -97,6 +99,7 @@ class WeekRefreshCallback : ActionCallback, KoinComponent {
             val refreshed = refreshWidgetAfterSync(
                 context,
                 glanceId,
+                parameters,
                 triggerSyncAction,
                 widgetAccountGate,
             ) { appWidgetId, boundary ->
@@ -115,11 +118,13 @@ class WeekRefreshCallback : ActionCallback, KoinComponent {
 private suspend fun refreshWidgetAfterSync(
     context: Context,
     glanceId: GlanceId,
+    parameters: ActionParameters,
     triggerSyncAction: TriggerSyncAction,
     widgetAccountGate: WidgetAccountGate,
     refreshWidget: suspend (Int, AccountBoundary) -> Unit,
 ): Boolean {
-    val capturedBoundary = widgetAccountGate.withActiveCacheBoundary { boundary -> boundary }
+    val origin = WidgetBoundaryMarker.actionOrigin(parameters) ?: return false
+    val capturedBoundary = widgetAccountGate.withActiveCacheBoundary(origin.accountId, origin.boundaryEpoch) { it }
         ?: return false
     withContext(Dispatchers.Main) {
         Toast.makeText(context, getString(Res.string.widget_refreshing), Toast.LENGTH_SHORT).show()

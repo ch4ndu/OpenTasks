@@ -1,6 +1,8 @@
 package com.udnahc.opentasks.data.repository
 
 import com.udnahc.opentasks.data.dao.CategoryDao
+import com.udnahc.opentasks.data.database.AppDatabase
+import com.udnahc.opentasks.data.sync.writeRecord
 import com.udnahc.opentasks.data.extensions.localNow
 import com.udnahc.opentasks.data.extensions.localToUtc
 import com.udnahc.opentasks.data.extensions.utcToLocal
@@ -15,15 +17,13 @@ import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.withContext
-import org.lighthousegames.logging.logging
-
-private val log = logging("CategoryRepository")
 
 class CategoryRepositoryImpl(
     private val categoryDao: CategoryDao,
     private val syncTrigger: SyncTrigger,
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
     private val mutationGate: AccountMutationGate,
+    private val database: AppDatabase,
 ) : CategoryRepository {
 
     override fun getAllCategories(): Flow<List<Category>> =
@@ -39,9 +39,10 @@ class CategoryRepositoryImpl(
         withContext(ioDispatcher) { categoryDao.getCategoryByName(name)?.withLocalTimestamps() }
 
     override suspend fun insert(category: Category): Long = mutationGate.withExclusive {
-        log.v { "Inserting category: ${category.id}" }
         val result = withContext(ioDispatcher) {
-            categoryDao.insert(category.withDefaultTimestamps().withUtcTimestamps())
+            database.writeRecord("categories", category.id) {
+                categoryDao.insert(category.withDefaultTimestamps().withUtcTimestamps().copy(isSynced = false))
+            }
         }
         syncTrigger.triggerSync()
         result

@@ -38,7 +38,15 @@ interface CategoryDao {
     suspend fun getCategoryByName(name: String): Category?
 
     @Query("SELECT * FROM categories WHERE isSynced = 0")
-    suspend fun getUnsynced(): List<Category>
+    suspend fun unsyncedIncludingPlaceholder(): List<Category>
+
+    @Query("SELECT EXISTS(SELECT 1 FROM tasks WHERE categoryId = :id AND isSynced = 0)")
+    suspend fun hasPendingTask(id: String): Boolean
+
+    @Transaction
+    suspend fun getUnsynced(): List<Category> = unsyncedIncludingPlaceholder().filter {
+        !it.isPristineInboxPlaceholder() || hasPendingTask(it.id)
+    }
 
     @Query("UPDATE categories SET isSynced = 1 WHERE id = :id")
     suspend fun markSynced(id: String)
@@ -52,15 +60,6 @@ interface CategoryDao {
 
     @Query("UPDATE categories SET isSynced = 0 WHERE id = :id")
     suspend fun markUnsynced(id: String)
-
-    @Query("UPDATE categories SET pbId = :pbId WHERE id = :id")
-    suspend fun updatePbId(
-        id: String,
-        pbId: String
-    )
-
-    @Query("UPDATE categories SET pbId = NULL, isSynced = 0")
-    suspend fun resetSyncMetadataForServerSeed()
 
     @Upsert
     suspend fun upsert(category: Category)

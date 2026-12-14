@@ -1,9 +1,10 @@
 package com.udnahc.opentasks.domain.action.settings
 
-import com.udnahc.opentasks.data.sync.PocketBaseClientProvider
 import com.udnahc.opentasks.data.sync.SyncOutcome
+import com.udnahc.opentasks.data.sync.SyncPassContext
 import com.udnahc.opentasks.data.sync.SyncService
 import com.udnahc.opentasks.data.sync.SyncTrigger
+import com.udnahc.opentasks.data.sync.findSyncAuthenticationRejected
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineStart
@@ -22,12 +23,12 @@ import org.lighthousegames.logging.logging
 
 private val log = logging("TriggerSyncAction")
 
-class TriggerSyncAction(
-    private val pbProvider: PocketBaseClientProvider,
+class TriggerSyncAction internal constructor(
     private val syncService: SyncService,
-    private val runSyncPass: suspend () -> Unit = { syncService.syncAll() },
+    private val runSyncPass: suspend (SyncPassContext) -> Unit = { syncService.syncAll(it) },
     coroutineDispatcher: CoroutineDispatcher = Dispatchers.Default,
     private val waitForDebounce: suspend (Long) -> Unit = { delay(it) },
+    private val rebuildReminders: (suspend () -> Unit)? = null,
 ) : SyncTrigger {
     // Long-lived scope: this class is a Koin `single` that lives for the app's lifetime.
     // SupervisorJob ensures individual sync failures don't cancel the entire scope.
@@ -42,7 +43,7 @@ class TriggerSyncAction(
     }
 
     /**
-     * Triggers a full sync if the PocketBase client is configured.
+     * Captures the exact active session before queuing work.
      * Rapid calls are debounced: only the last call within a 2-second window
      * actually triggers the sync.
      */
@@ -50,10 +51,7 @@ class TriggerSyncAction(
 
     override suspend fun triggerSync() {
         log.d { "Triggering sync (debounced)" }
-        if (!pbProvider.isConfigured) {
-            log.d { "Sync skipped: PocketBase not configured" }
-            return
-        }
+        val expected = syncService.captureActivePass() ?: return
         debounceMutex.withLock {
             pendingDelayJob?.cancel()
             val job = scope.launch(start = CoroutineStart.LAZY) {
@@ -70,7 +68,7 @@ class TriggerSyncAction(
                     }
                     if (!claimed) return@launch
                     log.d { "Debounce elapsed, starting sync" }
-                    runSyncPass()
+                    syncAndMaintain(expected)
                 } catch (error: CancellationException) {
                     throw error
                 } catch (_: Exception) {
@@ -87,17 +85,37 @@ class TriggerSyncAction(
      * Cancels any pending debounced sync. Use for user-initiated syncs (e.g. pull-to-refresh)
      * that need to show progress tied to actual completion.
      */
-    suspend fun syncNow() {
+    suspend fun syncNow(maintainReminders: Boolean = true) {
         log.d { "Triggering sync (immediate)" }
-        if (!pbProvider.isConfigured) {
-            log.d { "Sync skipped: PocketBase not configured" }
-            return
-        }
+        val expected = syncService.captureActivePass() ?: return
         val pending = debounceMutex.withLock {
             pendingDelayJob.also { pendingDelayJob = null }
         }
         pending?.cancelAndJoin()
-        runSyncPass()
+        syncAndMaintain(expected, maintainReminders)
+    }
+
+    private suspend fun syncAndMaintain(expected: SyncPassContext, maintainReminders: Boolean = true) {
+        val rebuild = rebuildReminders?.takeIf { maintainReminders } ?: return runSyncPass(expected)
+        // A stale record can follow committed schedule changes. Recheck the session under the gate.
+        val failure = try {
+            runSyncPass(expected)
+            null
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (error: Exception) {
+            if (error.findSyncAuthenticationRejected() != null) throw error
+            error
+        }
+        try {
+            syncService.withActivePass(expected, rebuild)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (error: Exception) {
+            if (failure == null) throw error
+            failure.addSuppressed(error)
+        }
+        if (failure != null) throw failure
     }
 
     suspend fun cancelPendingSync() {

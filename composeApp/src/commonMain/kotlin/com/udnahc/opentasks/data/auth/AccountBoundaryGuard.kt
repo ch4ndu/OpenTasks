@@ -8,9 +8,16 @@ class AccountBoundaryGuard(
 ) {
     suspend fun activeBoundary(): AccountBoundary? {
         if (stateStore.readTransition() != null) return null
-        return stateStore.readCacheBinding()
-            ?.takeIf { it.isValidActiveBinding() }
-            ?.asAccountBoundary()
+        val binding = stateStore.readCacheBinding()?.takeIf { it.isValidActiveBinding() } ?: return null
+        if (stateStore.readLegacyCacheIdentity().blocks(binding)) return null
+        val last = stateStore.readLastBoundaryEpoch()
+        if (binding.boundaryEpoch > last) return null
+        if (binding.mode.isRemote) {
+            val settings = stateStore.readBackendSettings()
+            if (binding.boundaryEpoch != last || settings.pending != null ||
+                settings.active?.matches(binding) != true) return null
+        }
+        return binding.asAccountBoundary()
     }
 
     suspend fun matches(accountId: String?, boundaryEpoch: Long): Boolean {

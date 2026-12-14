@@ -1,6 +1,7 @@
 package com.udnahc.opentasks.data.sync
 
 import com.udnahc.opentasks.data.model.CountdownType
+import com.udnahc.opentasks.data.model.RecurrenceType
 import com.udnahc.opentasks.data.model.TaskPriority
 import com.udnahc.opentasks.data.model.TaskStatus
 import com.udnahc.opentasks.data.sync.records.taskTagLocalId
@@ -25,18 +26,45 @@ import com.udnahc.opentasks.testutil.testTask
 import com.udnahc.opentasks.testutil.testTaskTag
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertTrue
 import kotlinx.serialization.decodeFromString
-import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonNull
+import kotlinx.serialization.json.JsonPrimitive
 
 class SyncRecordMappingTest {
+    @Test
+    fun advanceFromIsAnExplicitUtcScalarOnlyForForwardRecurringAdvances() {
+        val task = testTask(id = "daily", deadline = 200L, recurrenceType = RecurrenceType.DAILY)
+        val serializer = TaskRecord.serializer()
+        for (occurrence in listOf(50L, 300L)) {
+            val event = "daily:$occurrence"
+            val record = task.toTaskRecord(event, event, advanceFrom = 100L)
+            val values = record.writeFields(serializer)
+            assertEquals(JsonPrimitive(100L), values["advanceFrom"])
+            val remote = FirebaseRecord(task.id, "time", 2, "operation", "time", values)
+            assertEquals(record, remote.decode(serializer))
+            assertFailsWith<IllegalArgumentException> { record.copy(advanceFrom = 200L) }
+            assertFailsWith<IllegalArgumentException> { record.copy(advanceFrom = 201L) }
+            assertFailsWith<IllegalArgumentException> { record.copy(completionId = null) }
+            assertFailsWith<IllegalArgumentException> { record.copy(status = TaskStatus.DONE) }
+            assertFailsWith<IllegalArgumentException> { record.copy(recurrenceType = RecurrenceType.NONE) }
+        }
+        for (record in listOf(
+            task.toTaskRecord(), task.copy(isDeleted = true).toTaskRecord(),
+            task.copy(status = TaskStatus.DONE).toTaskRecord("event", "event"),
+        )) {
+            assertEquals(JsonNull, record.writeFields(serializer).getValue("advanceFrom"))
+        }
+    }
+
     @Test
     fun taskRecordRoundTripPreservesSyncedFields() {
         val task = testTask(
             id = "task-1",
             title = "Task",
             priority = TaskPriority.HIGH,
-            status = TaskStatus.IN_PROGRESS,
+            status = TaskStatus.DONE,
             deadline = 1_000L,
             endDeadline = 2_000L,
             isStarred = true,
@@ -54,9 +82,9 @@ class SyncRecordMappingTest {
         val record = task.toTaskRecord()
         val roundTrip = record.toTask()
 
-        assertEquals("task-1", record.localId)
+        assertEquals("task-1", record.id)
         assertEquals(TaskPriority.HIGH, roundTrip.priority)
-        assertEquals(TaskStatus.IN_PROGRESS, roundTrip.status)
+        assertEquals(TaskStatus.DONE, roundTrip.status)
         assertTrue(roundTrip.isSynced)
         assertEquals(task.isDeleted, roundTrip.isDeleted)
         assertEquals(task.updatedAt, roundTrip.updatedAt)
@@ -67,46 +95,11 @@ class SyncRecordMappingTest {
     }
 
     @Test
-    fun taskRecordTreatsNullSubtasksAsEmpty() {
-        val record = Json.decodeFromString<TaskRecord>(
-            """
-            {
-              "id": "pb-task",
-              "localId": "task-1",
-              "title": "Task",
-              "subtasks": null
-            }
-            """.trimIndent(),
-        )
-
-        assertEquals("", record.toTask().subtasks)
-    }
-
-    @Test
-    fun taskRecordNormalizesNativeAndLegacySubtaskArrays() {
-        val native = Json.decodeFromString<TaskRecord>(
-            """
-            {
-              "id": "pb-task",
-              "localId": "task-1",
-              "title": "Task",
-              "subtasks": [{"isChecked": false, "text": "First", "id": "sub-1"}]
-            }
-            """.trimIndent(),
-        )
-        val legacy = Json.decodeFromString<TaskRecord>(
-            """
-            {
-              "id": "pb-task",
-              "localId": "task-1",
-              "title": "Task",
-              "subtasks": "[ { \"text\": \"First\", \"id\": \"sub-1\", \"isChecked\": false } ]"
-            }
-            """.trimIndent(),
-        )
-
-        assertEquals("[{\"id\":\"sub-1\",\"text\":\"First\",\"isChecked\":false}]", native.subtasks)
-        assertEquals(native.subtasks, legacy.subtasks)
+    fun taskRecordNormalizesSubtaskArraysAndRetainsOrdering() {
+        val raw = """[{"text":"B","id":"two","isChecked":true},{"id":"one","text":"A","isChecked":false}]"""
+        val encoded = syncRecordJson.encodeToString(testTask().copy(subtasks = raw).toTaskRecord())
+        assertEquals("""[{"id":"two","text":"B","isChecked":true},{"id":"one","text":"A","isChecked":false}]""",
+            syncRecordJson.decodeFromString<TaskRecord>(encoded).toTask().subtasks)
     }
 
     @Test
@@ -124,7 +117,7 @@ class SyncRecordMappingTest {
         assertEquals(CountdownType.BIRTHDAY, countdown.toCountdownRecord().toCountdown().countdownType)
 
         val taskTag = testTaskTag(taskId = "task", tagId = "tag")
-        assertEquals("task:tag", taskTag.toTaskTagRecord().localId)
+        assertEquals("task:tag", taskTag.toTaskTagRecord().id)
         assertEquals("task:tag", taskTagLocalId("task", "tag"))
         assertTrue(taskTag.toTaskTagRecord().toTaskTag().isSynced)
     }

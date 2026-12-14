@@ -1,5 +1,6 @@
 package com.udnahc.opentasks.domain.action
 
+import com.udnahc.opentasks.data.auth.CacheMode
 import com.udnahc.opentasks.data.auth.AccountBoundaryExecutor
 import com.udnahc.opentasks.data.auth.AccountBoundaryGuard
 import com.udnahc.opentasks.data.auth.AccountBoundaryRejectedException
@@ -90,7 +91,7 @@ class ForegroundActionBoundaryTest {
         )
 
         val actionJob = async(start = CoroutineStart.UNDISPATCHED) {
-            action(sharedLocalId, TaskWriteIntent.ToggleStar)
+            action(sharedLocalId, TaskWriteIntent.SetStarred(true))
         }
         scheduler.cancellationEntered.await()
 
@@ -134,7 +135,7 @@ class ForegroundActionBoundaryTest {
         fixture.repository.publishState(destinationState())
 
         assertFailsWith<AccountBoundaryRejectedException> {
-            ToggleTaskStarredAction(repository, fixture.executor)("task")
+            ToggleTaskStarredAction(repository, fixture.executor)("task", starred = true)
         }
         assertTrue(repository.updated.isEmpty())
     }
@@ -373,7 +374,7 @@ class ForegroundActionBoundaryTest {
 
         val actionJob = async(start = CoroutineStart.UNDISPATCHED) {
             assertFailsWith<AccountBoundaryRejectedException> {
-                action(sharedLocalId, TaskWriteIntent.ToggleStar)
+                action(sharedLocalId, TaskWriteIntent.SetStarred(true))
             }
         }
         fixture.repository.publishState(destinationState())
@@ -501,9 +502,9 @@ class ForegroundActionBoundaryTest {
 
         assertFailsWith<AccountBoundaryRejectedException> { addTask("title", "content") }
         assertFailsWith<AccountBoundaryRejectedException> {
-            updateTask(task.id, TaskWriteIntent.ToggleStar)
+            updateTask(task.id, TaskWriteIntent.SetStarred(true))
         }
-        assertFailsWith<AccountBoundaryRejectedException> { toggleTask(task.id) }
+        assertFailsWith<AccountBoundaryRejectedException> { toggleTask(task.id, completed = true) }
         assertFailsWith<AccountBoundaryRejectedException> {
             updateStatus(task.id, TaskStatus.DONE)
         }
@@ -553,7 +554,7 @@ class ForegroundActionBoundaryTest {
         val propagated = CompletableDeferred<CancellationException>()
         val actionJob = launch(start = CoroutineStart.UNDISPATCHED) {
             try {
-                action(sharedLocalId, TaskWriteIntent.ToggleStar)
+                action(sharedLocalId, TaskWriteIntent.SetStarred(true))
                 error("Expected reminder cancellation to escape UpdateTaskAction")
             } catch (error: CancellationException) {
                 propagated.complete(error)
@@ -684,10 +685,11 @@ class ForegroundActionBoundaryTest {
         private const val FUTURE_UTC_MILLIS = 4_000_000_000_000L
 
         private val binding = CacheBinding(
-            canonicalEndpoint = "https://tasks.example.com",
-            serverInstanceId = "server",
+            canonicalEndpoint = "test-project",
+            serverInstanceId = "test-project",
             accountId = "account-a",
-            capabilityVersion = 2,
+            capabilityVersion = 1,
+            mode = CacheMode.FIREBASE,
             boundaryEpoch = 7L,
         )
     }

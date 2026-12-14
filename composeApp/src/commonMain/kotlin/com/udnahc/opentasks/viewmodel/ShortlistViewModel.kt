@@ -199,6 +199,7 @@ class ShortlistViewModel(
                     TaskWriteResult.NoOp,
                     -> Unit
                     is TaskWriteResult.CompletionChoiceRequired,
+                    TaskWriteResult.DraftRetained,
                     TaskWriteResult.Missing,
                     TaskWriteResult.StaleOccurrence,
                     -> taskMutationFailureEvents.publish(TaskMutationFailureReason.OPERATION_FAILED)

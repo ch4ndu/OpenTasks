@@ -1,13 +1,12 @@
 package com.udnahc.opentasks.data.database
 
+import com.udnahc.opentasks.data.sync.testSyncService
 import androidx.room.Room
 import androidx.room.RoomDatabase
-import androidx.room.immediateTransaction
 import androidx.room.useWriterConnection
 import androidx.sqlite.driver.bundled.BundledSQLiteDriver
 import androidx.sqlite.execSQL
 import app.cash.turbine.test
-import com.udnahc.opentasks.data.attachment.AttachmentImageDecodeException
 import com.udnahc.opentasks.data.attachment.AttachmentFileStorage
 import com.udnahc.opentasks.data.auth.MutexAccountMutationGate
 import com.udnahc.opentasks.data.auth.AccountCacheResetter
@@ -15,7 +14,6 @@ import com.udnahc.opentasks.data.auth.AccountTransition
 import com.udnahc.opentasks.data.auth.AccountTransitionPhase
 import com.udnahc.opentasks.data.auth.AccountTransitionPurpose
 import com.udnahc.opentasks.data.auth.LOCAL_CACHE_OWNER_ID
-import com.udnahc.opentasks.data.auth.CacheBinding
 import com.udnahc.opentasks.data.extensions.MILLIS_PER_DAY
 import com.udnahc.opentasks.data.extensions.localNow
 import com.udnahc.opentasks.data.extensions.localToUtc
@@ -26,8 +24,6 @@ import com.udnahc.opentasks.data.model.ATTACHMENT_OWNER_TASK
 import com.udnahc.opentasks.data.model.Countdown
 import com.udnahc.opentasks.data.model.TaskCompletion
 import com.udnahc.opentasks.data.model.TaskStatus
-import com.udnahc.opentasks.data.dao.AttachmentDownloadInstallBasis
-import com.udnahc.opentasks.data.dao.AttachmentDownloadInstallResult
 import com.udnahc.opentasks.data.repository.AttachmentRepositoryImpl
 import com.udnahc.opentasks.data.repository.AppSettingsRepositoryImpl
 import com.udnahc.opentasks.data.repository.CategoryRepositoryImpl
@@ -37,24 +33,7 @@ import com.udnahc.opentasks.data.repository.PostCommitWarningPhase
 import com.udnahc.opentasks.data.repository.TagRepositoryImpl
 import com.udnahc.opentasks.data.repository.TaskRepositoryImpl
 import com.udnahc.opentasks.data.sync.SyncTrigger
-import com.udnahc.opentasks.data.sync.SyncAdapterException
-import com.udnahc.opentasks.data.sync.SyncDegradedException
-import com.udnahc.opentasks.data.sync.PocketBaseClientProvider
-import com.udnahc.opentasks.data.sync.SyncService
-import com.udnahc.opentasks.data.sync.ServerMigrationCoordinator
-import com.udnahc.opentasks.data.sync.SyncMode
-import com.udnahc.opentasks.data.sync.SyncPassContextFactory
-import com.udnahc.opentasks.data.sync.SyncPassContext
-import com.udnahc.opentasks.data.sync.SyncSettingsKeys
-import com.udnahc.opentasks.data.sync.SyncWriterTransactionRunner
-import com.udnahc.opentasks.data.sync.adapters.AttachmentFileDownloadException
-import com.udnahc.opentasks.data.sync.adapters.AttachmentLocalFileMissingException
-import com.udnahc.opentasks.data.sync.adapters.AttachmentSyncAdapter
-import com.udnahc.opentasks.data.sync.adapters.TaskSyncAdapter
-import com.udnahc.opentasks.data.sync.records.AttachmentRecord
-import com.udnahc.opentasks.data.sync.records.toAttachment
 import com.udnahc.opentasks.data.settings.RoomAccountStateStore
-import com.udnahc.opentasks.domain.action.settings.TriggerSyncAction
 import com.udnahc.opentasks.domain.action.task.DeleteTaskAction
 import com.udnahc.opentasks.domain.action.task.ScheduleTaskRemindersAction
 import com.udnahc.opentasks.data.notification.NotificationScheduler
@@ -88,8 +67,8 @@ import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertFailsWith
-import kotlin.test.assertIs
 import kotlin.test.assertNotNull
+import kotlin.test.assertIs
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 import kotlin.coroutines.cancellation.CancellationException
@@ -138,7 +117,7 @@ class PersistenceTest {
             val created = "2026-11-01T07:05:00Z"
             val anchor = "2026-11-01T04:30:00Z" // October 31 at 23:30 in Chicago
             val tasks = TaskRepositoryImpl(database.taskDao(), NoOpSyncTrigger, database, mutationGate = mutationGate)
-            val categories = CategoryRepositoryImpl(database.categoryDao(), NoOpSyncTrigger, mutationGate = mutationGate)
+            val categories = CategoryRepositoryImpl(database.categoryDao(), NoOpSyncTrigger, mutationGate = mutationGate, database = database)
             val reminders = ScheduleTaskRemindersAction(NotificationScheduler(), tasks)
             val csv = ImportCsvTasksAction(tasks, categories, reminders)
             val rows = CsvParser.parse(
@@ -175,7 +154,7 @@ class PersistenceTest {
             assertEquals(defaults.createdAt, defaults.completedAt)
             assertEquals(defaults.completedAt, completions.getValue(defaults.id).completedAt)
 
-            val tags = TagRepositoryImpl(database.tagDao(), NoOpSyncTrigger, mutationGate = mutationGate)
+            val tags = TagRepositoryImpl(database.tagDao(), NoOpSyncTrigger, mutationGate = mutationGate, database = database)
             val calendar = ImportCalendarEventsAction(tasks, categories, tags, AddTagAction(tags), reminders)
             val timed = testCalendarEvent(calendarName = "", startTimeUtcMillis = utc(start), endTimeUtcMillis = utc(end))
             val allDay = IcsParser.parse(
@@ -239,8 +218,8 @@ class PersistenceTest {
             }
         }
         val tasks = TaskRepositoryImpl(database.taskDao(), sync, database, mutationGate = mutationGate)
-        val tags = TagRepositoryImpl(database.tagDao(), NoOpSyncTrigger, mutationGate = mutationGate)
-        val categories = CategoryRepositoryImpl(database.categoryDao(), NoOpSyncTrigger, mutationGate = mutationGate)
+        val tags = TagRepositoryImpl(database.tagDao(), NoOpSyncTrigger, mutationGate = mutationGate, database = database)
+        val categories = CategoryRepositoryImpl(database.categoryDao(), NoOpSyncTrigger, mutationGate = mutationGate, database = database)
         val calendar = ImportCalendarEventsAction(
             tasks, categories, tags, AddTagAction(tags), ScheduleTaskRemindersAction(NotificationScheduler(), tasks)
         )
@@ -557,7 +536,7 @@ class PersistenceTest {
     @Test
     fun countdownRepositoryReturnsCommittedTruthWhenSyncTriggerFailsAfterRoomCommit() = runTest {
         val repository = CountdownRepositoryImpl(
-            countdownDao = database.countdownDao(),
+            countdownDao = database.countdownDao(), database = database,
             syncTrigger = FailingSyncTrigger,
             mutationGate = mutationGate,
         )
@@ -572,7 +551,7 @@ class PersistenceTest {
     @Test
     fun countdownRepositoryPreservesCancellationAfterRoomCommit() = runTest {
         val repository = CountdownRepositoryImpl(
-            countdownDao = database.countdownDao(),
+            countdownDao = database.countdownDao(), database = database,
             syncTrigger = CancellingSyncTrigger,
             mutationGate = mutationGate,
         )
@@ -586,12 +565,12 @@ class PersistenceTest {
     @Test
     fun noteWritesAndCategoryDaoTombstonesPreserveFutureUtcTimestamps() = runTest {
         val noteRepository = NoteRepositoryImpl(
-            noteDao = database.noteDao(),
+            noteDao = database.noteDao(), database = database,
             syncTrigger = NoOpSyncTrigger,
             mutationGate = mutationGate,
         )
         val categoryRepository = CategoryRepositoryImpl(
-            categoryDao = database.categoryDao(),
+            categoryDao = database.categoryDao(), database = database,
             syncTrigger = NoOpSyncTrigger,
             mutationGate = mutationGate,
         )
@@ -631,7 +610,7 @@ class PersistenceTest {
     @Test
     fun countdownRepositoryCommitsLocalCandidatesAndExposesItsPersistedTombstone() = runTest {
         val repository = CountdownRepositoryImpl(
-            countdownDao = database.countdownDao(),
+            countdownDao = database.countdownDao(), database = database,
             syncTrigger = NoOpSyncTrigger,
             mutationGate = mutationGate,
         )
@@ -668,7 +647,7 @@ class PersistenceTest {
         val dao = database.countdownDao()
         val repository = CountdownRepositoryImpl(dao, object : SyncTrigger {
             override suspend fun triggerSync() { syncCalls++ }
-        }, mutationGate = mutationGate)
+        }, mutationGate = mutationGate, database = database)
         val stale = testCountdown()
         val stored = stale.copy(pbId = "remote", targetDate = 7_000L, createdAt = 4_000L, updatedAt = 4_102_444_800_000L)
         dao.insert(stored)
@@ -685,7 +664,7 @@ class PersistenceTest {
     fun countdownStaleUpdateRejectsTombstoneAndMissingRowWithoutSync() = runTest {
         var syncCalls = 0
         val repository = CountdownRepositoryImpl(
-            countdownDao = database.countdownDao(),
+            countdownDao = database.countdownDao(), database = database,
             syncTrigger = object : SyncTrigger {
                 override suspend fun triggerSync() { syncCalls++ }
             },
@@ -713,7 +692,7 @@ class PersistenceTest {
             assertEquals(utcToLocal(firstOccurrence), utcToLocal(secondOccurrence))
             var syncCalls = 0
             val repository = CountdownRepositoryImpl(
-                countdownDao = database.countdownDao(),
+                countdownDao = database.countdownDao(), database = database,
                 syncTrigger = object : SyncTrigger {
                     override suspend fun triggerSync() { syncCalls++ }
                 },
@@ -755,7 +734,7 @@ class PersistenceTest {
     @Test
     fun countdownRepositoryUpdateReturnsWarningAndDeleteRethrowsCancellationAfterCommit() = runTest {
         val warningRepository = CountdownRepositoryImpl(
-            countdownDao = database.countdownDao(),
+            countdownDao = database.countdownDao(), database = database,
             syncTrigger = FailingSyncTrigger,
             mutationGate = mutationGate,
         )
@@ -769,7 +748,7 @@ class PersistenceTest {
         assertEquals(warning.value, database.countdownDao().getCountdownByIdUtc(countdown.id)?.toLocalTimestamps())
 
         val cancellingRepository = CountdownRepositoryImpl(
-            countdownDao = database.countdownDao(),
+            countdownDao = database.countdownDao(), database = database,
             syncTrigger = CancellingSyncTrigger,
             mutationGate = mutationGate,
         )
@@ -909,7 +888,7 @@ class PersistenceTest {
         database.tagDao().insertTaskTag(
             testTaskTag(taskId = task.id, tagId = tag.id, createdAt = 100L, updatedAt = 4_102_444_800_000L),
         )
-        val repository = TagRepositoryImpl(database.tagDao(), NoOpSyncTrigger, mutationGate = mutationGate)
+        val repository = TagRepositoryImpl(database.tagDao(), NoOpSyncTrigger, mutationGate = mutationGate, database = database)
 
         repository.insertTaskTag(
             testTaskTag(taskId = task.id, tagId = tag.id, createdAt = 500L, updatedAt = 500L),
@@ -922,66 +901,6 @@ class PersistenceTest {
         val deleted = assertNotNull(database.tagDao().findTaskTagByIdAnyState(task.id, tag.id))
         assertEquals(restored.createdAt, deleted.createdAt)
         assertEquals(restored.updatedAt + 1, deleted.updatedAt)
-    }
-
-    @Test
-    fun neverSyncedTagTombstoneRetainsRemoteTaskTagAndOnlyDeletesFullyLocalCascade() = runTest {
-        val task = testTask(id = "tag-cascade-task")
-        val protectedTag = testTag(id = "protected-tag").copy(
-            isDeleted = true,
-            isSynced = false,
-            pbId = null,
-        )
-        val localOnlyTag = testTag(id = "local-only-tag").copy(
-            isDeleted = true,
-            isSynced = false,
-            pbId = null,
-        )
-        database.taskDao().insert(task)
-        database.tagDao().insertTag(protectedTag)
-        database.tagDao().insertTag(localOnlyTag)
-        database.tagDao().insertTaskTag(
-            testTaskTag(taskId = task.id, tagId = protectedTag.id, pbId = "remote-task-tag"),
-        )
-        database.tagDao().insertTaskTag(testTaskTag(taskId = task.id, tagId = localOnlyTag.id))
-
-        assertTrue(database.tagDao().hasRemoteIdentityTaskTagForTag(protectedTag.id))
-        assertFalse(database.tagDao().deleteTagIfNoRemoteTaskTags(protectedTag))
-        assertNotNull(database.tagDao().findTagByIdAnyState(protectedTag.id))
-        assertNotNull(database.tagDao().findTaskTagByIdAnyState(task.id, protectedTag.id))
-
-        assertTrue(database.tagDao().deleteTagIfNoRemoteTaskTags(localOnlyTag))
-        assertNull(database.tagDao().findTagByIdAnyState(localOnlyTag.id))
-        assertNull(database.tagDao().findTaskTagByIdAnyState(task.id, localOnlyTag.id))
-    }
-
-    @Test
-    fun neverSyncedTaskTombstoneRetainsAChildWithRemoteIdentity() = runTest {
-        val task = testTask(
-            id = "protected-task",
-            isDeleted = true,
-            isSynced = false,
-            pbId = null,
-        )
-        val attachment = testAttachment(
-            id = "remote-attachment",
-            ownerId = task.id,
-            pbId = "remote-attachment-id",
-        )
-        database.taskDao().insert(task)
-        database.attachmentDao().insert(attachment)
-        val adapter = TaskSyncAdapter(
-            database.taskDao(),
-            database.attachmentDao(),
-            database.tagDao(),
-        )
-
-        assertFalse(adapter.shouldHardDeleteLocalNeverSynced(task))
-
-        adapter.hardDeleteLocalNeverSynced(task)
-
-        assertEquals(task, database.taskDao().findTaskByIdAnyState(task.id))
-        assertEquals(attachment, database.attachmentDao().findByIdAnyState(attachment.id))
     }
 
     @Test
@@ -1001,7 +920,7 @@ class PersistenceTest {
     @Test
     fun categoryRepositoryOrdersActiveCategoriesAndHidesDaoTombstones() = runTest {
         val repository = CategoryRepositoryImpl(
-            categoryDao = database.categoryDao(),
+            categoryDao = database.categoryDao(), database = database,
             syncTrigger = NoOpSyncTrigger,
             mutationGate = mutationGate,
         )
@@ -1100,45 +1019,6 @@ class PersistenceTest {
     }
 
     @Test
-    fun equalTimestampDownloadRetryCannotRestoreDeletedAttachment() = runTest {
-        val dao = database.attachmentDao()
-        val local = testAttachment(isDeleted = true, syncState = AttachmentSyncState.FAILED,
-            lastSyncError = "download_failed", updatedAt = 200L)
-        dao.insert(local)
-        val remote = local.copy(isDeleted = false, syncState = AttachmentSyncState.SYNCED)
-        assertEquals(AttachmentDownloadInstallResult.KeptLocal, dao.installDownloadedRemoteIfNewer(remote))
-        assertEquals(local, dao.findByIdAnyState(local.id))
-    }
-
-    @Test
-    fun equalTimestampMissingFileInstallRejectsADifferentRemoteRecordIdentity() = runTest {
-        val local = testAttachment(
-            id = "identity-attachment",
-            localPath = "/tmp/identity-local.jpg",
-            thumbnailPath = "/tmp/identity-local-thumb.jpg",
-            remoteFileName = "identity.jpg",
-            pbId = "captured-record-id",
-            syncState = AttachmentSyncState.SYNCED,
-            isSynced = true,
-            updatedAt = 200L,
-        )
-        database.attachmentDao().insert(local)
-        val remote = local.copy(
-            localPath = "/tmp/identity-remote.jpg",
-            thumbnailPath = "/tmp/identity-remote-thumb.jpg",
-            pbId = "different-record-id",
-        )
-
-        val result = database.attachmentDao().installDownloadedRemoteIfNewer(
-            remote = remote,
-            basis = AttachmentDownloadInstallBasis(local, allowsEqualTimestampRepair = true),
-        )
-
-        assertEquals(AttachmentDownloadInstallResult.KeptLocal, result)
-        assertEquals(local, database.attachmentDao().findByIdAnyState(local.id))
-    }
-
-    @Test
     fun clearLocalDataDeletesEveryEntityAndStoredFileThenRecreatesInbox() = runTest {
         database.taskCompletionDao().insert(TaskCompletion("completion", "task", "Finished", "list", completedAt = 10L, createdAt = 10L, updatedAt = 10L))
         database.categoryDao().insert(testCategory(id = "category-clear"))
@@ -1153,14 +1033,10 @@ class PersistenceTest {
             addFile("/tmp/attachment-clear.jpg")
             addFile("/tmp/attachment-clear_thumb.jpg")
         }
-        val provider = PocketBaseClientProvider().apply { configure("http://localhost:8090") }
-        val service = SyncService(provider, emptyList(), accountMutationGate = mutationGate)
-        val trigger = TriggerSyncAction(provider, service)
-        clearLocalData(storage, service, trigger)
+        clearLocalData(storage)
 
         assertTrue(database.taskCompletionDao().getAllTaskCompletionsOnce().isEmpty())
         assertTrue(storage.clearAllCalled)
-        assertFalse(provider.isConfigured)
         assertTrue(database.attachmentDao().getAllOnce().isEmpty())
         assertTrue(database.taskDao().getAllTasksOnce().isEmpty())
         assertTrue(database.noteDao().getAllNotesOnce().isEmpty())
@@ -1174,95 +1050,7 @@ class PersistenceTest {
     }
 
     @Test
-    fun authoritativeSeedResetRetainsCompleteGraphAndLocalAttachmentPathsWhileClearingAllSyncMetadata() = runTest {
-        database.taskCompletionDao().insert(TaskCompletion("completion", "task", "Finished", "list", completedAt = 10L, createdAt = 10L, updatedAt = 10L, pbId = "remote", isSynced = true))
-        database.categoryDao().insert(testCategory(id = "category-replace", pbId = "pb-category", isSynced = true))
-        database.taskDao().insert(
-            testTask(
-                id = "task-replace",
-                categoryId = "category-replace",
-                pbId = "pb-task",
-                isSynced = true,
-            )
-        )
-        database.tagDao().insertTag(testTag(id = "tag-replace", pbId = "pb-tag", isSynced = true))
-        database.tagDao().insertTaskTag(
-            testTaskTag(
-                taskId = "task-replace",
-                tagId = "tag-replace",
-                pbId = "pb-task-tag",
-                isSynced = true,
-            )
-        )
-        database.attachmentDao().insert(
-            testAttachment(
-                id = "attachment-replace",
-                ownerId = "task-replace",
-                localPath = "/local/original.jpg",
-                thumbnailPath = "/local/original-thumb.jpg",
-                remoteFileName = "old-server.jpg",
-                syncState = AttachmentSyncState.SYNCED,
-                pbId = "pb-attachment",
-                isSynced = true,
-            )
-        )
-        database.noteDao().insert(testNote(id = "note-replace", pbId = "pb-note", isSynced = true))
-        database.countdownDao().insert(
-            testCountdown(id = "countdown-replace", pbId = "pb-countdown", isSynced = true),
-        )
-        val binding = CacheBinding(
-            canonicalEndpoint = "https://tasks.example.com:443",
-            serverInstanceId = "server",
-            accountId = "account-a",
-            capabilityVersion = 2,
-            boundaryEpoch = 8,
-        )
-        val transition = AccountTransition(
-            sourceAccountId = LOCAL_CACHE_OWNER_ID,
-            destinationAccountId = binding.accountId,
-            canonicalEndpoint = binding.canonicalEndpoint,
-            serverInstanceId = binding.serverInstanceId,
-            capabilityVersion = binding.capabilityVersion,
-            boundaryEpoch = binding.boundaryEpoch,
-            phase = AccountTransitionPhase.EXACT_SEED_PENDING,
-            purpose = AccountTransitionPurpose.LOCAL_AUTHORITATIVE_REPLACEMENT,
-        )
-        val stateStore = RoomAccountStateStore(database)
-
-        ServerMigrationCoordinator(database, stateStore).resetForAuthoritativeSeed(binding, transition)
-
-        val history = database.taskCompletionDao().getAllTaskCompletionsOnce().single()
-        assertEquals("Finished", history.title)
-        assertNull(history.pbId)
-        assertFalse(history.isSynced)
-        assertEquals("task-replace", database.taskDao().getAllTasksOnce().single().id)
-        assertNull(database.taskDao().getAllTasksOnce().single().pbId)
-        assertFalse(database.taskDao().getAllTasksOnce().single().isSynced)
-        assertNull(database.categoryDao().getAllCategoriesOnce().single().pbId)
-        assertNull(database.tagDao().getAllTagsOnce().single().pbId)
-        assertNull(database.tagDao().getAllTaskTagsOnce().single().pbId)
-        assertNull(database.noteDao().getAllNotesOnce().single().pbId)
-        assertNull(database.countdownDao().getAllCountdownsOnce().single().pbId)
-        val attachment = database.attachmentDao().getAllOnce().single()
-        assertEquals("/local/original.jpg", attachment.localPath)
-        assertEquals("/local/original-thumb.jpg", attachment.thumbnailPath)
-        assertNull(attachment.pbId)
-        assertNull(attachment.remoteFileName)
-        assertFalse(attachment.isSynced)
-        assertEquals(AttachmentSyncState.LOCAL_ONLY, attachment.syncState)
-        assertEquals(
-            SyncMode.AUTHORITATIVE_REPLACE_PENDING.name,
-            database.appSettingsDao().getValue(SyncSettingsKeys.MODE),
-        )
-        assertEquals(binding, stateStore.readCacheBinding())
-        assertEquals(transition, stateStore.readTransition())
-    }
-
-    @Test
-    fun clearLocalDataFailureLeavesPocketBaseDisconnected() = runTest {
-        val provider = PocketBaseClientProvider().apply { configure("http://localhost:8090") }
-        val service = SyncService(provider, emptyList(), accountMutationGate = mutationGate)
-        val trigger = TriggerSyncAction(provider, service)
+    fun clearLocalDataFailureRetainsTheFileCleanupMarker() = runTest {
         val failingStorage = object : AttachmentFileStorage by FakeAttachmentFileStorage() {
             override suspend fun clearAll() {
                 error("storage cleanup failed")
@@ -1270,24 +1058,10 @@ class PersistenceTest {
         }
 
         assertFailsWith<IllegalStateException> {
-            clearLocalData(failingStorage, service, trigger)
+            clearLocalData(failingStorage)
         }
 
-        assertFalse(provider.isConfigured)
-    }
-
-    @Test
-    fun repositoryWriteAfterResetDoesNotReconnectPocketBase() = runTest {
-        val provider = PocketBaseClientProvider().apply { configure("http://localhost:8090") }
-        val service = SyncService(provider, emptyList(), accountMutationGate = mutationGate)
-        val trigger = TriggerSyncAction(provider, service)
-        clearLocalData(FakeAttachmentFileStorage(), service, trigger)
-        val repository = TaskRepositoryImpl(database.taskDao(), trigger, database, mutationGate = mutationGate)
-
-        repository.insert(testTask(id = "post-reset"))
-
-        assertNotNull(database.taskDao().getTaskById("post-reset"))
-        assertFalse(provider.isConfigured)
+        assertEquals(AccountTransitionPhase.FILES_PENDING, RoomAccountStateStore(database).readTransition()?.phase)
     }
 
     private fun Countdown.toLocalTimestamps(): Countdown = copy(
@@ -1384,17 +1158,13 @@ class PersistenceTest {
 
     private suspend fun clearLocalData(
         storage: AttachmentFileStorage,
-        service: SyncService,
-        trigger: TriggerSyncAction,
     ) {
         val stateStore = RoomAccountStateStore(database)
         val resetter = AccountCacheResetter(
             database = database,
             attachmentFileStorage = storage,
-            syncService = service,
-            mutationGate = mutationGate,
+            syncService = testSyncService({ null }),
             stateStore = stateStore,
-            cancelPendingSync = trigger::cancelPendingSync,
         )
         val filesPending = AccountTransition(
             sourceAccountId = LOCAL_CACHE_OWNER_ID,
@@ -1406,6 +1176,7 @@ class PersistenceTest {
             phase = AccountTransitionPhase.FILES_PENDING,
             purpose = AccountTransitionPurpose.LOCAL_CLEAR,
         )
+        stateStore.writeTransition(filesPending.copy(phase = AccountTransitionPhase.PRE_RESET))
         resetter.replaceCacheWithinMutation(
             binding = null,
             transition = filesPending,
@@ -1416,347 +1187,22 @@ class PersistenceTest {
     }
 
     @Test
-    fun attachmentPushRetainsNeverSyncedTombstoneWhenRemoteAbsenceCannotBeProven() = runTest {
-        database.attachmentDao().insert(
-            testAttachment(
-                id = "deleted-local-only",
-                ownerId = "missing-parent",
-                isDeleted = true,
-                isSynced = false,
-                syncState = AttachmentSyncState.LOCAL_ONLY,
-                pbId = null,
-            )
-        )
-        val adapter = AttachmentSyncAdapter(
-            dao = database.attachmentDao(),
-            taskDao = database.taskDao(),
-            fileStorage = FakeAttachmentFileStorage(),
-        )
-
-        assertFailsWith<SyncAdapterException> {
-            adapter.pushAll(PocketBaseClientProvider().createClient("http://localhost:8090"))
-        }
-
-        assertNotNull(database.attachmentDao().findByIdAnyState("deleted-local-only"))
-    }
-
-    @Test
-    fun attachmentPushSkipsRemoteOriginDownloadAndBlockedRows() = runTest {
-        database.attachmentDao().insert(
-            testAttachment(
-                id = "blocked",
-                syncState = AttachmentSyncState.BLOCKED,
-                lastSyncError = "blocked_policy",
-                isSynced = false,
-                pbId = "pb-blocked",
-            )
-        )
-        database.attachmentDao().insert(
-            testAttachment(
-                id = "needs-download",
-                syncState = AttachmentSyncState.NEEDS_DOWNLOAD,
-                isSynced = false,
-                pbId = "pb-needs-download",
-            )
-        )
-        database.attachmentDao().insert(
-            testAttachment(
-                id = "download-failed",
-                syncState = AttachmentSyncState.FAILED,
-                lastSyncError = "download_failed",
-                isSynced = false,
-                pbId = "pb-download-failed",
-            )
-        )
-        database.attachmentDao().insert(
-            testAttachment(
-                id = "download-http-failed",
-                syncState = AttachmentSyncState.FAILED,
-                lastSyncError = "download_http_4xx",
-                isSynced = false,
-                pbId = "pb-download-http-failed",
-            )
-        )
-        val adapter = AttachmentSyncAdapter(
-            dao = database.attachmentDao(),
-            taskDao = database.taskDao(),
-            fileStorage = FakeAttachmentFileStorage(),
-        )
-
-        adapter.pushAll(PocketBaseClientProvider().createClient("http://localhost:8090"))
-
-        val blocked = database.attachmentDao().findByIdAnyState("blocked")
-        val needsDownload = database.attachmentDao().findByIdAnyState("needs-download")
-        val downloadFailed = database.attachmentDao().findByIdAnyState("download-failed")
-        val downloadHttpFailed = database.attachmentDao().findByIdAnyState("download-http-failed")
-        assertEquals(AttachmentSyncState.BLOCKED, blocked?.syncState)
-        assertEquals("blocked_policy", blocked?.lastSyncError)
-        assertEquals(AttachmentSyncState.NEEDS_DOWNLOAD, needsDownload?.syncState)
-        assertNull(needsDownload?.lastSyncError)
-        assertEquals(AttachmentSyncState.FAILED, downloadFailed?.syncState)
-        assertEquals("download_failed", downloadFailed?.lastSyncError)
-        assertEquals(AttachmentSyncState.FAILED, downloadHttpFailed?.syncState)
-        assertEquals("download_http_4xx", downloadHttpFailed?.lastSyncError)
-    }
-
-    @Test
-    fun attachmentPushMarksLocalOriginMissingFileFailed() = runTest {
-        database.taskDao().insert(testTask(id = "task-1", pbId = "pb-task", isSynced = true))
-        database.attachmentDao().insert(
-            testAttachment(
-                id = "missing-local-file",
-                ownerId = "task-1",
-                localPath = "/tmp/missing-local-file.jpg",
-                syncState = AttachmentSyncState.LOCAL_ONLY,
-                isSynced = false,
-                pbId = null,
-            )
-        )
-        val adapter = AttachmentSyncAdapter(
-            dao = database.attachmentDao(),
-            taskDao = database.taskDao(),
-            fileStorage = FakeAttachmentFileStorage(),
-        )
-
-        val failure = assertFailsWith<SyncAdapterException> {
-            adapter.pushAll(PocketBaseClientProvider().createClient("http://localhost:8090"))
-        }
-        assertIs<AttachmentLocalFileMissingException>(failure.cause)
-
-        val attachment = assertNotNull(database.attachmentDao().findByIdAnyState("missing-local-file"))
-        assertEquals(AttachmentSyncState.FAILED, attachment.syncState)
-        assertEquals("local_file_missing", attachment.lastSyncError)
-        assertFalse(attachment.isSynced)
-        assertFalse(attachment.isDeleted)
-        assertNull(attachment.pbId)
-    }
-
-    @Test
-    fun attachmentRemoteDecodeFailureIsBlocked() = runTest {
-        val adapter = AttachmentSyncAdapter(
-            dao = database.attachmentDao(),
-            taskDao = database.taskDao(),
-            fileStorage = FakeAttachmentFileStorage(),
-        )
-        val incoming = testAttachment(
-            id = "remote-corrupt-image",
-            syncState = AttachmentSyncState.NEEDS_DOWNLOAD,
-            isSynced = false,
-            pbId = "pb-remote-corrupt-image",
-        )
-
-        adapter.upsertRemoteDownloadFailure(incoming, AttachmentImageDecodeException())
-
-        val attachment = assertNotNull(database.attachmentDao().findByIdAnyState(incoming.id))
-        assertEquals(AttachmentSyncState.BLOCKED, attachment.syncState)
-        assertEquals("blocked_decode_failed", attachment.lastSyncError)
-        assertFalse(attachment.isSynced)
-    }
-
-    @Test
-    fun attachmentRemoteHttpFailureIsRetryableFailed() = runTest {
-        val adapter = AttachmentSyncAdapter(
-            dao = database.attachmentDao(),
-            taskDao = database.taskDao(),
-            fileStorage = FakeAttachmentFileStorage(),
-        )
-        val incoming = testAttachment(
-            id = "remote-http-failure",
-            syncState = AttachmentSyncState.NEEDS_DOWNLOAD,
-            isSynced = false,
-            pbId = "pb-remote-http-failure",
-        )
-
-        adapter.upsertRemoteDownloadFailure(incoming, AttachmentFileDownloadException(404))
-
-        val attachment = assertNotNull(database.attachmentDao().findByIdAnyState(incoming.id))
-        assertEquals(AttachmentSyncState.FAILED, attachment.syncState)
-        assertEquals("download_http_4xx", attachment.lastSyncError)
-        assertFalse(attachment.isSynced)
-    }
-
-    @Test
-    fun attachmentPullDoesNotTreatDeletedLocalRowsAsMissingActiveFiles() = runTest {
-        val adapter = AttachmentSyncAdapter(
-            dao = database.attachmentDao(),
-            taskDao = database.taskDao(),
-            fileStorage = FakeAttachmentFileStorage(),
-        )
-        val localTombstone = testAttachment(
-            id = "deleted-local",
-            localPath = "/tmp/deleted-local.jpg",
-            isDeleted = true,
-            updatedAt = 200L,
-        )
-        val olderRemoteActive = AttachmentRecord(
-            localId = localTombstone.id,
-            file = "remote.jpg",
-            isDeleted = false,
-            updatedAtUtc = 100L,
-        )
-
-        assertTrue(adapter.shouldSkipIncomingRecord(olderRemoteActive, localTombstone))
-    }
-
-    @Test
-    fun attachmentRemoteTombstoneDeletesExistingLocalFilesBeforeUpsert() = runTest {
-        val local = testAttachment(
-            id = "remote-deleted",
-            localPath = "/tmp/remote-deleted.jpg",
-            thumbnailPath = "/tmp/remote-deleted-thumb.jpg",
-            syncState = AttachmentSyncState.SYNCED,
-            isSynced = true,
-            pbId = "pb-remote-deleted",
-        )
-        database.attachmentDao().insert(local)
-        val storage = FakeAttachmentFileStorage().apply {
-            addFile(local.localPath)
-            addFile(local.thumbnailPath)
-        }
-        val adapter = AttachmentSyncAdapter(
-            dao = database.attachmentDao(),
-            taskDao = database.taskDao(),
-            fileStorage = storage,
-        )
-        val remoteTombstone = AttachmentRecord(
-            localId = local.id,
-            isDeleted = true,
-            updatedAtUtc = local.updatedAt + 100L,
-        )
-
-        adapter.upsertRemoteTombstone(remoteTombstone.toAttachment(), local)
-
-        val stored = assertNotNull(database.attachmentDao().findByIdAnyState(local.id))
-        assertFalse(storage.exists(local.localPath))
-        assertFalse(storage.exists(local.thumbnailPath))
-        assertTrue(stored.isDeleted)
-        assertEquals(AttachmentSyncState.SYNCED, stored.syncState)
-    }
-
-    @Test
-    fun attachmentMissingRowRecoveryMarksSyncedActiveRowsUnsynced() = runTest {
-        database.attachmentDao().insert(
-            testAttachment(
-                id = "local-missing-remotely",
-                isSynced = true,
-                syncState = AttachmentSyncState.SYNCED,
-                pbId = "pb-local",
-            )
-        )
-        val adapter = AttachmentSyncAdapter(
-            dao = database.attachmentDao(),
-            taskDao = database.taskDao(),
-            fileStorage = FakeAttachmentFileStorage(),
-        )
-        val provider = PocketBaseClientProvider()
-        val client = provider.activate(
-            CacheBinding(
-                canonicalEndpoint = "http://localhost:8090",
-                serverInstanceId = "server",
-                accountId = "account-a",
-                capabilityVersion = 2,
-                boundaryEpoch = 1L,
-            ),
-            "token",
-        )
-
-        adapter.recoverMissingRemoteRows(
-            remoteRecords = listOf(AttachmentRecord(localId = "other", createdAtUtc = 1L, updatedAtUtc = 1L)),
-            localSnapshot = database.attachmentDao().getAllOnce(),
-            pass = SyncPassContextFactory(database).create(client),
-        )
-
-        val attachment = assertNotNull(database.attachmentDao().findByIdAnyState("local-missing-remotely"))
-        assertFalse(attachment.isSynced)
-        assertEquals(AttachmentSyncState.LOCAL_ONLY, attachment.syncState)
-        assertEquals("pb-local", attachment.pbId)
-    }
-
-    @Test
-    fun attachmentMissingRowsUseOneWriterTransactionAndRollbackTogetherWhenSecondMutationFails() = runTest {
-        database.attachmentDao().insert(
-            testAttachment(
-                id = "missing-a",
-                isSynced = true,
-                syncState = AttachmentSyncState.SYNCED,
-                pbId = "pb-a",
-            ),
-        )
-        database.attachmentDao().insert(
-            testAttachment(
-                id = "missing-b",
-                isSynced = true,
-                syncState = AttachmentSyncState.SYNCED,
-                pbId = "pb-b",
-            ),
-        )
-        database.useWriterConnection { connection ->
-            connection.usePrepared(
-                """
-                CREATE TRIGGER fail_second_attachment_missing_recovery
-                BEFORE UPDATE OF isSynced ON attachments
-                WHEN NEW.id = 'missing-b'
-                BEGIN
-                    SELECT RAISE(ABORT, 'second recovery failed');
-                END
-                """.trimIndent(),
-            ) { statement ->
-                statement.step()
-            }
-        }
-        var writerTransactionCalls = 0
-        val pass = SyncPassContext(
-            client = PocketBaseClientProvider().createClient("http://localhost:8090"),
-            gateway = null,
-            writerTransactionRunner = SyncWriterTransactionRunner { block ->
-                writerTransactionCalls += 1
-                database.useWriterConnection { connection ->
-                    connection.immediateTransaction { block() }
-                }
-            },
-        )
-        val adapter = AttachmentSyncAdapter(
-            dao = database.attachmentDao(),
-            taskDao = database.taskDao(),
-            fileStorage = FakeAttachmentFileStorage(),
-        )
-
-        assertFailsWith<Exception> {
-            adapter.recoverMissingRemoteRows(
-                remoteRecords = listOf(AttachmentRecord(localId = "remote", createdAtUtc = 1L, updatedAtUtc = 1L)),
-                localSnapshot = database.attachmentDao().getAllOnce(),
-                pass = pass,
-            )
-        }
-
-        assertEquals(1, writerTransactionCalls)
-        assertTrue(database.attachmentDao().findByIdAnyState("missing-a")?.isSynced == true)
-        assertTrue(database.attachmentDao().findByIdAnyState("missing-b")?.isSynced == true)
-    }
-
-    @Test
-    fun attachmentMissingRowRecoveryTreatsEmptyRemotePullAsDegraded() = runTest {
-        database.attachmentDao().insert(
-            testAttachment(
-                id = "local-synced",
-                isSynced = true,
-                syncState = AttachmentSyncState.SYNCED,
-                pbId = "pb-local",
-            )
-        )
-        val adapter = AttachmentSyncAdapter(
-            dao = database.attachmentDao(),
-            taskDao = database.taskDao(),
-            fileStorage = FakeAttachmentFileStorage(),
-        )
-
-        assertFailsWith<SyncDegradedException> {
-            adapter.recoverMissingRemoteRows(
-                remoteRecords = emptyList(),
-                localSnapshot = database.attachmentDao().getAllOnce(),
-            )
-        }
-
-        assertTrue(database.attachmentDao().findByIdAnyState("local-synced")?.isSynced == true)
+    fun localOnlyCreatesNoCloudWorkAndRetainsAllTombstonesForAnExactImport() = runTest {
+        val store = RoomAccountStateStore(database)
+        store.writeCacheBinding(com.udnahc.opentasks.data.auth.CacheBinding(
+            "", "", LOCAL_CACHE_OWNER_ID, 0, 1, com.udnahc.opentasks.data.auth.CacheMode.LOCAL_ONLY,
+        ))
+        val tasks = TaskRepositoryImpl(database.taskDao(), NoOpSyncTrigger, database, mutationGate = mutationGate)
+        val task = testTask()
+        val tag = testTag()
+        tasks.insert(task)
+        database.tagDao().insertTag(tag)
+        database.tagDao().insertTaskTag(testTaskTag(taskId = task.id, tagId = tag.id))
+        database.attachmentDao().insert(testAttachment(ownerId = task.id))
+        tasks.deleteGraph(task.id)
+        assertTrue(database.taskDao().getAllTasksOnce().single().isDeleted)
+        assertTrue(database.tagDao().getAllTaskTagsOnce().single().isDeleted)
+        assertTrue(database.attachmentDao().getAllOnce().single().isDeleted)
+        assertEquals(0, database.syncStateDao().pendingCount(com.udnahc.opentasks.data.model.SyncOwner("project", "owner", 1)))
     }
 }

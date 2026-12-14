@@ -47,7 +47,6 @@ compose-multiplatform-lifecycle = "2.11.0"
 compose-multiplatform-adaptive = "1.3.0"
 richeditor = "1.2.1"
 markdown = "0.7.16"
-pocketbase = "2.7.4"
 ktor = "3.6.0"
 work = "2.12.0"
 glance = "1.2.0"
@@ -85,6 +84,7 @@ jetbrains-navigation3-ui = { module = "org.jetbrains.androidx.navigation3:naviga
 # Optional add-on libraries
 jetbrains-lifecycle-viewmodel-navigation3 = { module = "org.jetbrains.androidx.lifecycle:lifecycle-viewmodel-navigation3", version.ref = "compose-multiplatform-lifecycle" }
 kotlinx-serialization-core = { module = "org.jetbrains.kotlinx:kotlinx-serialization-core", version.ref = "kotlinxSerializationCore" }
+kotlinx-serialization-json = { module = "org.jetbrains.kotlinx:kotlinx-serialization-json", version.ref = "kotlinxSerializationCore" }
 jetbrains-material3-adaptive-navigation3 = { group = "org.jetbrains.compose.material3.adaptive", name = "adaptive-navigation3", version.ref = "compose-multiplatform-adaptive" }
 
 # Room
@@ -108,8 +108,10 @@ logback-classic = { module = "ch.qos.logback:logback-classic", version.ref = "lo
 java-keyring = { module = "com.github.javakeyring:java-keyring", version.ref = "javaKeyring" }
 kmlog = { module = "org.lighthousegames:logging", version.ref = "kmlog" }
 
-pocketbase = { module = "io.github.agrevster:pocketbase-kotlin", version.ref = "pocketbase" }
 ktor-bom = { module = "io.ktor:ktor-bom", version.ref = "ktor" }
+ktor-client-core = { module = "io.ktor:ktor-client-core", version.ref = "ktor" }
+ktor-client-okhttp = { module = "io.ktor:ktor-client-okhttp", version.ref = "ktor" }
+ktor-client-darwin = { module = "io.ktor:ktor-client-darwin", version.ref = "ktor" }
 ktor-client-mock = { module = "io.ktor:ktor-client-mock", version.ref = "ktor" }
 androidx-work-runtime = { module = "androidx.work:work-runtime-ktx", version.ref = "work" }
 androidx-glance-appwidget = { module = "androidx.glance:glance-appwidget", version.ref = "glance" }

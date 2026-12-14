@@ -4,6 +4,10 @@ Feature ideas inspired by Todoist and Google Tasks, organized by implementation 
 
 ---
 
+## Approved design
+
+- [ ] **Firebase sync — review offline edits to deleted tasks.** Keep the original task deleted and save the offline edit as a local, account-specific draft in Room. Show a dismissible **Review changes** banner and a **Settings → Sync → Review changes** entry while drafts are pending. The review sheet offers **Save as new task**, **Discard edit** with confirmation, and **Later**. Reuse the task editor with the draft prefilled. Keep the draft across restarts and cancelled saves until the user saves a new task or confirms discard.
+
 ## Low Effort
 
 - [x] **Starred/pinned tasks** — Star flag on tasks with "Starred" virtual filter in the category picker (cross-category)

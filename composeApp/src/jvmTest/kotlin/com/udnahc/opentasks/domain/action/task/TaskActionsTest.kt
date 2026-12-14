@@ -18,12 +18,21 @@ import com.udnahc.opentasks.data.notification.ReminderScheduler
 import com.udnahc.opentasks.data.notification.ReminderIdentity
 import com.udnahc.opentasks.data.notification.ReminderKind
 import com.udnahc.opentasks.data.auth.MutexAccountMutationGate
+import com.udnahc.opentasks.data.sync.TaskSyncJournal
+import com.udnahc.opentasks.data.sync.adapters.bindRecords
+import com.udnahc.opentasks.data.sync.adapters.openRecords
+import com.udnahc.opentasks.data.sync.adapters.receiveTask
+import com.udnahc.opentasks.data.sync.adapters.recordOwner
+import com.udnahc.opentasks.data.sync.adapters.taskWriter
+import com.udnahc.opentasks.data.sync.attempt
+import com.udnahc.opentasks.data.sync.records.toTaskRecord
 import com.udnahc.opentasks.testutil.FakeAppSettingsRepository
 import com.udnahc.opentasks.testutil.FakeAttachmentFileStorage
 import com.udnahc.opentasks.testutil.FakeAttachmentRepository
 import com.udnahc.opentasks.testutil.FakeTaskRepository
 import com.udnahc.opentasks.testutil.testAttachment
 import com.udnahc.opentasks.testutil.testTask
+import java.io.File
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
@@ -36,6 +45,22 @@ import kotlin.test.assertNotNull
 import kotlin.test.assertTrue
 
 class TaskActionsTest {
+    @Test
+    fun openingProjectionLimitsAStaleFormToItsActualEdits() = runTest {
+        val opening = testTask(title = "Old", deadline = 10L, dateReminders = "10")
+        val newer = opening.copy(priority = TaskPriority.HIGH, deadline = 20L, dateReminders = "30")
+        val repository = FakeTaskRepository(listOf(newer))
+        val form = TaskFormData(
+            "Edit", opening.content, deadline = opening.deadline, openingTask = opening, remindersEdited = false,
+        )
+        TaskWriteCoordinator(repository).write(opening.id, TaskWriteIntent.FormUpdate(form))
+        val saved = repository.updated.single()
+        assertEquals("Edit", saved.title)
+        assertEquals(newer.priority, saved.priority)
+        assertEquals(newer.deadline, saved.deadline)
+        assertEquals(newer.dateReminders, saved.dateReminders)
+    }
+
     @Test
     fun addTaskPersistsInitialStatusAndNormalizesCompletionTime() = runTest {
         val repository = FakeTaskRepository()
@@ -217,14 +242,19 @@ class TaskActionsTest {
         val repository = FakeTaskRepository(listOf(task))
         val action = ToggleTaskCompleteAction(repository, ScheduleTaskRemindersAction(NotificationScheduler(), repository))
 
-        action(task.id, occurrenceDeadlineLocalMillis = deadline)
+        action(task.id, completed = true, occurrenceDeadlineLocalMillis = deadline)
         val nextOccurrence = repository.updated.last()
         assertEquals(TaskStatus.TODO, nextOccurrence.status)
         assertEquals(deadline + (2 * MILLIS_PER_DAY), nextOccurrence.deadline)
         assertEquals(task.endDeadline?.plus(2 * MILLIS_PER_DAY), nextOccurrence.endDeadline)
         assertEquals(RecurrenceType.DAILY, nextOccurrence.recurrenceType)
 
-        action(task.id, completeSeries = true, occurrenceDeadlineLocalMillis = deadline + (2 * MILLIS_PER_DAY))
+        action(
+            task.id,
+            completed = true,
+            completeSeries = true,
+            occurrenceDeadlineLocalMillis = deadline + (2 * MILLIS_PER_DAY),
+        )
         val completedSeries = repository.updated.last()
         assertEquals(TaskStatus.DONE, completedSeries.status)
         assertEquals(RecurrenceType.NONE, completedSeries.recurrenceType)
@@ -245,7 +275,7 @@ class TaskActionsTest {
         val repository = FakeTaskRepository(listOf(task))
         val action = ToggleTaskCompleteAction(repository, ScheduleTaskRemindersAction(NotificationScheduler(), repository))
 
-        action(task.id, occurrenceDeadlineLocalMillis = notificationOccurrence)
+        action(task.id, completed = true, occurrenceDeadlineLocalMillis = notificationOccurrence)
 
         val updated = repository.updated.single()
         assertEquals(notificationOccurrence + (2 * MILLIS_PER_DAY), updated.deadline)
@@ -267,7 +297,7 @@ class TaskActionsTest {
         val repository = FakeTaskRepository(listOf(task))
         val action = ToggleTaskCompleteAction(repository, ScheduleTaskRemindersAction(NotificationScheduler(), repository))
 
-        action(task.id, occurrenceDeadlineLocalMillis = staleOccurrence)
+        action(task.id, completed = true, occurrenceDeadlineLocalMillis = staleOccurrence)
 
         assertTrue(repository.updated.isEmpty())
     }
@@ -664,9 +694,30 @@ class TaskActionsTest {
         val task = testTask(id = "done", status = TaskStatus.DONE)
         val repository = FakeTaskRepository(listOf(task))
 
-        ToggleTaskCompleteAction(repository, ScheduleTaskRemindersAction(NotificationScheduler(), repository))(task.id)
+        val complete = ToggleTaskCompleteAction(repository, ScheduleTaskRemindersAction(NotificationScheduler(), repository))
+        complete(task.id, completed = false)
 
         assertEquals(TaskStatus.TODO, repository.updated.single().status)
+    }
+
+    @Test
+    fun starRequestsPreserveConcurrentChangesWhenTheDisplayedChoiceAlreadyArrived() = runTest {
+        for (displayedStar in listOf(false, true)) {
+            val displayed = testTask(isStarred = displayedStar)
+            val repository = FakeTaskRepository(listOf(displayed))
+            val star = ToggleTaskStarredAction(repository)
+            val requested = !displayed.isStarred
+            val synced = displayed.copy(isStarred = requested, title = "Synced", isSynced = true)
+            repository.replaceTasks(listOf(synced))
+
+            assertEquals(TaskWriteResult.NoOp, star(displayed.id, starred = requested))
+            assertEquals(synced, repository.tasks.single())
+            assertTrue(repository.updated.isEmpty())
+
+            assertTrue(star(synced.id, starred = !synced.isStarred) is TaskWriteResult.Updated)
+            assertEquals(displayedStar, repository.updated.single().isStarred)
+            assertEquals(synced.title, repository.updated.single().title)
+        }
     }
 
     @Test
@@ -686,7 +737,7 @@ class TaskActionsTest {
 
         awaitAll(
             async { status(task.id, TaskStatus.IN_PROGRESS) },
-            async { star(task.id) },
+            async { star(task.id, starred = true) },
             async {
                 form(
                     task.id,
@@ -747,7 +798,7 @@ class TaskActionsTest {
             status = TaskStatus.DONE,
         ).copy(recurrenceAnchorDay = null, completedAt = null)
         repository.replaceTasks(listOf(migratedDone))
-        ToggleTaskStarredAction(repository)(migratedDone.id)
+        ToggleTaskStarredAction(repository)(migratedDone.id, starred = true)
         assertEquals(TaskStatus.DONE, repository.tasks.single().status)
         assertEquals(null, repository.tasks.single().completedAt)
         assertEquals(null, repository.tasks.single().recurrenceAnchorDay)
@@ -760,9 +811,9 @@ class TaskActionsTest {
         assertTrue(done.completedAt != null)
         val completedAt = done.completedAt
 
-        ToggleTaskStarredAction(repository)(completionTask.id)
+        ToggleTaskStarredAction(repository)(completionTask.id, starred = true)
         assertEquals(completedAt, repository.tasks.single().completedAt)
-        ToggleTaskCompleteAction(repository, scheduler)(completionTask.id)
+        ToggleTaskCompleteAction(repository, scheduler)(completionTask.id, completed = false)
         assertEquals(TaskStatus.TODO, repository.tasks.single().status)
         assertEquals(null, repository.tasks.single().completedAt)
     }
@@ -786,6 +837,102 @@ class TaskActionsTest {
         assertEquals(original, completionForWrite(task, result.task, intent, edited)?.occurrenceAt)
         assertEquals(TaskStatus.TODO, result.task.status)
         assertEquals(TaskWriteResult.StaleOccurrence, coordinator.write(task.id, intent).value)
+    }
+
+    @Test
+    fun recurringAdvanceKeepsEditedUtcStartAndOriginalOccurrenceAcrossRestart() = runTest {
+        val file = File.createTempFile("recurring-advance", ".db")
+        var db = openRecords(file)
+        try {
+            db.bindRecords()
+            fun at(day: Int) = startOfDayLocalMillis(2026, 7, day) + 9 * MILLIS_PER_HOUR
+            fun nextDay(day: Int) = if (day == 9) 11 else day + 1
+            val occurrence = localToUtc(at(10))
+            val writer = db.taskWriter()
+            val coordinator = TaskWriteCoordinator(writer)
+            val days = listOf(1, 9, 10, 15)
+            for (day in days) {
+                val task = testTask(
+                    id = "series-$day", deadline = occurrence,
+                    endDeadline = localToUtc(at(10) + MILLIS_PER_HOUR),
+                    recurrenceType = RecurrenceType.DAILY, recurrenceInterval = 1,
+                )
+                db.receiveTask(task.toTaskRecord("open"), 1)
+                val opening = assertNotNull(writer.getTaskById(task.id))
+                val form = TaskFormData(
+                    task.title, task.content, deadline = at(day), endDeadline = at(day) + MILLIS_PER_HOUR,
+                    recurrence = RecurrenceType.DAILY,
+                    status = TaskStatus.DONE, openingTask = opening,
+                )
+                val intent = if (day == 10) TaskWriteIntent.CompleteOccurrence(at(10))
+                    else TaskWriteIntent.ApplyFormAndComplete(form, at(10), FormCompletionScope.OCCURRENCE)
+                assertTrue(coordinator.write(task.id, intent).value is TaskWriteResult.Updated)
+                writer.mutateExisting(task.id) { it.copy(isStarred = true) }
+                val state = assertNotNull(db.syncStateDao().record(recordOwner, "tasks", task.id))
+                val sent = TaskSyncJournal(db).proposal(state)
+                assertEquals(localToUtc(at(day)), sent.record.advanceFrom)
+                assertEquals(localToUtc(at(nextDay(day))), sent.record.deadline)
+                assertTrue(db.syncStateDao().replaceRecord(state, state.attempt()))
+            }
+            db.close()
+            db = openRecords(file)
+            for (day in days) {
+                val id = "series-$day"
+                val state = assertNotNull(db.syncStateDao().record(recordOwner, "tasks", id))
+                val sent = TaskSyncJournal(db).proposal(state)
+                val event = assertNotNull(sent.event)
+                assertEquals(occurrence, event.occurrenceAt)
+                assertEquals("$id:$occurrence", event.id)
+                assertEquals(event.id, sent.record.completionId)
+                assertEquals(event.id, sent.record.lifecycleId)
+                assertEquals(localToUtc(at(day)), sent.record.advanceFrom)
+                assertEquals(localToUtc(at(nextDay(day))), sent.record.deadline)
+                assertEquals(localToUtc(at(nextDay(day)) + MILLIS_PER_HOUR), sent.record.endDeadline)
+                assertTrue(sent.record.isStarred)
+                db.receiveTask(sent.record, 2, assertNotNull(state.uncertainOperationId))
+                db.taskWriter().mutateExisting(id) { it.copy(title = "After advance") }
+                val edit = assertNotNull(db.syncStateDao().record(recordOwner, "tasks", id))
+                val later = TaskSyncJournal(db).proposal(edit)
+                assertEquals(null, later.event)
+                assertEquals(null, later.record.advanceFrom)
+                assertEquals(null, later.record.completionId)
+                assertEquals(event.id, later.record.lifecycleId)
+            }
+            val history = db.taskCompletionDao().getAllTaskCompletionsOnce()
+            assertEquals(days.size, history.size)
+            assertTrue(history.all { it.isSynced })
+
+            db.close()
+            db = openRecords(file)
+            val resumed = TaskWriteCoordinator(db.taskWriter())
+            // July 1 reaches the original credit only after several later completions.
+            val subsequentDays = mapOf("series-9" to listOf(11), "series-1" to ((2..9) + 11))
+            for ((id, actionableDays) in subsequentDays) {
+                val original = history.single { it.taskId == id }
+                val stale = TaskWriteIntent.CompleteOccurrence(at(10))
+                assertEquals(TaskWriteResult.StaleOccurrence, resumed.write(id, stale).value)
+                for (day in actionableDays) {
+                    val intent = TaskWriteIntent.CompleteOccurrence(at(day))
+                    val updated = resumed.write(id, intent).value as TaskWriteResult.Updated
+                    assertEquals(at(nextDay(day)), updated.task.deadline)
+                    assertEquals(at(nextDay(day)) + MILLIS_PER_HOUR, updated.task.endDeadline)
+                    val state = assertNotNull(db.syncStateDao().record(recordOwner, "tasks", id))
+                    val sent = TaskSyncJournal(db).proposal(state)
+                    assertEquals("$id:${localToUtc(at(day))}", sent.event?.id)
+                    assertEquals(sent.event?.id, sent.record.completionId)
+                    assertEquals(localToUtc(at(day)), sent.record.advanceFrom)
+                    val attempt = state.attempt()
+                    assertTrue(db.syncStateDao().replaceRecord(state, attempt))
+                    db.receiveTask(
+                        sent.record, state.acknowledgedRevision + 1, assertNotNull(attempt.uncertainOperationId),
+                    )
+                }
+                assertEquals(original, db.taskCompletionDao().findTaskCompletionByIdAnyState(original.id))
+            }
+        } finally {
+            db.close()
+            file.delete()
+        }
     }
 
     @Test
@@ -875,7 +1022,11 @@ class TaskActionsTest {
         val action = UpdateTaskAction(repository, scheduler)
         val form = TaskFormData(title = "Should not apply", content = "", deadline = firstDeadline, recurrence = RecurrenceType.DAILY, status = TaskStatus.DONE)
 
-        ToggleTaskCompleteAction(repository, scheduler)(task.id, occurrenceDeadlineLocalMillis = firstDeadline)
+        ToggleTaskCompleteAction(repository, scheduler)(
+            task.id,
+            completed = true,
+            occurrenceDeadlineLocalMillis = firstDeadline,
+        )
         val advanced = repository.tasks.single()
         val writesBeforeStaleAttempt = repository.updated.size
         val stale = action(task.id, TaskWriteIntent.ApplyFormAndComplete(form, firstDeadline, FormCompletionScope.OCCURRENCE))
@@ -905,11 +1056,11 @@ class TaskActionsTest {
 
         awaitAll(
             async { delete(task.id) },
-            async { star(task.id) },
+            async { star(task.id, starred = true) },
         )
 
         assertTrue(repository.tasks.single().isDeleted)
-        assertEquals(TaskWriteResult.Missing, star(task.id))
+        assertEquals(TaskWriteResult.Missing, star(task.id, starred = true))
         assertTrue(repository.tasks.single().isDeleted)
     }
 }

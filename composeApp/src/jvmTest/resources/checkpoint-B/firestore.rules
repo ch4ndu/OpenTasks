@@ -1,0 +1,42 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Checkpoint B only. The operator provisions the two synthetic account markers.
+    function owns(uid) {
+      return request.auth != null && request.auth.uid == uid;
+    }
+
+    function enabled(uid) {
+      let account = get(/databases/$(database)/documents/users/$(uid)).data;
+      return account.checkpoint == true && account.state == 'ready';
+    }
+
+    match /users/{uid} {
+      allow get: if owns(uid) && enabled(uid);
+
+      match /tasks/{taskId} {
+        function validTask() {
+          let task = request.resource.data;
+          return task.keys().hasOnly(['id', 'title', 'isDeleted', 'imageVersion',
+                                      'revision', 'operationId', 'changedAt'])
+            && task.id == taskId && taskId.matches('[a-zA-Z0-9_-]{1,128}')
+            && task.title is string && task.title.size() > 0 && task.title.size() <= 512
+            && task.isDeleted is bool
+            && (task.get('imageVersion', null) == null
+                || (task.imageVersion is string && task.imageVersion.matches('[a-zA-Z0-9_-]{1,128}')))
+            && task.revision is int
+            && task.operationId is string && task.operationId.matches('[a-zA-Z0-9_-]{1,128}')
+            && task.changedAt == request.time;
+        }
+
+        allow get, list: if owns(uid) && enabled(uid);
+        allow create: if owns(uid) && enabled(uid) && validTask()
+          && request.resource.data.revision == 1 && !request.resource.data.isDeleted;
+        allow update: if owns(uid) && enabled(uid) && validTask()
+          && !resource.data.isDeleted
+          && request.resource.data.revision == resource.data.revision + 1
+          && request.resource.data.operationId != resource.data.operationId;
+      }
+    }
+  }
+}

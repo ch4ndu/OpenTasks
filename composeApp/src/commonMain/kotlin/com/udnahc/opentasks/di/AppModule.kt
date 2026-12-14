@@ -1,5 +1,17 @@
 package com.udnahc.opentasks.di
 
+import com.udnahc.opentasks.data.model.SyncOwner
+import com.udnahc.opentasks.data.sync.FirebaseSyncAdapter
+import com.udnahc.opentasks.data.repository.ConflictRepository
+import com.udnahc.opentasks.data.repository.ConflictRepositoryImpl
+import com.udnahc.opentasks.viewmodel.ConflictReviewViewModel
+import com.udnahc.opentasks.domain.usecase.account.ObserveSyncConflictsUseCase
+import com.udnahc.opentasks.domain.action.account.ResetLegacyCacheAction
+import com.udnahc.opentasks.domain.action.account.CancelLocalUploadAction
+import com.udnahc.opentasks.domain.action.account.ConfirmLocalUploadAction
+import com.udnahc.opentasks.domain.action.account.PrepareLocalUploadAction
+import com.udnahc.opentasks.domain.action.account.ResolveSyncConflictAction
+import com.udnahc.opentasks.domain.action.account.RecoverTaskAction
 import com.udnahc.opentasks.domain.usecase.auth.ObserveTokenStorageWarningUseCase
 import androidx.room.RoomDatabase
 import androidx.sqlite.SQLiteConnection
@@ -28,6 +40,7 @@ import com.udnahc.opentasks.viewmodel.BulkTasksViewModel
 import com.udnahc.opentasks.viewmodel.NoteTasksViewModel
 import com.udnahc.opentasks.domain.time.DateTimeTextFormatter
 import com.udnahc.opentasks.data.database.MIGRATION_16_17
+import com.udnahc.opentasks.data.database.MIGRATION_17_18
 import com.udnahc.opentasks.data.database.MIGRATION_15_16
 import com.udnahc.opentasks.data.repository.CompletionRepository
 import com.udnahc.opentasks.data.repository.CompletionRepositoryImpl
@@ -35,21 +48,27 @@ import com.udnahc.opentasks.data.sync.adapters.TaskCompletionSyncAdapter
 import com.udnahc.opentasks.data.database.MIGRATION_14_15
 import com.udnahc.opentasks.data.model.AppConstants
 import com.udnahc.opentasks.data.model.TaskListFilter
+import com.udnahc.opentasks.data.auth.BackendConfig
+import com.udnahc.opentasks.data.auth.BackendSessionFactory
+import com.udnahc.opentasks.data.auth.BackendSetup
+import com.udnahc.opentasks.data.auth.FirebaseClient
+import com.udnahc.opentasks.data.auth.FirebaseSessionFactory
+import com.udnahc.opentasks.data.auth.PocketBaseSessionFactory
+import io.ktor.client.HttpClient
+import io.ktor.client.engine.HttpClientEngineFactory
+import io.ktor.client.plugins.HttpTimeout
+import com.udnahc.opentasks.data.auth.FirebaseClientOptions
 import com.udnahc.opentasks.data.auth.AccountCacheInspector
 import com.udnahc.opentasks.data.auth.AccountCacheInspectorContract
 import com.udnahc.opentasks.data.auth.AccountCacheResetter
 import com.udnahc.opentasks.data.auth.AccountCacheResetterContract
-import com.udnahc.opentasks.data.auth.AccountAuthenticator
 import com.udnahc.opentasks.data.auth.AccountMutationGate
 import com.udnahc.opentasks.data.auth.AccountBoundaryGuard
 import com.udnahc.opentasks.data.auth.AccountBoundaryExecutor
-import com.udnahc.opentasks.data.auth.AccountAuthenticationRejectionDispatcher
 import com.udnahc.opentasks.data.auth.AccountRepository
 import com.udnahc.opentasks.data.auth.AccountRepositoryImpl
-import com.udnahc.opentasks.data.auth.AccountSyncCoordinator
 import com.udnahc.opentasks.data.auth.AuthTokenStore
 import com.udnahc.opentasks.data.auth.MutexAccountMutationGate
-import com.udnahc.opentasks.data.auth.PocketBaseAccountAuthenticator
 import com.udnahc.opentasks.data.attachment.AttachmentTombstoneFileCleanup
 import com.udnahc.opentasks.data.attachment.AttachmentFileLeaseRecorder
 import com.udnahc.opentasks.data.notification.AllDayNotificationDismissalStore
@@ -72,14 +91,8 @@ import com.udnahc.opentasks.data.repository.TaskRepository
 import com.udnahc.opentasks.data.repository.TaskRepositoryImpl
 import com.udnahc.opentasks.data.settings.AccountStateStore
 import com.udnahc.opentasks.data.settings.RoomAccountStateStore
-import com.udnahc.opentasks.data.sync.PocketBaseClientProvider
-import com.udnahc.opentasks.data.sync.PocketBaseConnectionVerifier
-import com.udnahc.opentasks.data.sync.ServerMigrationCoordinator
-import com.udnahc.opentasks.data.sync.AuthoritativeServerReplaceExecutor
-import com.udnahc.opentasks.data.sync.AuthoritativeServerReplaceContract
 import com.udnahc.opentasks.data.sync.ServerSeedExecutor
 import com.udnahc.opentasks.data.sync.SyncService
-import com.udnahc.opentasks.data.sync.SyncPassContextFactory
 import com.udnahc.opentasks.data.sync.SyncTrigger
 import com.udnahc.opentasks.data.sync.adapters.CategorySyncAdapter
 import com.udnahc.opentasks.data.sync.adapters.AttachmentSyncAdapter
@@ -91,13 +104,11 @@ import com.udnahc.opentasks.data.sync.adapters.TaskTagSyncAdapter
 import com.udnahc.opentasks.domain.action.category.AddCategoryAction
 import com.udnahc.opentasks.domain.action.account.LoginAccountAction
 import com.udnahc.opentasks.domain.action.account.LogoutAccountAction
-import com.udnahc.opentasks.domain.action.account.ReauthenticateAccountAction
+import com.udnahc.opentasks.domain.action.account.TestBackendAction
+import com.udnahc.opentasks.domain.usecase.account.GetBackendConfigUseCase
 import com.udnahc.opentasks.domain.action.account.RestoreSessionAction
 import com.udnahc.opentasks.domain.action.account.SwitchAccountAction
 import com.udnahc.opentasks.domain.action.account.StartLocalOnlyAction
-import com.udnahc.opentasks.domain.action.account.PrepareLocalServerReplacementAction
-import com.udnahc.opentasks.domain.action.account.ConfirmLocalServerReplacementAction
-import com.udnahc.opentasks.domain.action.account.CancelLocalServerReplacementPreparationAction
 import com.udnahc.opentasks.domain.action.attachment.AddTaskImageAction
 import com.udnahc.opentasks.domain.action.attachment.RemoveTaskImageAction
 import com.udnahc.opentasks.domain.action.attachment.RetryAttachmentTombstoneFileCleanupAction
@@ -145,7 +156,6 @@ import com.udnahc.opentasks.domain.usecase.settings.CheckCalendarPermissionUseCa
 import com.udnahc.opentasks.domain.usecase.settings.CheckNotificationPermissionUseCase
 import com.udnahc.opentasks.domain.usecase.settings.ObserveCalendarListDisplayModePreferenceUseCase
 import com.udnahc.opentasks.domain.usecase.settings.ObserveCalendarViewPreferenceUseCase
-import com.udnahc.opentasks.domain.usecase.settings.ObservePocketBaseUrlUseCase
 import com.udnahc.opentasks.domain.usecase.settings.ObserveTaskListViewModeUseCase
 import com.udnahc.opentasks.domain.usecase.settings.ObserveTaskSortOptionUseCase
 import com.udnahc.opentasks.domain.usecase.settings.ObserveTextSizePreferenceUseCase
@@ -192,6 +202,16 @@ import org.koin.dsl.module
 
 expect val platformModule: Module
 
+internal expect fun syncEngine(): HttpClientEngineFactory<*>
+
+internal fun createFirebaseClient(options: FirebaseClientOptions) = FirebaseClient(options, syncEngine())
+
+private fun createPocketBaseClient() = HttpClient(syncEngine()) {
+    followRedirects = false
+    expectSuccess = false
+    install(HttpTimeout) { requestTimeoutMillis = 30_000 }
+}
+
 val sharedModule = module {
     single<AccountMutationGate> { MutexAccountMutationGate() }
     single<ReminderTextProvider> { LocalizedReminderTextProvider() }
@@ -215,6 +235,7 @@ val sharedModule = module {
                 MIGRATION_14_15,
                 MIGRATION_15_16,
                 MIGRATION_16_17,
+                MIGRATION_17_18,
             )
             .setDriver(BundledSQLiteDriver())
             .addCallback(object : RoomDatabase.Callback() {
@@ -238,50 +259,58 @@ val sharedModule = module {
     viewModel { LogbookViewModel(get(), get(), get(), get<DateTimeTextFormatter>()) }
     viewModel { (filter: TaskListFilter?) -> BulkTasksViewModel(filter, get(), get(), get(), get(), get(), get()) }
     viewModel { (noteId: String) -> NoteTasksViewModel(noteId, get(), get(), get(), get(), get()) }
-    single { TaskCompletionSyncAdapter(get()) }
     single { get<AppDatabase>().categoryDao() }
     single { get<AppDatabase>().noteDao() }
     single<TaskRepository> { TaskRepositoryImpl(get(), get(), get(), mutationGate = get()) }
-    single<CategoryRepository> { CategoryRepositoryImpl(get(), get(), mutationGate = get()) }
-    single<NoteRepository> { NoteRepositoryImpl(get(), get(), mutationGate = get()) }
+    single<CategoryRepository> { CategoryRepositoryImpl(get(), get(), mutationGate = get(), database = get()) }
+    single<NoteRepository> { NoteRepositoryImpl(get(), get(), mutationGate = get(), database = get()) }
     single { get<AppDatabase>().tagDao() }
     single { get<AppDatabase>().appSettingsDao() }
     single { get<AppDatabase>().countdownDao() }
     single { get<AppDatabase>().attachmentDao() }
-    single { AttachmentFileLeaseRecorder(get()) }
+    single { get<AppDatabase>().syncStateDao() }
+    single { AttachmentFileLeaseRecorder(get(), get()) }
     single { PendingTaskImageHandoff() }
-    single<CountdownRepository> { CountdownRepositoryImpl(get(), get(), mutationGate = get()) }
-    single<TagRepository> { TagRepositoryImpl(get(), get(), mutationGate = get()) }
+    single<CountdownRepository> { CountdownRepositoryImpl(get(), get(), mutationGate = get(), database = get()) }
+    single<TagRepository> { TagRepositoryImpl(get(), get(), mutationGate = get(), database = get()) }
     single<AppSettingsRepository> { AppSettingsRepositoryImpl(get()) }
     single<AttachmentRepository> { AttachmentRepositoryImpl(get(), get(), mutationGate = get()) }
     single<AccountStateStore> { RoomAccountStateStore(get()) }
     single { AccountBoundaryGuard(get()) }
     single<AccountBoundaryExecutor> { AccountBoundaryExecutor(get(), get(), get()) }
-    single { AccountAuthenticationRejectionDispatcher() }
-    single<AccountAuthenticator> { PocketBaseAccountAuthenticator(get()) }
-    single<AccountCacheInspectorContract> { AccountCacheInspector(get()) }
+    single { AccountCacheInspector(get()) }
+    single<AccountCacheInspectorContract> { get<AccountCacheInspector>() }
     single<AccountCacheResetterContract> {
-        val triggerSyncAction = get<TriggerSyncAction>()
-        AccountCacheResetter(
-            get(), get(), get(), get(), get(),
-            cancelPendingSync = triggerSyncAction::cancelPendingSync,
-        )
+        AccountCacheResetter(get(), get(), get(), get(), cancelPendingSync = { get<TriggerSyncAction>().cancelPendingSync() })
     }
-    single<AccountRepository> {
+    single { PocketBaseSessionFactory(get(), get(), get(), ::createPocketBaseClient) }
+    single<BackendSetup> { get<PocketBaseSessionFactory>() }
+    single<BackendSessionFactory> {
+        val firebase = FirebaseSessionFactory(get(), get(), get(), ::createFirebaseClient)
+        val pocketBase = get<PocketBaseSessionFactory>()
+        BackendSessionFactory { config, epoch, slot, binding, transition, uid ->
+            val provider = when (config) {
+                is BackendConfig.Firebase -> firebase
+                is BackendConfig.PocketBase -> pocketBase
+            }
+            provider.open(config, epoch, slot, binding, transition, uid)
+        }
+    }
+    single {
         AccountRepositoryImpl(
-            get<AuthTokenStore>(),
-            get<AccountStateStore>(),
-            get<AccountAuthenticator>(),
-            get<AccountCacheInspectorContract>(),
-            get<AccountCacheResetterContract>(),
-            get<AccountMutationGate>(),
-            get<PocketBaseClientProvider>(),
-            get<SyncService>(),
-            get<NotificationScheduler>(),
-            replacementExecutor = get<AuthoritativeServerReplaceContract>(),
-            authenticationRejectionDispatcher = get(),
+            tokenStore = get<AuthTokenStore>(),
+            stateStore = get<AccountStateStore>(),
+            cacheInspector = get(),
+            cacheResetter = get(),
+            mutationGate = get(),
+            syncService = get(),
+            seedExecutor = get(),
+            cancelAccountReminders = { get<NotificationScheduler>().cancelAllAccountReminders() },
+            sessionFactory = get(),
+            backendSetup = get(),
         )
     }
+    single<AccountRepository> { get<AccountRepositoryImpl>() }
     single { AllDayNotificationDismissalStore(get()) }
 
     // UseCases
@@ -296,7 +325,6 @@ val sharedModule = module {
     factory { ObserveTokenStorageWarningUseCase(get()) }
     factory { ObserveCountdownByIdUseCase(get()) }
     factory { ObserveTaskByIdUseCase(get()) }
-    single { ObservePocketBaseUrlUseCase(get()) }
     single { ObserveAccountSessionUseCase(get()) }
     single { LocalDaySignal() }
     single { ObserveTasksForFilterUseCase(get(), get()) }
@@ -358,14 +386,16 @@ val sharedModule = module {
     single { RebuildReminderQueueAction(get(), get(), get(), get(), get<NotificationScheduler>()) }
     single { RestoreSessionAction(get()) }
     single { StartLocalOnlyAction(get()) }
-    single { PrepareLocalServerReplacementAction(get()) }
-    single { ConfirmLocalServerReplacementAction(get()) }
-    single { CancelLocalServerReplacementPreparationAction(get()) }
+    single { PrepareLocalUploadAction(get()) }
+    single { ConfirmLocalUploadAction(get()) }
+    single { CancelLocalUploadAction(get()) }
+    single { ResetLegacyCacheAction(get()) }
     single { LoginAccountAction(get()) }
-    single { ReauthenticateAccountAction(get()) }
+    single { GetBackendConfigUseCase(get()) }
+    single { TestBackendAction(get()) }
     single { SwitchAccountAction(get()) }
     single { LogoutAccountAction(get()) }
-    single { TriggerSyncAction(get(), get()) }
+    single { TriggerSyncAction(get(), rebuildReminders = { get<RebuildReminderQueueAction>()() }) }
     single<SyncTrigger> { get<TriggerSyncAction>() }
     single { InitializeSyncAction(get()) }
     single { SaveTaskSortOptionAction(get()) }
@@ -378,92 +408,53 @@ val sharedModule = module {
     single { ClearLocalDataAction(get()) }
 
     // Sync
-    single { PocketBaseClientProvider() }
-    single { SyncPassContextFactory(get()) }
-    single { ServerMigrationCoordinator(get(), get<AccountStateStore>()) }
-    single { TaskSyncAdapter(get(), get(), get()) }
     single { AttachmentTombstoneFileCleanup(get(), get(), get()) }
-    single { AttachmentSyncAdapter(get(), get(), get(), get(), get()) }
-    single { CategorySyncAdapter(get()) }
-    single { TagSyncAdapter(get()) }
-    single { TaskTagSyncAdapter(get(), get()) }
-    single { NoteSyncAdapter(get()) }
-    single { CountdownSyncAdapter(get()) }
-    single {
-        ServerSeedExecutor(
-            get(),
-            listOf(
-                get<CategorySyncAdapter>(), get<TagSyncAdapter>(), get<TaskSyncAdapter>(),
-                get<AttachmentSyncAdapter>(), get<TaskTagSyncAdapter>(), get<NoteSyncAdapter>(),
-                get<CountdownSyncAdapter>(), get<TaskCompletionSyncAdapter>(),
-            ),
-            accountStateStore = get<AccountStateStore>(),
-            passContextFactory = get(),
+    single<List<FirebaseSyncAdapter>> {
+        listOf(
+            CategorySyncAdapter(get()), TagSyncAdapter(get()), TaskSyncAdapter(get()),
+            AttachmentSyncAdapter(get(), get(), get(), get()), TaskTagSyncAdapter(get()),
+            NoteSyncAdapter(get()), CountdownSyncAdapter(get()), TaskCompletionSyncAdapter(get()),
         )
     }
-    single<AuthoritativeServerReplaceContract> {
-        AuthoritativeServerReplaceExecutor(
-            adapters = listOf(
-                get<CategorySyncAdapter>(), get<TagSyncAdapter>(), get<TaskSyncAdapter>(),
-                get<AttachmentSyncAdapter>(), get<TaskTagSyncAdapter>(), get<NoteSyncAdapter>(),
-                get<CountdownSyncAdapter>(), get<TaskCompletionSyncAdapter>(),
-            ),
-            seedExecutor = get(),
-            migrationCoordinator = get(),
-            accountStateStore = get(),
-        )
-    }
+    single { ServerSeedExecutor(get()) }
     single {
-        PocketBaseConnectionVerifier(
-            get(),
-            listOf(
-                get<CategorySyncAdapter>(),
-                get<TagSyncAdapter>(),
-                get<TaskSyncAdapter>(),
-                get<AttachmentSyncAdapter>(),
-                get<TaskTagSyncAdapter>(),
-                get<NoteSyncAdapter>(),
-                get<CountdownSyncAdapter>(), get<TaskCompletionSyncAdapter>(),
-            ),
-        )
-    }
-    single {
+        // Resolve the active session at execution time so the service can be built before login.
         SyncService(
-            get(),
-            listOf(
-                get<CategorySyncAdapter>(),
-                get<TagSyncAdapter>(),
-                get<TaskSyncAdapter>(),
-                get<AttachmentSyncAdapter>(),
-                get<TaskTagSyncAdapter>(),
-                get<NoteSyncAdapter>(),
-                get<CountdownSyncAdapter>(), get<TaskCompletionSyncAdapter>(),
-            ),
-            get(),
-            get(),
-            get<AccountStateStore>(),
-            passContextFactory = get(),
-            authenticationRejectionHandler = get<AccountAuthenticationRejectionDispatcher>(),
+            adapters = get(),
+            accountMutationGate = get(),
+            activePass = { get<AccountRepositoryImpl>().activePass() },
+            isPristineInboxOnly = { get<AccountCacheInspector>().isPristineInboxOnly() },
+            onAuthenticationRejected = { pass -> get<AccountRepositoryImpl>().onAuthenticationRejected(pass) },
+            onDestinationChanged = { pass, changed ->
+                get<AccountRepositoryImpl>().onDestinationChanged(pass, changed)
+            },
         )
     }
-    single<AccountSyncCoordinator> { get<SyncService>() }
+    single<ConflictRepository> { ConflictRepositoryImpl(get(), get(), get(), get(), get(), get()) }
+    factory { ObserveSyncConflictsUseCase(get(), get(), get()) }
+    factory { ResolveSyncConflictAction(get()) }
+    factory { RecoverTaskAction(get(), get(), get(), get<AccountBoundaryExecutor>()) }
 
     // ViewModels
+    viewModel { (owner: SyncOwner) ->
+        ConflictReviewViewModel(owner, get(), get(), get(), get(), get())
+    }
     viewModel {
         AuthViewModel(
             observeAccountSession = get(),
-            observePocketBaseUrl = get(),
             restoreSessionAction = get(),
             loginAccountAction = get(),
-            reauthenticateAccountAction = get(),
+            getBackendConfig = get(),
+            testBackendAction = get(),
             switchAccountAction = get(),
             logoutAccountAction = get(),
             startLocalOnlyAction = get(),
             clearLocalDataAction = get(),
             observeTokenStorageWarning = get(),
-            prepareLocalServerReplacementAction = get(),
-            confirmLocalServerReplacementAction = get(),
-            cancelLocalServerReplacementPreparationAction = get(),
+            prepareLocalUploadAction = get(),
+            confirmLocalUploadAction = get(),
+            cancelLocalUploadAction = get(),
+            resetLegacyCacheAction = get(),
         )
     }
     viewModel {

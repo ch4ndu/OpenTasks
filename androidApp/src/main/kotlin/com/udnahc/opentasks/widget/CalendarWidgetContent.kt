@@ -67,12 +67,16 @@ private fun calendarDayIntent(
 
 private fun navigationIntent(
     appWidgetId: Int,
-    delta: Int
+    delta: Int,
+    accountId: String?,
+    boundaryEpoch: Long,
 ): Intent =
     Intent().apply {
         component = ComponentName(PKG, "$PKG.widget.CalendarWidgetNavigationActivity")
         putExtra("appWidgetId", appWidgetId)
         putExtra("delta", delta)
+        putExtra(EXTRA_ACCOUNT_ID, accountId)
+        putExtra(EXTRA_BOUNDARY_EPOCH, boundaryEpoch)
         flags = Intent.FLAG_ACTIVITY_NEW_TASK
     }
 
@@ -151,7 +155,7 @@ fun CalendarWidgetContent(
                     style = TextStyle(color = textColor, fontSize = 22.sp),
                     modifier = GlanceModifier
                         .padding(horizontal = 6.dp)
-                        .clickable(actionStartActivity(navigationIntent(appWidgetId, -1))),
+                        .clickable(actionStartActivity(navigationIntent(appWidgetId, -1, accountId, boundaryEpoch))),
                 )
                 Text(
                     text = monthLabel,
@@ -171,7 +175,7 @@ fun CalendarWidgetContent(
                     style = TextStyle(color = textColor, fontSize = 22.sp),
                     modifier = GlanceModifier
                         .padding(horizontal = 6.dp)
-                        .clickable(actionStartActivity(navigationIntent(appWidgetId, 1))),
+                        .clickable(actionStartActivity(navigationIntent(appWidgetId, 1, accountId, boundaryEpoch))),
                 )
             }
 
@@ -180,7 +184,7 @@ fun CalendarWidgetContent(
                 style = TextStyle(color = textColor, fontSize = 20.sp, fontWeight = FontWeight.Bold),
                 modifier = GlanceModifier
                     .width(40.dp)
-                    .clickable(actionRunCallback<CalendarRefreshCallback>()),
+                    .clickable(actionRunCallback<CalendarRefreshCallback>(WidgetBoundaryMarker.actionParameters(accountId, boundaryEpoch))),
             )
             Text(
                 text = "\u2699",

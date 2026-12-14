@@ -1,125 +1,87 @@
 package com.udnahc.opentasks.data.sync.records
 
+import com.udnahc.opentasks.data.auth.firebaseSegment
 import com.udnahc.opentasks.data.model.NotifyBeforeUnit
 import com.udnahc.opentasks.data.model.RecurrenceType
 import com.udnahc.opentasks.data.model.Task
 import com.udnahc.opentasks.data.model.TaskPriority
 import com.udnahc.opentasks.data.model.TaskStatus
 import com.udnahc.opentasks.data.sync.SubtaskArrayStringSerializer
-import io.github.agrevster.pocketbaseKotlin.models.utils.BaseModel
-import kotlinx.serialization.SerialName
+import com.udnahc.opentasks.data.sync.SyncRecord
+import kotlinx.serialization.EncodeDefault
+import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.Serializable
 
 @Serializable
-class TaskRecord(
-    val localId: String = "",
-    val title: String = "",
-    val content: String = "",
-    @Serializable(with = SubtaskArrayStringSerializer::class)
-    val subtasks: String? = null,
-    val priority: String = "NONE",
-    val deadline: Long? = null,
-    val endDeadline: Long? = null,
-    val notifyBeforeValue: Int = 0,
-    val notifyBeforeUnit: String = "NONE",
-    val recurrenceType: String = "NONE",
-    val recurrenceInterval: Int = 0,
-    val recurrenceAnchorDay: Int? = null,
-    val status: String = "TODO",
-    val completedAt: Long? = null,
-    val isStarred: Boolean = false,
-    val isShortlisted: Boolean = false,
-    val section: String? = null,
-    val isUrgent: Boolean = false,
-    val isImportant: Boolean = false,
-    val categoryId: String = "",
-    val isAllDay: Boolean = false,
-    val sourceExternalId: String? = null,
-    val sourceNoteId: String = "",
-    val location: String = "",
-    val url: String = "",
-    val organizer: String = "",
-    val eventStatus: String = "",
-    val attendees: String = "",
-    val durationReminders: String = "",
-    val dateReminders: String = "",
-    val isDeleted: Boolean = false,
-    @SerialName("localCreatedAt") val createdAtUtc: Long = 0L,
-    @SerialName("localUpdatedAt") val updatedAtUtc: Long = 0L,
-) : BaseModel()
+internal data class TaskRecord(
+    override val id: String,
+    val title: String,
+    val content: String,
+    @Serializable(with = SubtaskArrayStringSerializer::class) val subtasks: String,
+    val priority: TaskPriority,
+    val deadline: Long?,
+    val endDeadline: Long?,
+    val notifyBeforeValue: Int,
+    val notifyBeforeUnit: NotifyBeforeUnit,
+    val recurrenceType: RecurrenceType,
+    val recurrenceInterval: Int,
+    val recurrenceAnchorDay: Int?,
+    val status: TaskStatus,
+    val completedAt: Long?,
+    val isStarred: Boolean,
+    val isShortlisted: Boolean,
+    val section: String?,
+    val isUrgent: Boolean,
+    val isImportant: Boolean,
+    val categoryId: String,
+    val isAllDay: Boolean,
+    val sourceExternalId: String?,
+    val sourceNoteId: String?,
+    val location: String,
+    val url: String,
+    val organizer: String,
+    val eventStatus: String,
+    val attendees: String,
+    val durationReminders: String,
+    val dateReminders: String,
+    override val isDeleted: Boolean,
+    val createdAt: Long,
+    override val updatedAt: Long,
+    val lifecycleId: String,
+    val completionId: String?,
+    @OptIn(ExperimentalSerializationApi::class)
+    @EncodeDefault
+    val advanceFrom: Long? = null,
+) : SyncRecord {
+    init {
+        firebaseSegment(categoryId)
+        firebaseSegment(lifecycleId)
+        sourceNoteId?.let(::firebaseSegment)
+        completionId?.let(::firebaseSegment)
+        require(completionId == null || !isDeleted && completionId == lifecycleId)
+        require(advanceFrom == null || completionId != null && status != TaskStatus.DONE &&
+            recurrenceType != RecurrenceType.NONE && deadline != null && deadline > advanceFrom)
+        require(title.isNotEmpty() && (endDeadline == null || deadline != null && endDeadline >= deadline))
+        require(recurrenceAnchorDay == null || recurrenceAnchorDay in 1..31 && deadline != null &&
+            (recurrenceType == RecurrenceType.MONTHLY || recurrenceType == RecurrenceType.YEARLY))
+        require(if (status == TaskStatus.DONE) !isShortlisted else completedAt == null)
+    }
+}
 
-fun Task.toTaskRecord(): TaskRecord = TaskRecord(
-    localId = id,
-    title = title,
-    content = content,
-    subtasks = subtasks.orEmpty(),
-    priority = priority.name,
-    deadline = deadline ?: 0L,
-    endDeadline = endDeadline ?: 0L,
-    notifyBeforeValue = notifyBeforeValue,
-    notifyBeforeUnit = notifyBeforeUnit.name,
-    recurrenceType = recurrenceType.name,
-    recurrenceInterval = recurrenceInterval,
-    recurrenceAnchorDay = recurrenceAnchorDay ?: 0,
-    status = status.name,
-    completedAt = completedAt ?: 0L,
-    isStarred = isStarred,
-    isShortlisted = isShortlisted,
-    section = section.orEmpty(),
-    isUrgent = isUrgent,
-    isImportant = isImportant,
-    categoryId = categoryId,
-    isAllDay = isAllDay,
-    sourceExternalId = sourceExternalId.orEmpty(),
-    sourceNoteId = sourceNoteId.orEmpty(),
-    location = location,
-    url = url,
-    organizer = organizer,
-    eventStatus = eventStatus,
-    attendees = attendees,
-    durationReminders = durationReminders,
-    dateReminders = dateReminders,
-    isDeleted = isDeleted,
-    createdAtUtc = createdAt,
-    updatedAtUtc = updatedAt,
+internal fun Task.toTaskRecord(
+    lifecycleId: String = id, completionId: String? = null, advanceFrom: Long? = null,
+) = TaskRecord(
+    id, title, content, subtasks, priority, deadline, endDeadline, notifyBeforeValue, notifyBeforeUnit,
+    recurrenceType, recurrenceInterval, recurrenceAnchorDay, status, completedAt, isStarred, isShortlisted,
+    section, isUrgent, isImportant, categoryId, isAllDay, sourceExternalId, sourceNoteId, location, url,
+    organizer, eventStatus, attendees, durationReminders, dateReminders, isDeleted, createdAt, updatedAt,
+    lifecycleId, completionId, advanceFrom,
 )
 
-fun TaskRecord.toTask(): Task = Task(
-    id = localId,
-    pbId = id,
-    title = title,
-    content = content,
-    subtasks = subtasks.orEmpty(),
-    priority = TaskPriority.entries.firstOrNull { it.name == priority } ?: TaskPriority.NONE,
-    deadline = deadline?.takeUnless { it == 0L },
-    endDeadline = endDeadline?.takeUnless { it == 0L },
-    notifyBeforeValue = notifyBeforeValue,
-    notifyBeforeUnit = NotifyBeforeUnit.entries.firstOrNull { it.name == notifyBeforeUnit }
-        ?: NotifyBeforeUnit.NONE,
-    recurrenceType = RecurrenceType.entries.firstOrNull { it.name == recurrenceType }
-        ?: RecurrenceType.NONE,
-    recurrenceInterval = recurrenceInterval,
-    recurrenceAnchorDay = recurrenceAnchorDay?.takeUnless { it == 0 },
-    status = TaskStatus.entries.firstOrNull { it.name == status } ?: TaskStatus.TODO,
-    completedAt = completedAt?.takeUnless { it == 0L },
-    isStarred = isStarred,
-    isShortlisted = isShortlisted,
-    section = section?.takeUnless(String::isEmpty),
-    isUrgent = isUrgent,
-    isImportant = isImportant,
-    categoryId = categoryId,
-    isAllDay = isAllDay,
-    sourceExternalId = sourceExternalId?.takeUnless(String::isEmpty),
-    sourceNoteId = sourceNoteId.takeUnless(String::isEmpty),
-    location = location,
-    url = url,
-    organizer = organizer,
-    eventStatus = eventStatus,
-    attendees = attendees,
-    durationReminders = durationReminders,
-    dateReminders = dateReminders,
-    isDeleted = isDeleted,
-    isSynced = true,
-    createdAt = createdAtUtc,
-    updatedAt = updatedAtUtc,
+internal fun TaskRecord.toTask() = Task(
+    id, title, content, subtasks, priority, deadline, endDeadline, notifyBeforeValue, notifyBeforeUnit,
+    recurrenceType, recurrenceInterval, recurrenceAnchorDay, status, completedAt, isStarred, isShortlisted,
+    section, isUrgent, isImportant, categoryId, isAllDay, sourceExternalId, sourceNoteId, location, url,
+    organizer, eventStatus, attendees, durationReminders, dateReminders,
+    isSynced = true, isDeleted = isDeleted, createdAt = createdAt, updatedAt = updatedAt,
 )

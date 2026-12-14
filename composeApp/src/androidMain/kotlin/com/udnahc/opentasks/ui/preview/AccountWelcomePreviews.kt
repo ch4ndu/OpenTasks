@@ -4,7 +4,6 @@ import androidx.compose.runtime.Composable
 import androidx.compose.ui.tooling.preview.Preview
 import com.udnahc.opentasks.data.model.ThemeMode
 import com.udnahc.opentasks.data.model.UiExperience
-import com.udnahc.opentasks.ui.screens.AccountSessionEntryMode
 import com.udnahc.opentasks.ui.screens.AccountSessionScreen
 import com.udnahc.opentasks.ui.theme.OpenTasksTheme
 
@@ -32,16 +31,15 @@ private fun ReimaginedWelcomeDark() = WelcomePreview(UiExperience.REIMAGINED, Th
 private fun WelcomePreview(experience: UiExperience, theme: ThemeMode) {
     OpenTasksTheme(uiExperience = experience, themeMode = theme) {
         AccountSessionScreen(
-            mode = AccountSessionEntryMode.SIGN_IN,
-            account = null,
-            endpoint = null,
+            reauthentication = null,
             operation = null,
             error = null,
             storageWarning = null,
-            allowLocalOnly = true,
-            onSignIn = { _, _, _ -> },
-            onReauthenticate = { _, _ -> },
+            loadConfig = { null },
+            testBackend = { error("Preview only") },
+            onSubmit = { _, _, _ -> },
             onUseWithoutSync = {},
+            onRetry = {},
             onClearError = {},
         )
     }

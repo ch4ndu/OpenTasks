@@ -3,18 +3,18 @@ package com.udnahc.opentasks.data.settings
 import androidx.room.immediateTransaction
 import androidx.room.useWriterConnection
 import com.udnahc.opentasks.data.auth.AccountTransition
-import com.udnahc.opentasks.data.auth.CacheBinding
 import com.udnahc.opentasks.data.auth.AccountTransitionPhase
 import com.udnahc.opentasks.data.auth.AccountTransitionPurpose
+import com.udnahc.opentasks.data.auth.BackendSettings
+import com.udnahc.opentasks.data.auth.CacheBinding
 import com.udnahc.opentasks.data.auth.CacheMode
 import com.udnahc.opentasks.data.auth.LOCAL_CACHE_OWNER_ID
 import com.udnahc.opentasks.data.auth.isValidActiveBinding
+import com.udnahc.opentasks.data.auth.isValidRemoteBinding
 import com.udnahc.opentasks.data.auth.SecureTokenStoreException
 import com.udnahc.opentasks.data.dao.AppSettingsDao
 import com.udnahc.opentasks.data.database.AppDatabase
 import com.udnahc.opentasks.data.model.AppSettings
-import com.udnahc.opentasks.data.sync.SyncSettingsKeys
-import com.udnahc.opentasks.domain.usecase.settings.ObservePocketBaseUrlUseCase.Companion.KEY_POCKETBASE_URL
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.IO
@@ -25,7 +25,13 @@ import kotlinx.serialization.json.Json
 data class LegacyCacheIdentity(
     val canonicalEndpoint: String?,
     val serverInstanceId: String?,
-)
+    val syncMode: String? = null,
+) {
+    val present: Boolean get() = canonicalEndpoint != null || serverInstanceId != null || syncMode != null
+
+    fun blocks(binding: CacheBinding?): Boolean = present &&
+        !(binding?.mode == CacheMode.LOCAL_ONLY && canonicalEndpoint == null && serverInstanceId == null && syncMode == "NORMAL")
+}
 
 interface AccountStateStore {
     suspend fun readCacheBinding(): CacheBinding?
@@ -36,9 +42,13 @@ interface AccountStateStore {
     suspend fun writeTransition(transition: AccountTransition)
     suspend fun clearTransition()
 
+    suspend fun readBackendSettings(): BackendSettings
+
+    /** Omit backendSettings when only advancing a phase of the same handoff. */
     suspend fun persistBindingAndTransition(
         binding: CacheBinding?,
         transition: AccountTransition?,
+        backendSettings: BackendSettings? = null,
     )
 
     /** Replaces account-owned Room content and its durable boundary marker atomically. */
@@ -73,11 +83,6 @@ class RoomAccountStateStore(
                             json.encodeToString(CacheBinding.serializer(), binding),
                         )
                     )
-                    if (binding.mode == CacheMode.POCKETBASE) {
-                        settings.setValue(AppSettings(KEY_POCKETBASE_URL, binding.canonicalEndpoint))
-                    } else {
-                        settings.removeValue(KEY_POCKETBASE_URL)
-                    }
                     removeLegacyServerIdentity(settings)
                     updateLastBoundaryEpoch(settings, binding.boundaryEpoch)
                 }
@@ -113,13 +118,25 @@ class RoomAccountStateStore(
         withContext(ioDispatcher) { database.appSettingsDao().removeValue(ACCOUNT_TRANSITION_KEY) }
     }
 
+    override suspend fun readBackendSettings(): BackendSettings =
+        readSerialized<BackendSettings>(BACKEND_SETTINGS_KEY) ?: BackendSettings()
+
     override suspend fun persistBindingAndTransition(
         binding: CacheBinding?,
         transition: AccountTransition?,
+        backendSettings: BackendSettings?,
     ) = withContext(ioDispatcher) {
         database.useWriterConnection { connection ->
             connection.immediateTransaction {
-                persistBoundarySettings(database.appSettingsDao(), binding, transition)
+                val settings = database.appSettingsDao()
+                persistBoundarySettings(settings, binding, transition)
+                if (backendSettings != null) {
+                    if (backendSettings == BackendSettings()) {
+                        settings.removeValue(BACKEND_SETTINGS_KEY)
+                    } else {
+                        settings.setValue(AppSettings(BACKEND_SETTINGS_KEY, json.encodeToString(backendSettings)))
+                    }
+                }
             }
         }
     }
@@ -141,8 +158,9 @@ class RoomAccountStateStore(
     override suspend fun readLegacyCacheIdentity(): LegacyCacheIdentity = withContext(ioDispatcher) {
         val settings = database.appSettingsDao()
         LegacyCacheIdentity(
-            canonicalEndpoint = settings.getValue(KEY_POCKETBASE_URL),
-            serverInstanceId = settings.getValue(SyncSettingsKeys.SERVER_INSTANCE_ID),
+            canonicalEndpoint = settings.getValue(LEGACY_URL),
+            serverInstanceId = settings.getValue(LEGACY_INSTANCE),
+            syncMode = settings.getValue(LEGACY_MODE),
         )
     }
 
@@ -164,13 +182,37 @@ class RoomAccountStateStore(
     }
 
     private fun CacheBinding.validateStored() {
-        if (!isValidActiveBinding()) {
+        if (mode != CacheMode.POCKETBASE && !isValidActiveBinding()) {
             throw SecureTokenStoreException("Stored account cache binding is invalid")
         }
     }
 
+    private fun AccountTransition.hasRemoteIdentity(): Boolean {
+        val provider = remoteMode ?: return false
+        val uid = destinationAccountId.ifEmpty { sourceAccountId }
+        return CacheBinding(canonicalEndpoint, serverInstanceId, uid, capabilityVersion, boundaryEpoch, provider)
+            .isValidRemoteBinding()
+    }
+
     private fun AccountTransition.validateStored() {
         val isValid = when (purpose) {
+            AccountTransitionPurpose.LEGACY_RESET ->
+                sourceAccountId.isEmpty() && destinationAccountId.isEmpty() &&
+                    canonicalEndpoint.isEmpty() && serverInstanceId.isEmpty() &&
+                    capabilityVersion == 0 && boundaryEpoch > 0 &&
+                    phase in setOf(AccountTransitionPhase.PRE_RESET, AccountTransitionPhase.FILES_PENDING)
+
+            AccountTransitionPurpose.FIREBASE_CHANGE ->
+                hasRemoteIdentity() && importId == null && sourceDigest == null &&
+                    phase in setOf(AccountTransitionPhase.PRE_RESET, AccountTransitionPhase.FILES_PENDING,
+                        AccountTransitionPhase.NEEDS_ACTIVATION)
+
+            AccountTransitionPurpose.LOCAL_UPLOAD ->
+                sourceAccountId == LOCAL_CACHE_OWNER_ID && destinationAccountId.isNotBlank() &&
+                    hasRemoteIdentity() && !importId.isNullOrBlank() &&
+                    sourceDigest?.matches(Regex("[0-9a-f]{64}")) == true &&
+                    phase in setOf(AccountTransitionPhase.CLAIM_PENDING, AccountTransitionPhase.EXACT_SEED_PENDING)
+
             AccountTransitionPurpose.ACCOUNT_CHANGE ->
                 (sourceAccountId.isNotBlank() || destinationAccountId.isNotBlank()) &&
                     canonicalEndpoint.isNotBlank() &&
@@ -208,7 +250,9 @@ class RoomAccountStateStore(
     }
 
     private suspend fun removeLegacyServerIdentity(settings: AppSettingsDao) {
-        settings.removeValue(SyncSettingsKeys.SERVER_INSTANCE_ID)
+        settings.removeValue(LEGACY_INSTANCE)
+        settings.removeValue(LEGACY_URL)
+        settings.removeValue(LEGACY_MODE)
     }
 
     private suspend fun persistBoundarySettings(
@@ -225,13 +269,13 @@ class RoomAccountStateStore(
                     json.encodeToString(CacheBinding.serializer(), binding),
                 )
             )
-            if (binding.mode == CacheMode.POCKETBASE) {
-                settings.setValue(AppSettings(KEY_POCKETBASE_URL, binding.canonicalEndpoint))
-            } else {
-                settings.removeValue(KEY_POCKETBASE_URL)
-            }
         }
         removeLegacyServerIdentity(settings)
+        if (transition?.purpose == AccountTransitionPurpose.LEGACY_RESET &&
+            transition.phase == AccountTransitionPhase.PRE_RESET
+        ) {
+            settings.setValue(AppSettings(BOUNDARY_EPOCH_KEY, transition.boundaryEpoch.toString()))
+        }
         updateLastBoundaryEpoch(
             settings,
             maxOf(binding?.boundaryEpoch ?: 0L, transition?.boundaryEpoch ?: 0L),
@@ -245,9 +289,6 @@ class RoomAccountStateStore(
                     json.encodeToString(AccountTransition.serializer(), transition),
                 )
             )
-        }
-        if (binding == null && transition?.destinationAccountId.isNullOrBlank()) {
-            settings.removeValue(SyncSettingsKeys.MODE)
         }
     }
 
@@ -265,6 +306,10 @@ class RoomAccountStateStore(
     companion object {
         const val CACHE_BINDING_KEY = "account_cache_binding_v1"
         const val ACCOUNT_TRANSITION_KEY = "account_transition_v1"
+        private const val BACKEND_SETTINGS_KEY = "account_backend_settings_v1"
+        private const val LEGACY_URL = "pocketbase_url"
+        private const val LEGACY_INSTANCE = "pocketbase_server_instance_id"
+        private const val LEGACY_MODE = "pocketbase_sync_mode"
         private const val BOUNDARY_EPOCH_KEY = "account_boundary_epoch_v1"
     }
 }

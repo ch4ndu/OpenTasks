@@ -23,10 +23,11 @@ import kotlin.test.assertSame
 
 class ScheduledSyncMaintenanceTest {
     private val binding = CacheBinding(
-        canonicalEndpoint = "https://tasks.example.com",
-        serverInstanceId = "server",
+        canonicalEndpoint = "test-project",
+        serverInstanceId = "test-project",
         accountId = "account-a",
-        capabilityVersion = 2,
+        capabilityVersion = 1,
+        mode = CacheMode.FIREBASE,
         boundaryEpoch = 7L,
     )
     private val boundary = binding.asAccountBoundary()
@@ -58,6 +59,23 @@ class ScheduledSyncMaintenanceTest {
             listOf("reminders", "task-widget", "calendar-widget", "week-widget"),
             calls,
         )
+    }
+
+    @Test
+    fun pocketBaseUsesTheSameBoundaryForNetworkAndMaintenanceAndRejectsLegacyMode() = runTest {
+        val remote = boundary.copy(
+            canonicalEndpoint = "https://sync.example:8443", serverInstanceId = "instance-a",
+            mode = CacheMode.POCKETBASE_V1,
+        )
+        val calls = mutableListOf<Pair<String, AccountBoundary>>()
+        suspend fun runFor(expected: AccountBoundary) = runMaintenance(
+            capturedBoundary = expected,
+            syncNetwork = { calls += "network" to it },
+            maintenanceSteps = listOf({ calls += "maintenance" to it }),
+        )
+        runFor(remote)
+        assertFailsWith<AccountBoundaryRejectedException> { runFor(remote.copy(mode = CacheMode.POCKETBASE)) }
+        assertEquals(listOf("network" to remote, "maintenance" to remote), calls)
     }
 
     @Test

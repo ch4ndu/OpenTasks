@@ -60,9 +60,9 @@ Tasks overview → Completion logbook shows completion snapshots with Last 7 day
 
 Each accepted recurring occurrence completion is recorded once using the task ID and occurrence UTC instant as its identity. Ordinary tasks completed again after reopening produce another entry. Task updates and completion insertion commit in one Room writer transaction. Recurrence advancement, notification completion, editor completion, and board/list/Matrix completion use the same write boundary. Sync pulls do not manufacture additional entries.
 
-Completing the same non-recurring task independently on two offline devices can retain two entries after sync. Imported completed CSV rows use their supplied completion time, or the import time when it is missing.
+If two offline devices complete the same open task, sync keeps one completion. Reopen it before completing it again to add another entry. Imported completed CSV rows use their supplied completion time, or the import time when it is missing.
 
-Room migration 15 → 16 seeds entries for existing active DONE tasks with a known positive completion timestamp. Earlier recurring occurrences and unknown completion times cannot be reconstructed. History is independent of task/category deletion, uses the owner-scoped `task_completions` collection, and is included in account clearing, unsynced checks, server inventories, and exact seed/replacement. PocketBase migration 014 is required for synced clients; see the [workflow upgrade procedure](../runbooks/task-workflows-upgrade.md).
+Room migration 15 → 16 seeds entries for existing active DONE tasks with a known positive completion timestamp. Earlier recurring occurrences and unknown completion times cannot be reconstructed. History is independent of task/category deletion, uses the owner-scoped `task_completions` collection, and is included in account clearing, unsynced checks, server inventories, and empty-account uploads.
 
 ## Bulk task actions
 
@@ -110,7 +110,7 @@ The Tasks-tab Add task action creates in the open list's category; the overview 
 
 The full editor retains the complete entry draft across recreation. Editing only text preserves the task's exact valid start/end values, including seconds and milliseconds, overnight ranges, multi-day spans, and imported all-day exclusive end dates. Moving the start date shifts the end date by the same civil-day distance while retaining its wall-clock time; explicit time changes keep the established civil-day span, while a newly created duration starts as same-day. Clearing the date clears the end date, and Save shows a localized validation error without persisting when the end precedes the start. Retained multi-day ranges remain visible in the date summary and duration tab.
 
-When a recurring task is rescheduled and completed in the same save, completing this occurrence records the original occurrence and schedules the next repeat after the edited date/time. The original occurrence is still checked for stale writes.
+When a recurring task is rescheduled and completed in the same save, completing this occurrence records the original occurrence and schedules the next repeat after the edited date and time. The next repeat skips occurrences already credited in the logbook. The original occurrence is still checked for stale writes.
 
 Ordinary Save preserves TODO and IN_PROGRESS. Marking the task complete uses DONE and keeps the existing recurring-completion prompt. Turning completion off restores the entry's original non-DONE status, or TODO when the editor opened a DONE task.
 
@@ -126,7 +126,7 @@ Task sync uses `TaskSyncAdapter` and `TaskRecord`. Task-tag assignments are sepa
 
 - [Attachments](common/attachments.md) for task image storage and sync.
 - [Reminders](common/reminders.md) for task reminder scheduling and notification permissions.
-- [Sync and Storage](common/sync-and-storage.md) for Room, timestamps, soft deletes, and PocketBase sync.
+- [Sync and Storage](common/sync-and-storage.md) for Room, timestamps, soft deletes, and Firebase sync.
 - [Import and Export](common/import-export.md) for calendar, ICS, CSV, and share-to-task intake.
 
 ## Current Limitations

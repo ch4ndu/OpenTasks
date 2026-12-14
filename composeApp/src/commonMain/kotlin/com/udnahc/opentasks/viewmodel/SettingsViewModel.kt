@@ -45,7 +45,7 @@ import org.lighthousegames.logging.logging
 
 private val log = logging("SettingsViewModel")
 
-enum class SyncStatus { IDLE, CHECKING, SYNCING, SUCCESS, ERROR, SYNC_ERROR }
+enum class SyncStatus { IDLE, CHECKING, SYNCING, SUCCESS, ERROR, SYNC_ERROR, TOO_LARGE }
 
 sealed class ExportResult {
     data object Idle : ExportResult()
@@ -307,6 +307,7 @@ internal fun toSettingsSyncStatus(outcome: SyncOutcome): SyncStatus = when (outc
     SyncOutcome.Idle -> SyncStatus.IDLE
     SyncOutcome.Syncing -> SyncStatus.SYNCING
     SyncOutcome.Success -> SyncStatus.SUCCESS
+    SyncOutcome.TooLarge -> SyncStatus.TOO_LARGE
     SyncOutcome.Failed,
     SyncOutcome.ReauthenticationRequired -> SyncStatus.SYNC_ERROR
 }

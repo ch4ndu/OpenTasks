@@ -1,6 +1,8 @@
 package com.udnahc.opentasks.data.repository
 
 import com.udnahc.opentasks.data.dao.CountdownDao
+import com.udnahc.opentasks.data.database.AppDatabase
+import com.udnahc.opentasks.data.sync.writeRecord
 import com.udnahc.opentasks.data.extensions.localNow
 import com.udnahc.opentasks.data.extensions.localToUtc
 import com.udnahc.opentasks.data.extensions.utcNow
@@ -26,6 +28,7 @@ class CountdownRepositoryImpl(
     private val syncTrigger: SyncTrigger,
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
     private val mutationGate: AccountMutationGate,
+    private val database: AppDatabase,
 ) : CountdownRepository {
 
     override fun getAllCountdowns(): Flow<List<Countdown>> =
@@ -50,10 +53,9 @@ class CountdownRepositoryImpl(
         withContext(ioDispatcher) { countdownDao.getAllCountdownsForReminderReconciliationUtc() }
 
     override suspend fun insert(countdown: Countdown): CommittedMutation<Countdown> = mutationGate.withExclusive {
-        log.v { "Inserting countdown: ${countdown.id}" }
-        val committed = countdown.withDefaultTimestamps()
+        val committed = countdown.withDefaultTimestamps().copy(isSynced = false)
         withContext(ioDispatcher) {
-            countdownDao.insert(committed.withUtcTimestamps())
+            database.writeRecord("countdowns", committed.id) { countdownDao.insert(committed.withUtcTimestamps()) }
         }
         CommittedMutation(committed).withPostCommitWarning(
             triggerSyncAfterCommit(),
@@ -62,7 +64,6 @@ class CountdownRepositoryImpl(
     }
 
     override suspend fun update(countdown: Countdown): CommittedMutation<Countdown> = mutationGate.withExclusive {
-        log.v { "Updating countdown: ${countdown.id}" }
         val committed = withContext(ioDispatcher) {
             val stored = checkNotNull(countdownDao.getCountdownByIdUtc(countdown.id)) {
                 "Cannot update a missing countdown"
@@ -70,7 +71,8 @@ class CountdownRepositoryImpl(
             check(!stored.isDeleted) { "Cannot update a deleted countdown" }
             val updated = stored.copy(
                 title = countdown.title,
-                targetDate = localToUtc(countdown.targetDate),
+                targetDate = if (countdown.targetDate == utcToLocal(stored.targetDate)) stored.targetDate
+                    else localToUtc(countdown.targetDate),
                 countdownType = countdown.countdownType,
                 countingMode = countdown.countingMode,
                 reminders = countdown.reminders,
@@ -83,7 +85,7 @@ class CountdownRepositoryImpl(
                     stored.updatedAt + 1,
                 ),
             )
-            countdownDao.update(updated)
+            database.writeRecord("countdowns", countdown.id) { countdownDao.update(updated) }
             updated.withLocalTimestamps()
         }
         CommittedMutation(committed).withPostCommitWarning(
@@ -93,7 +95,6 @@ class CountdownRepositoryImpl(
     }
 
     override suspend fun delete(countdown: Countdown): CommittedMutation<Countdown> = mutationGate.withExclusive {
-        log.v { "Soft-deleting countdown: ${countdown.id}" }
         withContext(ioDispatcher) {
             val stored = checkNotNull(countdownDao.getCountdownByIdUtc(countdown.id)) {
                 "Cannot delete a missing countdown"
@@ -104,7 +105,7 @@ class CountdownRepositoryImpl(
                 isSynced = false,
                 updatedAt = maxOf(utcNow(), localToUtc(localNow()), localToUtc(countdown.updatedAt), stored.updatedAt + 1),
             )
-            countdownDao.update(deleted)
+            database.writeRecord("countdowns", countdown.id) { countdownDao.update(deleted) }
             CommittedMutation(deleted.withLocalTimestamps()).withPostCommitWarning(
                 triggerSyncAfterCommit(),
                 PostCommitWarningPhase.SYNC,
@@ -118,7 +119,7 @@ class CountdownRepositoryImpl(
     } catch (error: CancellationException) {
         throw error
     } catch (error: Exception) {
-        log.w(error) { "Countdown write committed, but sync scheduling failed" }
+        log.w { "Countdown write committed, but sync scheduling failed" }
         error
     }
 

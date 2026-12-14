@@ -1,13 +1,19 @@
 package com.udnahc.opentasks.data.sync
 
-import com.udnahc.opentasks.data.model.RecurrenceType
+import com.udnahc.opentasks.data.auth.FirebaseException
+import com.udnahc.opentasks.data.auth.FirebaseFailure
+import com.udnahc.opentasks.data.sync.records.CategoryRecord
+import com.udnahc.opentasks.data.sync.records.CountdownRecord
+import com.udnahc.opentasks.data.sync.records.NoteRecord
+import com.udnahc.opentasks.data.sync.records.TaskCompletionRecord
+import com.udnahc.opentasks.data.sync.records.TaskRecord
+import com.udnahc.opentasks.data.sync.records.TagRecord
 import com.udnahc.opentasks.data.sync.records.toCategoryRecord
 import com.udnahc.opentasks.data.sync.records.toCountdownRecord
 import com.udnahc.opentasks.data.sync.records.toNoteRecord
 import com.udnahc.opentasks.data.sync.records.toTagRecord
 import com.udnahc.opentasks.data.sync.records.toTaskRecord
 import com.udnahc.opentasks.data.sync.records.toTaskTagRecord
-import com.udnahc.opentasks.data.sync.records.toTag
 import com.udnahc.opentasks.data.sync.records.toTask
 import com.udnahc.opentasks.testutil.testCategory
 import com.udnahc.opentasks.testutil.testCountdown
@@ -20,200 +26,147 @@ import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
+import kotlinx.serialization.KSerializer
 import kotlinx.serialization.json.Json
-import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
-import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.jsonObject
-import kotlinx.serialization.json.jsonPrimitive
-import kotlinx.serialization.json.long
-import kotlinx.serialization.json.put
 
 class SyncRecordPayloadTest {
     @Test
+    fun noteWriteLimitCountsUtf8BytesWithoutTruncatingTheSource() {
+        val text = "é".repeat(520_001)
+        val record = testNote().copy(content = text).toNoteRecord()
+        val error = assertFailsWith<FirebaseException> { record.writeFields(NoteRecord.serializer()) }
+        assertEquals(FirebaseFailure.TOO_LARGE, error.failure)
+        assertEquals(JsonPrimitive(text), record.fields(NoteRecord.serializer())["content"])
+    }
+
+    @Test
+    fun escapedNoteCanRetryAsACompactPocketBaseTombstoneWithoutChangingFirebase() {
+        val serializer = NoteRecord.serializer()
+        val content = "\\".repeat(600_000)
+        val live = testNote("large", content = content).toNoteRecord()
+        assertEquals(JsonPrimitive(content), live.writeFields(serializer)["content"])
+        assertTrue(live.exceedsWriteLimit(serializer, pocketBase = true))
+        val failure = assertFailsWith<FirebaseException> { live.writeFields(serializer, pocketBase = true) }
+        assertEquals(FirebaseFailure.TOO_LARGE, failure.failure)
+
+        val deleted = live.copy(isDeleted = true)
+        val firebase = deleted.writeFields(serializer)
+        assertEquals(JsonPrimitive(content), firebase["content"])
+        assertTrue(JsonObject(firebase).toString().length > POCKETBASE_SERIALIZED_LIMIT)
+        assertEquals(deleted, FirebaseRecord(deleted.id, "time", 1, "op", "time", firebase).decode(serializer))
+
+        assertFalse(deleted.exceedsWriteLimit(serializer, pocketBase = true))
+        val wire = deleted.writeFields(serializer, pocketBase = true)
+        val snapshot = JsonObject(wire).toString()
+        assertTrue(snapshot.length <= POCKETBASE_SERIALIZED_LIMIT)
+        assertEquals(snapshot, syncRecordJson.encodeToString(serializer, deleted, pocketBase = true))
+        assertEquals(snapshot, syncRecordJson.encodeToString(deleted, pocketBase = true))
+        val recovered = syncRecordJson.decodeFromString<NoteRecord>(snapshot)
+        assertEquals(deleted.copy(title = "…", content = ""), recovered)
+        assertEquals(wire, recovered.writeFields(serializer, pocketBase = true))
+    }
+
+    @Test
+    fun oversizedDeletionsKeepAValidBoundedWireSnapshotAndOrdinaryTombstonesStayIntact() {
+        val large = "x".repeat(1_050_000)
+        fun <R : SyncRecord> checkDeleted(row: R, serializer: KSerializer<R>) {
+            val wire = row.writeFields(serializer)
+            val decoded = FirebaseRecord(row.id, "time", 1, "op", "time", wire).decode(serializer)
+            assertTrue(decoded.isDeleted)
+            assertEquals(row.updatedAt, decoded.updatedAt)
+            assertTrue(JsonObject(wire).toString().length < 4096)
+            assertEquals(syncRecordJson.encodeToString(serializer, decoded), syncRecordJson.encodeToString(serializer, row))
+        }
+        checkDeleted(testNote(isDeleted = true).copy(title = large).toNoteRecord(), NoteRecord.serializer())
+        checkDeleted(testTask().copy(content = large, isDeleted = true).toTaskRecord(), TaskRecord.serializer())
+        checkDeleted(testCountdown().copy(title = large, isDeleted = true).toCountdownRecord(), CountdownRecord.serializer())
+        checkDeleted(testCategory(id = "other").copy(name = large, isDeleted = true).toCategoryRecord(), CategoryRecord.serializer())
+        checkDeleted(testTag().copy(name = large, isDeleted = true).toTagRecord(), TagRecord.serializer())
+        val event = TaskCompletionRecord("event", "task", large, "category", "name", 2, null, true, 1, 3)
+        checkDeleted(event, TaskCompletionRecord.serializer())
+        assertTrue("advanceFrom" !in event.writeFields(TaskCompletionRecord.serializer()))
+        val small = testNote(content = "keep", isDeleted = true).toNoteRecord()
+        assertEquals(JsonPrimitive("keep"), small.writeFields(NoteRecord.serializer())["content"])
+    }
+
+    @Test
     fun ordinarySerializersEmitTheCompleteApplicationKeySet() {
         assertComplete(
-            categoryRecordPayloadSchema,
             syncRecordJson.encodeToString(testCategory().toCategoryRecord()),
-            setOf("localId", "name", "icon", "sortOrder", "isDeleted", "localCreatedAt", "localUpdatedAt"),
+            setOf("id", "name", "icon", "sortOrder", "isDeleted", "createdAt", "updatedAt"),
         )
         assertComplete(
-            tagRecordPayloadSchema,
             syncRecordJson.encodeToString(testTag(color = null).toTagRecord()),
-            setOf("localId", "name", "color", "isDeleted", "localCreatedAt", "localUpdatedAt"),
+            setOf("id", "name", "color", "isDeleted", "createdAt", "updatedAt"),
         )
         assertComplete(
-            taskRecordPayloadSchema,
             syncRecordJson.encodeToString(testTask().toTaskRecord()),
             setOf(
-                "localId", "title", "content", "subtasks", "priority", "deadline", "endDeadline",
+                "id", "title", "content", "subtasks", "priority", "deadline", "endDeadline",
                 "notifyBeforeValue", "notifyBeforeUnit", "recurrenceType", "recurrenceInterval",
                 "recurrenceAnchorDay", "status", "completedAt", "isStarred", "isShortlisted", "section", "isUrgent",
                 "isImportant", "categoryId", "isAllDay", "sourceExternalId", "sourceNoteId", "location", "url",
-                "organizer", "eventStatus", "attendees", "durationReminders", "dateReminders", "isDeleted",
-                "localCreatedAt", "localUpdatedAt",
+                "organizer", "eventStatus", "attendees", "durationReminders", "dateReminders", "isDeleted", "lifecycleId", "completionId",
+                "advanceFrom", "createdAt", "updatedAt",
             ),
         )
         assertComplete(
-            taskTagRecordPayloadSchema,
             syncRecordJson.encodeToString(testTaskTag().toTaskTagRecord()),
-            setOf("localId", "taskId", "tagId", "isDeleted", "localCreatedAt", "localUpdatedAt"),
+            setOf("id", "taskId", "tagId", "isDeleted", "createdAt", "updatedAt"),
         )
         assertComplete(
-            noteRecordPayloadSchema,
             syncRecordJson.encodeToString(testNote().toNoteRecord()),
-            setOf("localId", "title", "content", "isPinned", "isArchived", "tagIds", "linkedNoteIds", "isDeleted", "localCreatedAt", "localUpdatedAt"),
+            setOf("id", "title", "content", "isPinned", "isArchived", "tagIds", "linkedNoteIds", "isDeleted", "createdAt", "updatedAt"),
         )
         assertComplete(
-            countdownRecordPayloadSchema,
             syncRecordJson.encodeToString(testCountdown().toCountdownRecord()),
             setOf(
-                "localId", "title", "targetDate", "countdownType", "countingMode", "reminders",
+                "id", "title", "targetDate", "countdownType", "countingMode", "reminders",
                 "recurrenceType", "recurrenceInterval", "recurrenceDaysOfWeek", "smartListVisibility",
-                "isCompleted", "isDeleted", "localCreatedAt", "localUpdatedAt",
+                "isCompleted", "isDeleted", "createdAt", "updatedAt",
             ),
         )
     }
 
     @Test
-    fun clearedValuesUseWireDefaultsAndRoundTripBackToApplicationEmpty() {
-        val task = testTask().copy(
-            subtasks = "",
-            deadline = null,
-            endDeadline = null,
-            recurrenceType = RecurrenceType.NONE,
-            recurrenceAnchorDay = null,
-            completedAt = null,
-            section = null,
-            sourceExternalId = null,
-        )
-        val taskRecord = task.toTaskRecord()
-        val taskJson = Json.parseToJsonElement(syncRecordJson.encodeToString(taskRecord)).jsonObject
-
-        assertEquals(0L, taskJson.getValue("deadline").jsonPrimitive.long)
-        assertEquals(0L, taskJson.getValue("endDeadline").jsonPrimitive.long)
-        assertEquals(0L, taskJson.getValue("recurrenceAnchorDay").jsonPrimitive.long)
-        assertEquals(0L, taskJson.getValue("completedAt").jsonPrimitive.long)
-        assertEquals("", taskJson.getValue("section").jsonPrimitive.content)
-        assertEquals("", taskJson.getValue("sourceExternalId").jsonPrimitive.content)
-        assertEquals("", taskJson.getValue("subtasks").jsonPrimitive.content)
-        assertEquals(task.copy(isSynced = true), taskRecord.toTask())
-
-        val tagJson = Json.parseToJsonElement(
-            syncRecordJson.encodeToString(testTag(color = null).toTagRecord()),
-        ).jsonObject
-        assertEquals("", tagJson.getValue("color").jsonPrimitive.content)
-        assertEquals(null, testTag(color = null).toTagRecord().toTag().color)
-    }
-
-    @Test
-    fun explicitNullAndNativeEmptySubtasksAreAcceptedButMissingOrUnsupportedValuesFail() {
-        val body = Json.parseToJsonElement(syncRecordJson.encodeToString(testTask().toTaskRecord())).jsonObject
-        val withNullSubtasks = buildJsonObject {
-            body.forEach { (key, value) -> put(key, value) }
-            put("id", JsonPrimitive("pb-task"))
-            put("account", JsonPrimitive("account-a"))
-            put("subtasks", JsonNull)
-        }
-        assertEquals("", taskRecordPayloadSchema.project(withNullSubtasks, requireId = true)["subtasks"]?.jsonPrimitive?.content)
-
-        val missingTitle = JsonObject(withNullSubtasks.filterKeys { it != "title" })
-        assertFailsWith<SyncRecordPayloadException> {
-            taskRecordPayloadSchema.project(missingTitle, requireId = true)
-        }
-
-        val nativeEmptySubtasks = buildJsonObject {
-            withNullSubtasks.forEach { (key, value) -> put(key, value) }
-            put("subtasks", JsonArray(emptyList()))
-        }
-        assertEquals("", taskRecordPayloadSchema.project(nativeEmptySubtasks, requireId = true)["subtasks"]?.jsonPrimitive?.content)
-
-        val unsupportedSubtasks = buildJsonObject {
-            withNullSubtasks.forEach { (key, value) -> put(key, value) }
-            put("subtasks", JsonPrimitive("not-an-array"))
-        }
-        assertFailsWith<SyncRecordPayloadException> {
-            taskRecordPayloadSchema.project(unsupportedSubtasks, requireId = true)
-        }
-    }
-
-    @Test
-    fun wrongTypesUnknownEnumsAndMissingIdentityFailBeforeMutation() {
-        val body = Json.parseToJsonElement(syncRecordJson.encodeToString(testTask().toTaskRecord())).jsonObject
-        val withIdentity = buildJsonObject {
-            body.forEach { (key, value) -> put(key, value) }
-            put("id", JsonPrimitive("pb-task"))
-        }
-
-        val wrongTitleType = buildJsonObject {
-            withIdentity.forEach { (key, value) -> put(key, value) }
-            put("title", JsonPrimitive(7))
-        }
-        assertFailsWith<SyncRecordPayloadException> {
-            taskRecordPayloadSchema.project(wrongTitleType, requireId = true)
-        }
-
-        val unknownPriority = buildJsonObject {
-            withIdentity.forEach { (key, value) -> put(key, value) }
-            put("priority", JsonPrimitive("UNKNOWN"))
-        }
-        assertFailsWith<SyncRecordPayloadException> {
-            taskRecordPayloadSchema.project(unknownPriority, requireId = true)
-        }
-
-        val missingIdentity = JsonObject(withIdentity.filterKeys { it != "id" })
-        assertFailsWith<SyncRecordPayloadException> {
-            taskRecordPayloadSchema.project(missingIdentity, requireId = true)
-        }
-    }
-
-    @Test
-    fun serverEnvelopeIsIgnoredWhileApplicationKeysRemainComplete() {
-        val body = Json.parseToJsonElement(syncRecordJson.encodeToString(testCategory().toCategoryRecord())).jsonObject
-        val response = buildJsonObject {
-            body.forEach { (key, value) -> put(key, value) }
-            put("id", JsonPrimitive("pb-category"))
-            put("account", JsonPrimitive("account-a"))
-            put("collectionId", JsonPrimitive("categories"))
-            put("collectionName", JsonPrimitive("categories"))
-            put("created", JsonPrimitive("2026-09-10T00:00:00Z"))
-            put("updated", JsonPrimitive("2026-09-10T00:00:00Z"))
-        }
-        val projected = categoryRecordPayloadSchema.project(response, requireId = true)
-        assertEquals(body.keys - "id", projected.keys)
-        assertFalse("id" in projected)
-        assertTrue("account" !in projected)
-    }
-
-    @Test
-    fun nonzeroNegativeValuesArePreserved() {
-        val task = testTask().copy(
-            deadline = -9L,
-            endDeadline = -8L,
-            recurrenceAnchorDay = -3,
-            completedAt = -2L,
-            section = "section",
-            sourceExternalId = "external",
-        )
+    fun clearedValuesAndTheEpochRoundTripWithoutSentinels() {
+        val task = testTask(deadline = -9, endDeadline = 0).copy(completedAt = null)
         val record = task.toTaskRecord()
-        assertEquals(-9L, record.deadline)
-        assertEquals(-8L, record.endDeadline)
-        assertEquals(-3, record.recurrenceAnchorDay)
-        assertEquals(-2L, record.completedAt)
+        val fields = record.fields(TaskRecord.serializer())
+        assertEquals(JsonPrimitive(-9), fields["deadline"])
+        assertEquals(JsonPrimitive(0), fields["endDeadline"])
+        for (name in listOf("completedAt", "recurrenceAnchorDay", "section", "sourceExternalId", "completionId", "advanceFrom")) {
+            assertEquals(JsonNull, fields.getValue(name))
+        }
         assertEquals(task.copy(isSynced = true), record.toTask())
+        assertEquals(JsonNull, testTag(color = null).toTagRecord().fields(TagRecord.serializer())["color"])
     }
 
-    private fun assertComplete(
-        schema: SyncRecordPayloadSchema,
-        encoded: String,
-        expectedKeys: Set<String>,
-    ) {
-        val encodedObject = Json.parseToJsonElement(encoded).jsonObject
-        val body = JsonObject(encodedObject.filterKeys { it != "id" })
-        assertEquals(expectedKeys, body.keys)
-        assertEquals(expectedKeys, schema.project(body, requireId = false).keys)
-        assertFalse("account" in body)
+    @Test
+    fun wrongTypesUnknownEnumsMalformedArraysAndMissingIdentityFailBeforeMutation() {
+        val task = testTask()
+        val fields = task.toTaskRecord().fields(TaskRecord.serializer())
+        val invalid = listOf(
+            fields - "title", fields - "deadline", fields - "id",
+            fields + ("title" to JsonPrimitive(7)), fields + ("priority" to JsonPrimitive("UNKNOWN")),
+            fields + ("createdAt" to JsonPrimitive("1")), fields + ("isDeleted" to JsonPrimitive("false")),
+            fields + ("subtasks" to JsonNull), fields + ("subtasks" to JsonPrimitive("""[{"text":"missing"}]""")),
+            fields + ("id" to JsonPrimitive("other")), fields + ("pbId" to JsonNull),
+            fields + ("categoryId" to JsonPrimitive("bad/id")),
+        )
+        invalid.forEach { body ->
+            assertFailsWith<FirebaseException> {
+                FirebaseRecord(task.id, "time", 1, "op", "time", body).decode(TaskRecord.serializer())
+            }
+        }
+        assertFailsWith<IllegalArgumentException> { testTaskTag(taskId = "a:b").toTaskTagRecord() }
+    }
+
+    private fun assertComplete(encoded: String, expectedKeys: Set<String>) {
+        assertEquals(expectedKeys, Json.parseToJsonElement(encoded).jsonObject.keys)
     }
 }

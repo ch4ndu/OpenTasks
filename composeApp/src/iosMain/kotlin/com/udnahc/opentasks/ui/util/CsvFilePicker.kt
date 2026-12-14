@@ -72,12 +72,15 @@ private class IosFileImportLauncher(
             return
         }
         val documentTypes = when (type) {
+            ImportFileType.FIREBASE_JSON -> listOf("public.json")
             ImportFileType.CSV -> listOf("public.comma-separated-values-text", "public.plain-text")
             ImportFileType.ICS -> listOf("com.apple.ical.ics", "public.calendar-event", "public.plain-text")
         }
         val picker = UIDocumentPickerViewController(
             documentTypes = documentTypes,
-            inMode = UIDocumentPickerMode.UIDocumentPickerModeImport,
+            // Read client settings in place without importing a copy into the app container.
+            inMode = if (type == ImportFileType.FIREBASE_JSON) UIDocumentPickerMode.UIDocumentPickerModeOpen
+                else UIDocumentPickerMode.UIDocumentPickerModeImport,
         )
         val delegate = IosDocumentImportDelegate(
             expectedType = type,
@@ -127,7 +130,7 @@ private suspend fun readImportedFile(url: NSURL, expectedType: ImportFileType): 
             return FileImportResult.Error(ExternalInputFailure.INVALID_FILE_TYPE)
         }
         val path = url.path ?: return FileImportResult.Error(ExternalInputFailure.UNREADABLE)
-        when (val result = readBoundedFile(path, ExternalInputPolicy.MAX_IMPORT_BYTES)) {
+        when (val result = readBoundedFile(path, expectedType.maxBytes)) {
             BoundedRead.TooLarge -> FileImportResult.Error(ExternalInputFailure.TOO_LARGE)
             BoundedRead.InvalidUtf8 -> FileImportResult.Error(ExternalInputFailure.INVALID_UTF8)
             BoundedRead.Unreadable -> FileImportResult.Error(ExternalInputFailure.UNREADABLE)
@@ -155,7 +158,7 @@ private sealed interface BoundedRead {
 private suspend fun readBoundedFile(path: String, maxBytes: Int): BoundedRead {
     val file = platform.posix.fopen(path, "rb") ?: return BoundedRead.Unreadable
     return try {
-        val contentBytes = ByteArray(maxBytes + 1)
+        val contentBytes = ByteArray(maxBytes)
         val buffer = ByteArray(minOf(maxBytes + 1, 8192))
         var total = 0
         while (total <= maxBytes) {
@@ -174,11 +177,11 @@ private suspend fun readBoundedFile(path: String, maxBytes: Int): BoundedRead {
                 if (platform.posix.ferror(file) != 0) return BoundedRead.Unreadable
                 break
             }
+            if (count > maxBytes - total) return BoundedRead.TooLarge
             buffer.copyInto(contentBytes, destinationOffset = total, endIndex = count)
             total += count
         }
         currentCoroutineContext().ensureActive()
-        if (total > maxBytes) return BoundedRead.TooLarge
         val bytes = contentBytes.copyOf(total)
         if (!ExternalInputPolicy.isStrictUtf8(bytes)) return BoundedRead.InvalidUtf8
         if (bytes.isEmpty()) return BoundedRead.Success("")

@@ -10,7 +10,6 @@ import androidx.room.Upsert
 import androidx.room.Transaction
 import com.udnahc.opentasks.data.model.Tag
 import com.udnahc.opentasks.data.model.TaskTag
-import com.udnahc.opentasks.data.sync.RemoteMergeResult
 import kotlinx.coroutines.flow.Flow
 
 @Dao
@@ -38,7 +37,9 @@ interface TagDao {
     @Query("SELECT * FROM tags WHERE name = :name AND isDeleted = 0 LIMIT 1")
     suspend fun getTagByName(name: String): Tag?
 
-    @Query("SELECT t.* FROM tags t INNER JOIN task_tags tt ON t.id = tt.tagId WHERE tt.taskId = :taskId AND t.isDeleted = 0 AND tt.isDeleted = 0")
+    @Query("""SELECT t.* FROM tags t INNER JOIN task_tags tt ON t.id = tt.tagId
+        INNER JOIN tasks task ON task.id = tt.taskId WHERE tt.taskId = :taskId
+        AND t.isDeleted = 0 AND tt.isDeleted = 0 AND task.isDeleted = 0""")
     fun getTagsForTask(taskId: String): Flow<List<Tag>>
 
     @Insert(onConflict = OnConflictStrategy.IGNORE)
@@ -59,6 +60,7 @@ interface TagDao {
      */
     @Transaction
     suspend fun restoreTaskTagPreservingCreatedAt(taskTag: TaskTag) {
+        require(hasActiveTask(taskTag.taskId) && hasActiveTag(taskTag.tagId))
         val existing = findTaskTagByIdAnyState(taskTag.taskId, taskTag.tagId)
         val createdAt = existing?.createdAt?.takeIf { it != 0L }
             ?: taskTag.createdAt.takeIf { it != 0L }
@@ -98,23 +100,8 @@ interface TagDao {
     @Query("SELECT EXISTS(SELECT 1 FROM tags WHERE id = :tagId AND isDeleted = 0)")
     suspend fun hasActiveTag(tagId: String): Boolean
 
-    @Transaction
-    suspend fun mergeRemoteTaskTagIfNewer(remote: TaskTag): RemoteMergeResult {
-        val local = findTaskTagByIdAnyState(remote.taskId, remote.tagId)
-        if (!hasActiveTask(remote.taskId) || !hasActiveTag(remote.tagId)) {
-            // Retain a winning graph-deletion tombstone so the same pass can upload it.
-            // Never insert or resurrect an active relation whose parent is deleted/missing.
-            if (!remote.isDeleted && local?.isDeleted == true && local.updatedAt > remote.updatedAt) {
-                return RemoteMergeResult.KeptLocal
-            }
-            // A remote deletion can reconcile an existing relation under soft-deleted parents.
-            // Requiring the local row avoids inserting a tombstone with absent physical parents.
-            if (!remote.isDeleted || local == null) return RemoteMergeResult.MissingParent
-        }
-        if (local != null && local.updatedAt >= remote.updatedAt) return RemoteMergeResult.KeptLocal
-        upsertTaskTag(remote)
-        return RemoteMergeResult.Applied
-    }
+    @Query("SELECT * FROM task_tags WHERE tagId = :tagId AND isDeleted = 0")
+    suspend fun activeLinksForTag(tagId: String): List<TaskTag>
 
     @Query("SELECT * FROM task_tags WHERE taskId = :taskId AND tagId = :tagId")
     suspend fun findTaskTagByIdAnyState(
@@ -131,23 +118,6 @@ interface TagDao {
 
     @Query("UPDATE task_tags SET isDeleted = 1, isSynced = 0, updatedAt = :updatedAt WHERE taskId = :taskId AND isDeleted = 0")
     suspend fun tombstoneActiveTaskTagsForTask(taskId: String, updatedAt: Long)
-
-    @Query("SELECT EXISTS(SELECT 1 FROM task_tags WHERE taskId = :taskId AND pbId IS NOT NULL)")
-    suspend fun hasRemoteIdentityTaskTag(taskId: String): Boolean
-
-    @Query("SELECT EXISTS(SELECT 1 FROM task_tags WHERE tagId = :tagId AND pbId IS NOT NULL)")
-    suspend fun hasRemoteIdentityTaskTagForTag(tagId: String): Boolean
-
-    /**
-     * Protect the foreign-key cascade when a local-only tag tombstone still
-     * owns task-tag rows that must be synchronized to an existing remote row.
-     */
-    @Transaction
-    suspend fun deleteTagIfNoRemoteTaskTags(tag: Tag): Boolean {
-        if (hasRemoteIdentityTaskTagForTag(tag.id)) return false
-        deleteTag(tag)
-        return true
-    }
 
     @Query("SELECT * FROM task_tags")
     suspend fun getAllTaskTagsOnce(): List<TaskTag>
@@ -172,16 +142,6 @@ interface TagDao {
         tagId: String
     )
 
-    @Query("UPDATE task_tags SET pbId = :pbId WHERE taskId = :taskId AND tagId = :tagId")
-    suspend fun updateTaskTagPbId(
-        taskId: String,
-        tagId: String,
-        pbId: String
-    )
-
-    @Query("UPDATE task_tags SET pbId = NULL, isSynced = 0")
-    suspend fun resetTaskTagSyncMetadataForServerSeed()
-
     @Query("DELETE FROM task_tags")
     suspend fun deleteAllTaskTags()
 
@@ -193,14 +153,6 @@ interface TagDao {
 
     @Upsert
     suspend fun upsert(tag: Tag)
-
-    @Transaction
-    suspend fun mergeRemoteIfNewer(remote: Tag): RemoteMergeResult {
-        val local = findTagByIdAnyState(remote.id)
-        if (local != null && local.updatedAt >= remote.updatedAt) return RemoteMergeResult.KeptLocal
-        upsert(remote)
-        return RemoteMergeResult.Applied
-    }
 
     @Query("SELECT * FROM tags WHERE isSynced = 0")
     suspend fun getUnsynced(): List<Tag>
@@ -217,15 +169,6 @@ interface TagDao {
 
     @Query("UPDATE tags SET isSynced = 0 WHERE id = :id")
     suspend fun markUnsynced(id: String)
-
-    @Query("UPDATE tags SET pbId = :pbId WHERE id = :id")
-    suspend fun updatePbId(
-        id: String,
-        pbId: String
-    )
-
-    @Query("UPDATE tags SET pbId = NULL, isSynced = 0")
-    suspend fun resetTagSyncMetadataForServerSeed()
 
     @Query("SELECT * FROM tags")
     suspend fun getAllTagsOnce(): List<Tag>

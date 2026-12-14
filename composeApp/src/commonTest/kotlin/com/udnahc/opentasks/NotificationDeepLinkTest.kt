@@ -1,5 +1,6 @@
 package com.udnahc.opentasks
 
+import com.udnahc.opentasks.data.auth.CacheMode
 import com.udnahc.opentasks.data.auth.CacheBinding
 import com.udnahc.opentasks.data.model.COUNTDOWN_ID_PREFIX
 import com.udnahc.opentasks.data.notification.ReminderIdentity
@@ -313,10 +314,11 @@ class NotificationDeepLinkTest {
     )
 
     private fun binding(accountId: String, boundaryEpoch: Long) = CacheBinding(
-        canonicalEndpoint = "https://tasks.example.com",
-        serverInstanceId = "server",
+        canonicalEndpoint = "test-project",
+        serverInstanceId = "test-project",
         accountId = accountId,
-        capabilityVersion = 2,
+        capabilityVersion = 1,
+        mode = CacheMode.FIREBASE,
         boundaryEpoch = boundaryEpoch,
     )
 

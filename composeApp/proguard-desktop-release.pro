@@ -4,6 +4,18 @@
 -dontwarn org.codehaus.janino.**
 -dontwarn org.codehaus.commons.compiler.**
 -dontwarn org.tukaani.xz.**
+-dontwarn org.jline.jansi.AnsiConsole
+
+# The packaged JVM uses JDK TLS, without OkHttp's optional providers or native-image tooling.
+-dontwarn org.bouncycastle.jsse.**
+-dontwarn org.conscrypt.Conscrypt**
+-dontwarn org.openjsse.javax.net.ssl.SSLParameters
+-dontwarn org.openjsse.javax.net.ssl.SSLSocket
+-dontwarn org.openjsse.net.ssl.OpenJSSE
+-dontwarn org.graalvm.nativeimage.hosted.Feature**
+-dontwarn com.oracle.svm.core.annotate.Delete
+-dontwarn com.oracle.svm.core.annotate.Substitute
+-dontwarn com.oracle.svm.core.annotate.TargetClass
 
 # kmlog 2.0.3's PrintLogger still references kotlinx-datetime 0.6.x symbols.
 # The app resolves kotlinx-datetime 0.7.x through the normal runtime classpath.
@@ -20,6 +32,5 @@
     native <methods>;
 }
 
-# Desktop release uses Java ServiceLoader for logging and Ktor serialization providers.
+# Desktop release uses Java ServiceLoader for the logging provider.
 -keep class ch.qos.logback.classic.spi.LogbackServiceProvider { *; }
--keep class io.ktor.serialization.kotlinx.json.KotlinxSerializationJsonExtensionProvider { *; }

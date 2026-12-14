@@ -2,10 +2,13 @@ package com.udnahc.opentasks.ui.util
 
 import androidx.compose.runtime.Composable
 import com.udnahc.opentasks.ExternalInputFailure
+import com.udnahc.opentasks.ExternalInputPolicy
+import com.udnahc.opentasks.data.auth.MAX_FIREBASE_CONFIG_BYTES
 
 enum class ImportFileType(
     val extension: String,
     val mimeTypes: List<String>,
+    val maxBytes: Int = ExternalInputPolicy.MAX_IMPORT_BYTES,
 ) {
     CSV(
         extension = "csv",
@@ -14,6 +17,11 @@ enum class ImportFileType(
     ICS(
         extension = "ics",
         mimeTypes = listOf("text/calendar", "application/ics", "text/plain"),
+    ),
+    FIREBASE_JSON(
+        extension = "json",
+        mimeTypes = listOf("application/json", "text/json", "text/plain"),
+        maxBytes = MAX_FIREBASE_CONFIG_BYTES,
     ),
     ;
 

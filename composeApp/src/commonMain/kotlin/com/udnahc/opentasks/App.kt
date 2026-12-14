@@ -1,5 +1,13 @@
 package com.udnahc.opentasks
 
+import androidx.compose.runtime.derivedStateOf
+import kotlinx.coroutines.flow.first
+import com.udnahc.opentasks.data.auth.syncOwner
+import com.udnahc.opentasks.viewmodel.ConflictReviewViewModel
+import com.udnahc.opentasks.ui.screens.ConflictReviewBanner
+import com.udnahc.opentasks.ui.screens.ConflictReviewSheet
+import com.udnahc.opentasks.ui.screens.LegacyBlockedScreen
+import com.udnahc.opentasks.ui.screens.RecoveryTaskEditor
 import opentasks.composeapp.generated.resources.countdown_new
 import opentasks.composeapp.generated.resources.note_new
 import androidx.compose.animation.AnimatedVisibility
@@ -105,7 +113,6 @@ import com.udnahc.opentasks.navigation.Screen
 import com.udnahc.opentasks.navigation.asQuickAddTask
 import com.udnahc.opentasks.navigation.screenNavSavedStateConfiguration
 import com.udnahc.opentasks.ui.screens.CompleteSeriesDialog
-import com.udnahc.opentasks.ui.screens.AccountSessionEntryMode
 import com.udnahc.opentasks.ui.screens.AccountSessionRoute
 import com.udnahc.opentasks.ui.screens.AccountSessionScreen
 import com.udnahc.opentasks.ui.screens.AccountSessionStatusScreen
@@ -226,6 +233,8 @@ import opentasks.composeapp.generated.resources.open_settings
 import opentasks.composeapp.generated.resources.task_save_failed
 import opentasks.composeapp.generated.resources.task_update_failed
 import opentasks.composeapp.generated.resources.task_not_found
+import opentasks.composeapp.generated.resources.conflict_draft_retained
+import opentasks.composeapp.generated.resources.firebase_too_large
 import opentasks.composeapp.generated.resources.task_mutation_saved_warning
 import opentasks.composeapp.generated.resources.task_delete_failed
 import opentasks.composeapp.generated.resources.task_notification_saved_warning
@@ -301,48 +310,34 @@ fun App(
                 onClearError = authViewModel::clearError,
             )
 
-            AccountSessionRoute.SIGN_IN -> {
-                val reauthenticationState = sessionState as? AccountSessionState.ReauthenticationRequired
-                AccountSessionScreen(
-                    mode = AccountSessionEntryMode.SIGN_IN,
-                    account = reauthenticationState?.account,
-                    endpoint = reauthenticationState?.canonicalEndpoint ?: authViewModel.savedEndpoint.collectAsState().value,
-                    operation = authViewModel.operation.collectAsState().value,
-                    error = authViewModel.error.collectAsState().value,
-                    storageWarning = authViewModel.storageWarning,
-                    reauthenticationReason = reauthenticationState?.reason,
-                    allowLocalOnly = sessionState == AccountSessionState.SignedOut,
-                    onSignIn = authViewModel::login,
-                    onReauthenticate = { _, _ -> },
-                    onUseWithoutSync = authViewModel::startLocalOnly,
-                    onClearError = authViewModel::clearError,
-                )
-
+            AccountSessionRoute.SIGN_IN, AccountSessionRoute.REAUTHENTICATE -> {
+                val repair = sessionState as? AccountSessionState.ReauthenticationRequired
+                key(repair?.binding, repair?.account?.accountId) {
+                    AccountSessionScreen(
+                        reauthentication = repair,
+                        operation = authViewModel.operation.collectAsState().value,
+                        error = authViewModel.error.collectAsState().value,
+                        storageWarning = authViewModel.storageWarning,
+                        loadConfig = authViewModel::loadBackendConfig,
+                        testBackend = authViewModel::testBackend,
+                        onSubmit = if (repair == null) authViewModel::login else authViewModel::reauthenticate,
+                        onUseWithoutSync = authViewModel::startLocalOnly,
+                        onRetry = authViewModel::restoreSession,
+                        onClearError = authViewModel::clearError,
+                    )
+                }
             }
 
-            AccountSessionRoute.REAUTHENTICATE -> {
-                val reauthenticationState = sessionState as AccountSessionState.ReauthenticationRequired
-                AccountSessionScreen(
-                    mode = AccountSessionEntryMode.REAUTHENTICATE,
-                    account = reauthenticationState.account,
-                    endpoint = reauthenticationState.canonicalEndpoint ?: authViewModel.savedEndpoint.collectAsState().value,
-                    operation = authViewModel.operation.collectAsState().value,
-                    error = authViewModel.error.collectAsState().value,
-                    storageWarning = authViewModel.storageWarning,
-                    reauthenticationReason = reauthenticationState.reason,
-                    allowLocalOnly = false,
-                    onSignIn = authViewModel::login,
-                    onReauthenticate = authViewModel::reauthenticate,
-                    onUseWithoutSync = {},
-                    onClearError = authViewModel::clearError,
-                )
-            }
+            AccountSessionRoute.LEGACY_BLOCKED -> LegacyBlockedScreen(
+                state = sessionState as AccountSessionState.LegacyBlocked,
+                operation = authViewModel.operation.collectAsState().value,
+                error = authViewModel.error.collectAsState().value,
+                onReset = authViewModel::resetLegacyCache,
+                onClearError = authViewModel::clearError,
+            )
 
             AccountSessionRoute.TRANSITIONING -> {
-                val transitioningState = sessionState as AccountSessionState.Transitioning
                 AccountTransitionScreen(
-                    transition = transitioningState.transition,
-                    hasPendingTransition = true,
                     operation = authViewModel.operation.collectAsState().value,
                     error = authViewModel.error.collectAsState().value,
                     onRetry = authViewModel::restoreSession,
@@ -418,6 +413,9 @@ private fun ActiveAppContent(
                             } catch (_: Exception) {
                                 log.e { "Initial sync failed for authenticated account" }
                             }
+                            if (accountBoundaryExecutor.captureForegroundBoundary() != boundary) {
+                                return@withForegroundBoundary false
+                            }
                         }
                         try {
                             rebuildReminderQueueAction()
@@ -451,11 +449,14 @@ private fun ActiveAppContent(
                         }
                         if (isRemoteSyncEnabled) {
                             try {
-                                triggerSyncAction.syncNow()
+                                triggerSyncAction.syncNow(maintainReminders = false)
                             } catch (e: CancellationException) {
                                 throw e
                             } catch (_: Exception) {
                                 log.e { "Resume sync failed for authenticated account" }
+                            }
+                            if (accountBoundaryExecutor.captureForegroundBoundary() != boundary) {
+                                return@withForegroundBoundary
                             }
                         }
                         try {
@@ -473,55 +474,65 @@ private fun ActiveAppContent(
         }
         onPauseOrDispose { }
     }
-    fun handleNotificationEvent(event: NotificationDeepLinkEvent) {
-        if (event.eventId.startsWith(COUNTDOWN_ID_PREFIX)) {
-            event.countdownIdIfMatches(binding)?.let { countdownId ->
-                navController.navigate(Screen.CountdownDetail(countdownId))
+    AccountEpochViewModelStoreProvider(binding.boundaryEpoch) {
+        val review = if (isRemoteSyncEnabled) {
+            val owner = remember(binding) { binding.syncOwner() }
+            koinViewModel<ConflictReviewViewModel>(
+                key = "conflict-review/${owner.ownerId}/${owner.epoch}",
+                parameters = { parametersOf(owner) },
+            )
+        } else null
+        suspend fun handleNotificationEvent(event: NotificationDeepLinkEvent) {
+            review?.state?.first { !it.modalBusy }
+            if (event.eventId.startsWith(COUNTDOWN_ID_PREFIX)) {
+                event.countdownIdIfMatches(binding)?.let { countdownId ->
+                    navController.navigate(Screen.CountdownDetail(countdownId))
+                }
+                return
             }
-            return
+            if (!event.matches(binding)) return
+            navController.navigateToTab(Screen.Matrix)
+            taskNotificationEvent = event
         }
-        if (!event.matches(binding)) return
-        navController.navigateToTab(Screen.Matrix)
-        taskNotificationEvent = event
-    }
-    deepLinkNotificationEvent?.let { event ->
-        LaunchedEffect(event) {
-            try {
-                handleNotificationEvent(event)
-            } finally {
-                onNotificationDeepLinkEventConsumed(event)
-            }
-        }
-    }
-    LaunchedEffect(navController) {
-        notificationDeepLinkEvent.collect { event ->
-            if (event != null) {
-                if (event.matches(binding)) handleNotificationEvent(event)
-                clearNotificationDeepLinkEvent(event)
-            }
-        }
-    }
-    var calendarNavigationEvent by remember { mutableStateOf<WidgetNavigationEvent?>(null) }
-    LaunchedEffect(widgetNavigationEvent?.id) {
-        val event = widgetNavigationEvent ?: return@LaunchedEffect
-        if (!event.matches(binding)) return@LaunchedEffect
-        when (event.action) {
-            WidgetNavigationAction.CREATE_TASK -> navController.navigate(Screen.CreateTask())
-            WidgetNavigationAction.VIEW_LIST -> navController.navigateToTab(Screen.TaskList)
-            WidgetNavigationAction.VIEW_TASK -> {
-                event.taskId?.takeIf { it.isNotBlank() }?.let { taskId ->
-                    navController.navigate(Screen.EditTask(taskId))
+        deepLinkNotificationEvent?.let { event ->
+            LaunchedEffect(event) {
+                try {
+                    handleNotificationEvent(event)
+                } finally {
+                    onNotificationDeepLinkEventConsumed(event)
                 }
             }
-            WidgetNavigationAction.VIEW_CALENDAR -> {
-                val date = event.calendarDate?.takeIf { it.isValid } ?: return@LaunchedEffect
-                calendarNavigationEvent = event.copy(calendarDate = date)
-                navController.navigateToTab(Screen.Calendar)
+        }
+        LaunchedEffect(navController) {
+            notificationDeepLinkEvent.collect { event ->
+                if (event != null) {
+                    if (event.matches(binding)) handleNotificationEvent(event)
+                    clearNotificationDeepLinkEvent(event)
+                }
             }
         }
-    }
-    AccountEpochViewModelStoreProvider(binding.boundaryEpoch) {
+        var calendarNavigationEvent by remember { mutableStateOf<WidgetNavigationEvent?>(null) }
+        LaunchedEffect(widgetNavigationEvent?.id) {
+            val event = widgetNavigationEvent ?: return@LaunchedEffect
+            if (!event.matches(binding)) return@LaunchedEffect
+            review?.state?.first { !it.modalBusy }
+            when (event.action) {
+                WidgetNavigationAction.CREATE_TASK -> navController.navigate(Screen.CreateTask())
+                WidgetNavigationAction.VIEW_LIST -> navController.navigateToTab(Screen.TaskList)
+                WidgetNavigationAction.VIEW_TASK -> {
+                    event.taskId?.takeIf { it.isNotBlank() }?.let { taskId ->
+                        navController.navigate(Screen.EditTask(taskId))
+                    }
+                }
+                WidgetNavigationAction.VIEW_CALENDAR -> {
+                    val date = event.calendarDate?.takeIf { it.isValid } ?: return@LaunchedEffect
+                    calendarNavigationEvent = event.copy(calendarDate = date)
+                    navController.navigateToTab(Screen.Calendar)
+                }
+            }
+        }
         MainScreen(
+            review = review,
             navController = navController,
             backStack = backStack,
             calendarTodayDay = currentDate.day,
@@ -628,9 +639,33 @@ internal fun childModalBusyRouteAfterChange(
     return reportingRoute.takeIf { isBusy }
 }
 
+@Composable
+private fun RecoveryEditorHost(
+    review: ConflictReviewViewModel,
+    currentDate: LocalDate,
+    onSaved: (String, Boolean) -> Unit,
+    onExternalLaunchFailure: () -> Unit,
+) {
+    val state by review.state.collectAsState()
+    if (state.recovery != null) {
+        RecoveryTaskEditor(
+            review = review,
+            form = koinViewModel<TaskFormViewModel>(key = "recovery-form"),
+            currentDate = currentDate,
+            onExternalLaunchFailure = onExternalLaunchFailure,
+        )
+    }
+    LaunchedEffect(review, state.savedTaskId) {
+        val id = state.savedTaskId ?: return@LaunchedEffect
+        val warning = state.reminderWarning
+        if (review.consumeSavedTask(id)) onSaved(id, warning)
+    }
+}
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun MainScreen(
+    review: ConflictReviewViewModel?,
     navController: AppNavController,
     backStack: NavBackStack<NavKey>,
     calendarTodayDay: Int?,
@@ -648,14 +683,16 @@ private fun MainScreen(
     val reimagined = isReimagined
     val expandedExperience = reimagined && OpenTasksTheme.windowSizeCategory != WindowSizeCategory.COMPACT
     val syncAction = koinInject<TriggerSyncAction>()
-    val syncOutcome = if (isRemoteSyncEnabled && reimagined) syncAction.outcome.collectAsState().value else SyncOutcome.Idle
+    val syncOutcome = if (isRemoteSyncEnabled) syncAction.outcome.collectAsState().value else SyncOutcome.Idle
     val noteViewModel: NoteViewModel = koinViewModel()
     val matrixViewModel: MatrixViewModel = koinViewModel()
     val taskNotificationViewModel: TaskNotificationViewModel = koinViewModel()
     val appViewModel: AppViewModel = koinViewModel()
     val noteMutationState by noteViewModel.mutationState.collectAsState()
     val accountOperation by authViewModel.operation.collectAsState()
-    val replacementPreview by authViewModel.replacementPreview.collectAsState()
+    val uploadPreview by authViewModel.uploadPreview.collectAsState()
+    val reviewState = review?.state?.collectAsState()
+    val reviewing by remember(reviewState) { derivedStateOf { reviewState?.value?.modalBusy == true } }
     val isRefreshing by appViewModel.isRefreshing.collectAsState()
     val sharedIcsImportConfirmationId by appViewModel.sharedIcsImportConfirmation.collectAsState()
     val isSharedIcsIntakeBusy by appViewModel.isSharedIcsIntakeBusy.collectAsState()
@@ -757,6 +794,11 @@ private fun MainScreen(
     val taskFormBackHandlerRegistry = remember { TaskFormBackHandlerRegistry() }
     val noteWorkspaceBackHandlerRegistry = remember { TaskFormBackHandlerRegistry() }
     val snackbarHostState = remember { SnackbarHostState() }
+    LaunchedEffect(syncOutcome) {
+        if (syncOutcome == SyncOutcome.TooLarge) {
+            snackbarHostState.showSnackbar(getString(Res.string.firebase_too_large))
+        }
+    }
     val taskMutationSavedWarning = stringResource(Res.string.task_mutation_saved_warning)
     val taskUpdateFailed = stringResource(Res.string.task_update_failed)
     val notificationSavedWarning = stringResource(Res.string.task_notification_saved_warning)
@@ -984,7 +1026,7 @@ private fun MainScreen(
         pendingTaskCreation != null ||
         taskNotificationEvent != null ||
         accountOperation != null ||
-        replacementPreview != null ||
+        uploadPreview != null || reviewing ||
         pendingGlobalPostSaveReminderCheck != null ||
         isSharedIcsIntakeBusy ||
         childModalBusyRoute == currentScreen
@@ -1112,6 +1154,7 @@ private fun MainScreen(
             .background(MaterialTheme.colorScheme.background),
     ) {
         fun handleBack() {
+            if (reviewing) return
             noteWorkspaceBackHandlerRegistry.handle {
                 taskFormBackHandlerRegistry.handle { popBackStackWithWorkspaceReturn() }
             }
@@ -1298,20 +1341,24 @@ private fun MainScreen(
                         onImportIcs = { showImportIcs = true },
                         onImportCsv = { showImportCsv = true },
                         currentAccount = currentAccount,
-                        currentEndpoint = binding.canonicalEndpoint.takeIf { isRemoteSyncEnabled },
+                        binding = binding,
+                        storageWarning = authViewModel.storageWarning,
+                        loadConfig = authViewModel::loadBackendConfig,
+                        testBackend = authViewModel::testBackend,
+                        conflictReview = review,
                         isLocalOnly = !isRemoteSyncEnabled,
                         accountOperation = accountOperation,
                         accountError = authViewModel.error.collectAsState().value,
                         onSwitchAccount = { email, password ->
-                            authViewModel.switchAccount(email, password)
+                            authViewModel.switchAccount(binding, email, password)
                         },
                         onClearAccountError = authViewModel::clearError,
                         onLogout = authViewModel::logout,
                         onClearLocalData = authViewModel::clearLocalData,
-                        replacementPreview = replacementPreview,
-                        onPrepareReplacement = authViewModel::prepareLocalServerReplacement,
-                        onConfirmReplacement = authViewModel::confirmLocalServerReplacement,
-                        onCancelReplacementPreparation = authViewModel::cancelLocalServerReplacementPreparation,
+                        uploadPreview = uploadPreview,
+                        onPrepareLocalUpload = authViewModel::prepareLocalUpload,
+                        onConfirmLocalUpload = authViewModel::confirmLocalUpload,
+                        onCancelLocalUpload = authViewModel::cancelLocalUpload,
                         onModalBusyChanged = { isBusy ->
                             onChildModalBusyChanged(Screen.Settings, isBusy)
                         },
@@ -1461,6 +1508,15 @@ private fun MainScreen(
                                     }
                                 }
 
+                                is TaskFormSaveEvent.ReviewRequired -> review?.openTask(saveEvent.taskId)
+
+                                TaskFormSaveEvent.DraftRetained -> {
+                                    if (taskFormViewModel.pendingImages.value.isEmpty()) popBackStackWithWorkspaceReturn()
+                                    snackbarScope.launch {
+                                        snackbarHostState.showSnackbar(getString(Res.string.conflict_draft_retained))
+                                    }
+                                }
+
                                 TaskFormSaveEvent.Missing -> {
                                     snackbarScope.launch {
                                         snackbarHostState.showSnackbar(taskNotFound)
@@ -1559,6 +1615,15 @@ private fun MainScreen(
                                 is TaskFormSaveEvent.StaleOccurrence -> {
                                     snackbarScope.launch {
                                         snackbarHostState.showSnackbar(getString(Res.string.task_save_failed))
+                                    }
+                                }
+
+                                is TaskFormSaveEvent.ReviewRequired -> review?.openTask(saveEvent.taskId)
+
+                                TaskFormSaveEvent.DraftRetained -> {
+                                    if (taskFormViewModel.pendingImages.value.isEmpty()) popBackStackWithWorkspaceReturn()
+                                    snackbarScope.launch {
+                                        snackbarHostState.showSnackbar(getString(Res.string.conflict_draft_retained))
                                     }
                                 }
 
@@ -1857,6 +1922,19 @@ private fun MainScreen(
                 onTabSelected = ::selectWorkspaceTab,
             )
         }
+        if (review != null && showBottomNav && !isSharedIntakeUiBusy) {
+            val dims = OpenTasksTheme.dimens
+            ConflictReviewBanner(
+                review,
+                Modifier.align(Alignment.BottomCenter).navigationBarsPadding().padding(
+                    start = dims.paddingLarge + if (useRail) dims.reimaginedRailWidth else 0.dp,
+                    end = dims.paddingLarge,
+                    bottom = (if (useRail) dims.paddingLarge else dims.fabBottomPadding) +
+                        (if (reimagined) 0.dp else dims.fabAreaBottom) +
+                        (if (showSyncFailure) dims.minimumInteractiveTargetSize else 0.dp),
+                ),
+            )
+        }
         if (showSyncFailure) {
             com.udnahc.opentasks.ui.screens.ReimaginedSyncFailure(
                 onRetry = onPullToRefresh,
@@ -1908,6 +1986,19 @@ private fun MainScreen(
                 },
             )
         }
+    }
+
+    if (review != null) {
+        ConflictReviewSheet(review)
+        RecoveryEditorHost(
+            review = review,
+            currentDate = currentDate,
+            onSaved = { id, warning ->
+                requestPostSaveReminderCheck(id)
+                if (warning) snackbarScope.launch { snackbarHostState.showSnackbar(taskMutationSavedWarning) }
+            },
+            onExternalLaunchFailure = { snackbarScope.launch { snackbarHostState.showSnackbar(externalLaunchFailed) } },
+        )
     }
 
     pendingTaskCreation?.let { creation ->

@@ -3,6 +3,7 @@ package com.udnahc.opentasks.data.sync
 import com.udnahc.opentasks.data.auth.AccountBoundary
 import com.udnahc.opentasks.data.auth.AccountBoundaryRejectedException
 import com.udnahc.opentasks.data.auth.CacheMode
+import com.udnahc.opentasks.data.auth.isRemote
 import kotlin.coroutines.cancellation.CancellationException
 
 suspend fun runScheduledSyncMaintenance(
@@ -15,7 +16,8 @@ suspend fun runScheduledSyncMaintenance(
     maintenanceSteps: List<suspend (AccountBoundary) -> Unit>,
 ) {
     var syncFailure: Exception? = null
-    if (capturedBoundary.mode == CacheMode.POCKETBASE) {
+    if (capturedBoundary.mode == CacheMode.POCKETBASE) throw AccountBoundaryRejectedException()
+    if (capturedBoundary.mode.isRemote) {
         try {
             withRevalidatedBoundary(capturedBoundary) { boundary ->
                 syncNetwork(boundary)

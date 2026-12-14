@@ -10,7 +10,7 @@ The current implemented feature is task image attachments:
 - `kind = "image"`
 - Multiple ordered images per task.
 - Local-first storage with thumbnails.
-- Background PocketBase upload/download.
+- Private Firebase Storage or PocketBase image uploads and downloads. Keep each immutable version private and verify the attachment tombstone and object generation before cleanup.
 
 Notes, countdowns, and other owners do not currently have attachment UI or domain actions.
 
@@ -24,7 +24,7 @@ If image save fails after a new task is created, the task remains saved and fail
 
 ## Technical Design
 
-The local model is `Attachment` in the `attachments` Room table. Important fields include owner identity, local image path, thumbnail path, remote file name, MIME type, dimensions, sort order, sync state, PocketBase id, and soft-delete flags.
+The local model is `Attachment` in the `attachments` Room table. Important fields include owner identity, local image path, thumbnail path, remote file name, MIME type, dimensions, sort order, sync state and soft-delete flags.
 
 Domain actions currently include `AddTaskImageAction` and `RemoveTaskImageAction`. Read use cases include `ObserveTaskImagesUseCase` for editor images and `ObserveTaskImageSummariesUseCase` for task row affordances.
 
@@ -42,25 +42,9 @@ Each allocated image/thumbnail pair is recorded in the account-owned `attachment
 
 ## Sync Behavior
 
-Attachment sync uses `AttachmentSyncAdapter` and the PocketBase `attachments` collection. Push uses the structured owner-scoped multipart gateway. Pull obtains a short-lived PocketBase file token, downloads the protected file, and stores a local optimized copy plus thumbnail. Confirmed token rejection refreshes and retries once.
+Firebase stores task image metadata in Firestore and private, versioned Cloud Storage objects at `users/{uid}/attachments/{attachmentId}/{version}`. PocketBase uses attachment records and protected `ot_images` files through the authenticated sync route. Both providers validate the media type and enforce the 5 MiB limit. The client generates thumbnails and keeps local paths on the device.
 
-Attachment uploads are gated on parent task sync. A task attachment is not uploaded until its task has a PocketBase id.
-
-Sync states:
-
-- `LOCAL_ONLY`: local file exists and needs upload.
-- `SYNCED`: metadata and file are synced.
-- `NEEDS_DOWNLOAD`: remote record exists but local file needs download.
-- `FAILED`: retryable sync or download failure.
-- `BLOCKED`: non-retryable policy or decode failure.
-
-Normal deletes are tombstones. Deleting an image marks the attachment deleted; the shared cleanup owner retains both paths until both files are proven absent, then conditionally clears the unchanged tombstone paths. Sync clears or updates the remote file record rather than treating normal app deletion as a hard server delete. The sole remote hard-delete exception is a confirmed local-authoritative account replacement: the owner-scoped executor deletes the destination attachment record/file, preserves the local attachment bytes, then uploads them during exact reseeding.
-
-## PocketBase
-
-PocketBase requires the `attachments` collection created by `pocketbase/pb_migrations/008_create_attachments.js`. The collection contains owner fields, metadata fields, local timestamps, and a single `file` field with a 5 MB max size and image MIME type allowlist.
-
-Migration `011` adds the required account owner relation and protects the file field. Migration `012` permits hard deletion by the authenticated stored owner for the replacement protocol while keeping anonymous and cross-owner requests hidden. Collection rules and the client gateway restrict metadata and file access to the active owner; cross-account raw responses are rejected before local persistence.
+Upload retries check existing bytes and metadata. Downloads must still match the attachment when installed. A failed transfer stays retryable. A missing image cannot delete a task. The sync service records a deletion before attempting remote cleanup. Keep image files while a recovery draft references them.
 
 ## Related Docs
 

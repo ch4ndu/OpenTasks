@@ -249,6 +249,7 @@ class TaskListViewModel(
 
     fun toggleStar(task: Task) {
         if (loadState.value != TaskListLoadState.READY) return
+        val starred = !task.isStarred
         mutationLauncher.launch(
             onBoundaryRejected = {
                 taskMutationFailureEvents.publish(TaskMutationFailureReason.BOUNDARY_CHANGED)
@@ -257,11 +258,11 @@ class TaskListViewModel(
                 taskMutationFailureEvents.publish(TaskMutationFailureReason.OPERATION_FAILED)
             },
         ) {
-            when (toggleTaskStarredAction(task.id)) {
-                is TaskWriteResult.Updated -> Unit
+            when (toggleTaskStarredAction(task.id, starred = starred)) {
+                is TaskWriteResult.Updated, TaskWriteResult.NoOp -> Unit
                 is TaskWriteResult.CompletionChoiceRequired,
+                TaskWriteResult.DraftRetained,
                 TaskWriteResult.Missing,
-                TaskWriteResult.NoOp,
                 TaskWriteResult.StaleOccurrence,
                 -> taskMutationFailureEvents.publish(TaskMutationFailureReason.OPERATION_FAILED)
             }
@@ -318,10 +319,10 @@ class TaskListViewModel(
                 },
             ) {
                 when (updateTaskStatusAction(task.id, targetStatus).value) {
-                    is TaskWriteResult.Updated -> Unit
+                    is TaskWriteResult.Updated, TaskWriteResult.NoOp -> Unit
                     is TaskWriteResult.CompletionChoiceRequired,
+                    TaskWriteResult.DraftRetained,
                     TaskWriteResult.Missing,
-                    TaskWriteResult.NoOp,
                     TaskWriteResult.StaleOccurrence,
                     -> taskMutationFailureEvents.publish(TaskMutationFailureReason.OPERATION_FAILED)
                 }

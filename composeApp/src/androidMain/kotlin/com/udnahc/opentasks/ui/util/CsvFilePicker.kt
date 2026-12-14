@@ -158,7 +158,7 @@ private suspend fun readImportedFile(
     if (!expectedType.accepts(fileName)) {
         return FileImportResult.Error(ExternalInputFailure.INVALID_FILE_TYPE)
     }
-    if (size?.let { it > ExternalInputPolicy.MAX_IMPORT_BYTES } == true) {
+    if (size?.let { it > expectedType.maxBytes } == true) {
         return FileImportResult.Error(ExternalInputFailure.TOO_LARGE)
     }
 
@@ -169,7 +169,7 @@ private suspend fun readImportedFile(
     } ?: return FileImportResult.Error(ExternalInputFailure.UNREADABLE)
 
     return try {
-        when (val result = readBoundedUtf8(input, ExternalInputPolicy.MAX_IMPORT_BYTES)) {
+        when (val result = readBoundedUtf8(input, expectedType.maxBytes)) {
             is BoundedText.Success -> FileImportResult.Selected(
                 ImportedFile(name = fileName, content = result.content),
             )
@@ -202,11 +202,11 @@ private suspend fun readBoundedUtf8(input: InputStream, maxBytes: Int): BoundedT
         val count = input.read(buffer, 0, requested)
         if (count < 0) break
         if (count == 0) continue
+        if (count > maxBytes - bytes.size()) return BoundedText.TooLarge
         bytes.write(buffer, 0, count)
     }
     currentCoroutineContext().ensureActive()
     val contentBytes = bytes.toByteArray()
-    if (contentBytes.size > maxBytes) return BoundedText.TooLarge
     if (!ExternalInputPolicy.isStrictUtf8(contentBytes)) return BoundedText.InvalidUtf8
     return try {
         val content = Charsets.UTF_8.newDecoder()

@@ -112,7 +112,7 @@ class SettingsAndActionsTest {
         val task = testTask(id = "task-1", isStarred = false, section = "Old")
         val repository = FakeTaskRepository(listOf(task))
 
-        ToggleTaskStarredAction(repository)(task.id)
+        ToggleTaskStarredAction(repository)(task.id, starred = !task.isStarred)
         assertEquals(true, repository.updated.last().isStarred)
 
     }

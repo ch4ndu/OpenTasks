@@ -1,39 +1,27 @@
 package com.udnahc.opentasks.data.sync.records
 
+import com.udnahc.opentasks.data.model.AppConstants
 import com.udnahc.opentasks.data.model.Category
-import io.github.agrevster.pocketbaseKotlin.models.utils.BaseModel
-import kotlinx.serialization.SerialName
+import com.udnahc.opentasks.data.sync.SyncRecord
 import kotlinx.serialization.Serializable
 
 @Serializable
-class CategoryRecord(
-    val localId: String = "",
-    val name: String = "",
-    val icon: String = "inbox",
-    val sortOrder: Int = 0,
-    val isDeleted: Boolean = false,
-    @SerialName("localCreatedAt") val createdAtUtc: Long = 0L,
-    @SerialName("localUpdatedAt") val updatedAtUtc: Long = 0L,
-) : BaseModel()
+internal data class CategoryRecord(
+    override val id: String,
+    val name: String,
+    val icon: String,
+    val sortOrder: Int,
+    override val isDeleted: Boolean,
+    val createdAt: Long,
+    override val updatedAt: Long,
+) : SyncRecord {
+    init {
+        require(id != AppConstants.DEFAULT_INBOX_ID || !isDeleted)
+    }
+}
 
-fun Category.toCategoryRecord(): CategoryRecord = CategoryRecord(
-    localId = id,
-    name = name,
-    icon = icon,
-    sortOrder = sortOrder,
-    isDeleted = isDeleted,
-    createdAtUtc = createdAt,
-    updatedAtUtc = updatedAt,
-)
+internal fun Category.toCategoryRecord() = CategoryRecord(id, name, icon, sortOrder, isDeleted, createdAt, updatedAt)
 
-fun CategoryRecord.toCategory(): Category = Category(
-    id = localId,
-    pbId = id,
-    name = name,
-    icon = icon,
-    sortOrder = sortOrder,
-    isDeleted = isDeleted,
-    isSynced = true,
-    createdAt = createdAtUtc,
-    updatedAt = updatedAtUtc,
+internal fun CategoryRecord.toCategory() = Category(
+    id, name, icon, sortOrder, isDeleted = isDeleted, isSynced = true, createdAt = createdAt, updatedAt = updatedAt,
 )

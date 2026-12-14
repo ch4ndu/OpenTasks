@@ -22,8 +22,7 @@ import com.udnahc.opentasks.data.auth.WidgetFakeAccountStateStore
 import com.udnahc.opentasks.data.auth.MutexAccountMutationGate
 import com.udnahc.opentasks.data.auth.CacheMode
 import com.udnahc.opentasks.data.notification.NotificationScheduler
-import com.udnahc.opentasks.data.sync.PocketBaseClientProvider
-import com.udnahc.opentasks.data.sync.SyncService
+import com.udnahc.opentasks.data.sync.testSyncService
 import com.udnahc.opentasks.domain.action.settings.TriggerSyncAction
 import com.udnahc.opentasks.domain.action.tag.AddTagAction
 import com.udnahc.opentasks.domain.action.task.ImportCalendarEventsAction
@@ -353,12 +352,12 @@ class AppViewModelTest : MainDispatcherRule() {
     private fun authenticatedState(): AccountSessionState = AccountSessionState.Authenticated(
         account = AuthenticatedAccount("shared-ics-account"),
         binding = CacheBinding(
-            canonicalEndpoint = "https://tasks.example.test",
-            serverInstanceId = "shared-ics-server",
+            canonicalEndpoint = "test-project",
+            serverInstanceId = "test-project",
             accountId = "shared-ics-account",
             capabilityVersion = 1,
             boundaryEpoch = 1L,
-            mode = CacheMode.POCKETBASE,
+            mode = CacheMode.FIREBASE,
         ),
         freshness = AccountSessionFreshness.ONLINE,
     )
@@ -399,10 +398,8 @@ class AppViewModelTest : MainDispatcherRule() {
     }
 
     private fun triggerSyncAction(): TriggerSyncAction {
-        val provider = PocketBaseClientProvider()
         return TriggerSyncAction(
-            provider,
-            SyncService(provider, emptyList(), accountMutationGate = MutexAccountMutationGate()),
+            testSyncService({ null }),
         )
     }
 

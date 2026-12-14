@@ -10,6 +10,7 @@ import androidx.activity.enableEdgeToEdge
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.darkColorScheme
 import androidx.lifecycle.lifecycleScope
+import com.udnahc.opentasks.data.auth.AccountBoundary
 import com.udnahc.opentasks.data.auth.WidgetAccountGate
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -48,19 +49,20 @@ class WidgetSettingsActivity : ComponentActivity(), KoinComponent {
         }
 
         lifecycleScope.launch(Dispatchers.IO) {
-            val initialPrefs = widgetAccountGate.withActiveCacheBoundary {
-                WidgetPreferences.load(this@WidgetSettingsActivity, appWidgetId)
+            val initial = widgetAccountGate.withActiveCacheBoundary { boundary ->
+                boundary to WidgetPreferences.load(this@WidgetSettingsActivity, appWidgetId)
             }
             withContext(Dispatchers.Main) {
-                if (initialPrefs == null) {
+                if (initial == null) {
                     finish()
                     return@withContext
                 }
+                val (openingBoundary, initialPrefs) = initial
                 setContent {
                     MaterialTheme(colorScheme = darkColorScheme()) {
                         WidgetSettingsContent(
                             initialPreferences = initialPrefs,
-                            onSave = { prefs -> saveAndFinish(prefs, appWidgetId) },
+                            onSave = { prefs -> saveAndFinish(prefs, appWidgetId, openingBoundary) },
                             onCancel = { finish() },
                         )
                     }
@@ -69,9 +71,10 @@ class WidgetSettingsActivity : ComponentActivity(), KoinComponent {
         }
     }
 
-    private fun saveAndFinish(prefs: WidgetPreferences, appWidgetId: Int) {
+    private fun saveAndFinish(prefs: WidgetPreferences, appWidgetId: Int, expected: AccountBoundary) {
         lifecycleScope.launch(Dispatchers.IO) {
-            val saved = widgetAccountGate.withActiveCacheBoundary { boundary ->
+            val saved = widgetAccountGate.withActiveCacheBoundary(expected.accountId, expected.boundaryEpoch) { boundary ->
+                if (boundary != expected) return@withActiveCacheBoundary null
                 WidgetPreferences.save(this@WidgetSettingsActivity, prefs)
                 TaskWidget.refreshWidgetWithinBoundary(this@WidgetSettingsActivity, appWidgetId, boundary)
             }

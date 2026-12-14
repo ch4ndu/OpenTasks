@@ -1,80 +1,6 @@
 import org.jetbrains.compose.desktop.application.dsl.TargetFormat
 import org.jetbrains.kotlin.gradle.dsl.JvmTarget
-import org.gradle.api.DefaultTask
-import org.gradle.api.file.DirectoryProperty
-import org.gradle.api.file.RegularFileProperty
-import org.gradle.api.provider.Property
 import org.gradle.api.tasks.JavaExec
-import org.gradle.api.tasks.Input
-import org.gradle.api.tasks.InputFile
-import org.gradle.api.tasks.Optional
-import org.gradle.api.tasks.OutputDirectory
-import org.gradle.api.tasks.PathSensitive
-import org.gradle.api.tasks.PathSensitivity
-import org.gradle.api.tasks.TaskAction
-import java.util.Properties
-
-abstract class GenerateLocalSyncDefaultsTask : DefaultTask() {
-    @get:Optional
-    @get:InputFile
-    @get:PathSensitive(PathSensitivity.NONE)
-    abstract val localProperties: RegularFileProperty
-
-    @get:OutputDirectory
-    abstract val outputDir: DirectoryProperty
-
-    @get:Input
-    abstract val pocketBaseUrl: Property<String>
-
-    @TaskAction
-    fun generate() {
-        val props = Properties()
-        localProperties.asFile.orNull?.inputStream()?.use(props::load)
-        val url = props.getProperty("opentasks.pocketbase.url")
-            ?: pocketBaseUrl.get()
-        val packageDir = outputDir.file("com/udnahc/opentasks").get().asFile
-        packageDir.mkdirs()
-        packageDir.resolve("LocalSyncDefaults.kt").writeText(
-            """
-            package com.udnahc.opentasks
-
-            object LocalSyncDefaults {
-                const val POCKETBASE_URL: String = ${url.kotlinLiteral()}
-            }
-            """.trimIndent()
-        )
-    }
-
-    private fun String.kotlinLiteral(): String =
-        buildString {
-            append('"')
-            this@kotlinLiteral.forEach { char ->
-                when (char) {
-                    '\\' -> append("\\\\")
-                    '"' -> append("\\\"")
-                    '$' -> append("\\\$")
-                    '\n' -> append("\\n")
-                    '\r' -> append("\\r")
-                    '\t' -> append("\\t")
-                    else -> append(char)
-                }
-            }
-            append('"')
-        }
-}
-
-val generateLocalSyncDefaults by tasks.registering(GenerateLocalSyncDefaultsTask::class) {
-    val localPropertiesFile = rootProject.layout.projectDirectory.file("local.properties")
-    if (localPropertiesFile.asFile.isFile) {
-        localProperties.set(localPropertiesFile)
-    }
-    pocketBaseUrl.set(
-        providers.gradleProperty("opentasks.pocketbase.url")
-            .orElse(providers.environmentVariable("OPENTASKS_POCKETBASE_URL"))
-            .orElse("")
-    )
-    outputDir.set(layout.buildDirectory.dir("generated/source/localSyncDefaults/commonMain/kotlin"))
-}
 
 plugins {
     alias(libs.plugins.kotlinMultiplatform)
@@ -117,15 +43,13 @@ kotlin {
     jvm()
     
     sourceSets {
-        commonMain {
-            kotlin.srcDir(generateLocalSyncDefaults)
-        }
         androidMain.dependencies {
             implementation(libs.compose.uiToolingPreview)
             implementation(libs.androidx.activity.compose)
             implementation(libs.androidx.core.ktx)
             implementation(libs.androidx.exifinterface)
             implementation(libs.koin.android)
+            implementation(libs.ktor.client.okhttp)
         }
         commonMain.dependencies {
             implementation(libs.compose.runtime)
@@ -141,6 +65,7 @@ kotlin {
             implementation(libs.jetbrains.navigation3.ui)
             implementation(libs.jetbrains.lifecycle.viewmodel.navigation3)
             implementation(libs.kotlinx.serialization.core)
+            implementation(libs.kotlinx.serialization.json)
             implementation(libs.jetbrains.material3.adaptive.navigation3)
             api(libs.kmlog)
 
@@ -163,12 +88,10 @@ kotlin {
             // Pick up parser fixes beyond the version bundled by RichEditor.
             implementation(libs.markdown)
 
-            // PocketBase
-            implementation(libs.pocketbase)
-            // Keep SDK runtime clients and the test mock engine on the same Ktor version.
+            // Keep sync clients and the test mock engine on the same Ktor version.
             implementation(project.dependencies.platform(libs.ktor.bom))
+            implementation(libs.ktor.client.core)
 
-            // SLF4J API (required by Ktor / PocketBase SDK)
             implementation(libs.slf4j.api)
         }
         commonTest.dependencies {
@@ -177,7 +100,11 @@ kotlin {
             implementation(libs.turbine)
             implementation(libs.ktor.client.mock)
         }
+        iosMain.dependencies {
+            implementation(libs.ktor.client.darwin)
+        }
         jvmMain.dependencies {
+            implementation(libs.ktor.client.okhttp)
             implementation(compose.desktop.currentOs)
             implementation(libs.kotlinx.coroutinesSwing)
             implementation(libs.logback.classic)

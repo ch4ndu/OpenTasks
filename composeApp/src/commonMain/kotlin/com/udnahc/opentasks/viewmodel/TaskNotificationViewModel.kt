@@ -80,6 +80,7 @@ fun taskNotificationSheetDecision(
         close = true,
         feedback = TaskNotificationSheetFeedback.STALE,
     )
+    TaskWriteResult.DraftRetained,
     is TaskWriteResult.CompletionChoiceRequired -> TaskNotificationSheetDecision(close = false)
 }
 

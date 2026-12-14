@@ -285,3 +285,40 @@ val MIGRATION_16_17 = object : Migration(16, 17) {
         connection.execSQL("ALTER TABLE notes ADD COLUMN linkedNoteIds TEXT NOT NULL DEFAULT '[]'")
     }
 }
+
+// Legacy rows have no verified Firebase owner. Only new, explicitly scoped writes populate these tables.
+val MIGRATION_17_18 = object : Migration(17, 18) {
+    override fun migrate(connection: SQLiteConnection) {
+        connection.execSQL("""
+            CREATE TABLE record_sync_state (
+                owner TEXT NOT NULL, collection TEXT NOT NULL, id TEXT NOT NULL,
+                acknowledgedRevision INTEGER NOT NULL, acknowledgedSnapshot TEXT,
+                generation INTEGER NOT NULL, original TEXT, pendingOperationId TEXT, pendingRevision INTEGER,
+                uncertainOperationId TEXT, uncertainRevision INTEGER, uncertainGeneration INTEGER,
+                uploadVersion TEXT, downloadVersion TEXT, cleanupVersions TEXT NOT NULL,
+                PRIMARY KEY(owner, collection, id)
+            )
+        """.trimIndent())
+        connection.execSQL("""
+            CREATE TABLE sync_checkpoints (
+                owner TEXT NOT NULL, collection TEXT NOT NULL, changedAt TEXT NOT NULL,
+                PRIMARY KEY(owner, collection)
+            )
+        """.trimIndent())
+        connection.execSQL("""
+            CREATE TABLE sync_conflicts (
+                owner TEXT NOT NULL, taskId TEXT NOT NULL, generation INTEGER NOT NULL, snapshot TEXT NOT NULL,
+                PRIMARY KEY(owner, taskId, generation)
+            )
+        """.trimIndent())
+        connection.execSQL("""
+            CREATE TABLE sync_conflict_files (
+                owner TEXT NOT NULL, taskId TEXT NOT NULL, generation INTEGER NOT NULL, path TEXT NOT NULL,
+                PRIMARY KEY(owner, taskId, generation, path),
+                FOREIGN KEY(owner, taskId, generation) REFERENCES sync_conflicts(owner, taskId, generation)
+                    ON UPDATE NO ACTION ON DELETE CASCADE
+            )
+        """.trimIndent())
+        connection.execSQL("CREATE INDEX index_sync_conflict_files_path ON sync_conflict_files(path)")
+    }
+}

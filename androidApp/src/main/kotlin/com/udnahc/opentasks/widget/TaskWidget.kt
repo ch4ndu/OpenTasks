@@ -186,10 +186,7 @@ class TaskWidget : GlanceAppWidget() {
                 } else {
                     try {
                         val provider = WidgetDataProvider()
-                        provider.withActiveCacheBoundary { boundary ->
-                            if (!WidgetBoundaryMarker.matches(marker, boundary)) {
-                                return@withActiveCacheBoundary WidgetData.Loading
-                            }
+                        provider.withActiveCacheBoundary(marker) { boundary ->
                             val prefs = WidgetPreferences.load(context, appWidgetId)
                             val tasks = provider.getWidgetTasksWithinBoundary(
                                 prefs,

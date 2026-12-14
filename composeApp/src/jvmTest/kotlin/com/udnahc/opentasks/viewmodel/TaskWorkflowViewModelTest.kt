@@ -54,6 +54,7 @@ class TaskWorkflowViewModelTest : MainDispatcherRule() {
                 awaitMatching { task.id in it }
                 awaitMatching { it.isEmpty() }
                 assertEquals(TaskStatus.DONE, stored.tasks.single().status)
+                assertEquals(1, stored.updated.size)
                 assertEquals(1, history.size)
                 cancelAndIgnoreRemainingEvents()
             }

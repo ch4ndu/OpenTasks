@@ -47,6 +47,7 @@ internal fun notificationEffectPlan(
         refreshWidgets = false,
         retryReminderMaintenance = false,
     )
+    TaskWriteResult.DraftRetained,
     is TaskWriteResult.CompletionChoiceRequired -> null
 }
 

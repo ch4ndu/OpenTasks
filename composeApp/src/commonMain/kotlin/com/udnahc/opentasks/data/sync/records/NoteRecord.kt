@@ -1,50 +1,33 @@
 package com.udnahc.opentasks.data.sync.records
 
 import com.udnahc.opentasks.data.model.Note
-import io.github.agrevster.pocketbaseKotlin.models.utils.BaseModel
-import kotlinx.serialization.SerialName
+import com.udnahc.opentasks.data.sync.NoteIdListSerializer
+import com.udnahc.opentasks.data.sync.SyncRecord
 import kotlinx.serialization.Serializable
 
 @Serializable
-class NoteRecord(
-    val localId: String = "",
-    val title: String = "",
-    val content: String = "",
-    val isPinned: Boolean = false,
-    val isArchived: Boolean = false,
-    @Serializable(with = com.udnahc.opentasks.data.sync.NoteIdListSerializer::class)
-    val tagIds: List<String> = emptyList(),
-    @Serializable(with = com.udnahc.opentasks.data.sync.NoteIdListSerializer::class)
-    val linkedNoteIds: List<String> = emptyList(),
-    val isDeleted: Boolean = false,
-    @SerialName("localCreatedAt") val createdAtUtc: Long = 0L,
-    @SerialName("localUpdatedAt") val updatedAtUtc: Long = 0L,
-) : BaseModel()
+internal data class NoteRecord(
+    override val id: String,
+    val title: String,
+    val content: String,
+    val isPinned: Boolean,
+    val isArchived: Boolean,
+    @Serializable(with = NoteIdListSerializer::class) val tagIds: List<String>,
+    @Serializable(with = NoteIdListSerializer::class) val linkedNoteIds: List<String>,
+    override val isDeleted: Boolean,
+    val createdAt: Long,
+    override val updatedAt: Long,
+) : SyncRecord {
+    init {
+        require(id !in linkedNoteIds)
+    }
+}
 
-fun Note.toNoteRecord(): NoteRecord = NoteRecord(
-    localId = id,
-    title = title,
-    content = content,
-    isPinned = isPinned,
-    isArchived = isArchived,
-    tagIds = tagIds,
-    linkedNoteIds = linkedNoteIds,
-    isDeleted = isDeleted,
-    createdAtUtc = createdAt,
-    updatedAtUtc = updatedAt,
+internal fun Note.toNoteRecord() = NoteRecord(
+    id, title, content, isPinned, isArchived, tagIds, linkedNoteIds, isDeleted, createdAt, updatedAt,
 )
 
-fun NoteRecord.toNote(): Note = Note(
-    id = localId,
-    pbId = id,
-    title = title,
-    content = content,
-    isPinned = isPinned,
-    isArchived = isArchived,
-    tagIds = tagIds,
-    linkedNoteIds = linkedNoteIds,
-    isDeleted = isDeleted,
-    isSynced = true,
-    createdAt = createdAtUtc,
-    updatedAt = updatedAtUtc,
+internal fun NoteRecord.toNote() = Note(
+    id, title, content, isPinned, isArchived, tagIds, linkedNoteIds,
+    isSynced = true, isDeleted = isDeleted, createdAt = createdAt, updatedAt = updatedAt,
 )

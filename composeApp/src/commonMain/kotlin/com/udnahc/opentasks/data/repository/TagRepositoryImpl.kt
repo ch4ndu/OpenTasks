@@ -1,6 +1,9 @@
 package com.udnahc.opentasks.data.repository
 
 import com.udnahc.opentasks.data.dao.TagDao
+import com.udnahc.opentasks.data.database.AppDatabase
+import com.udnahc.opentasks.data.sync.records.taskTagLocalId
+import com.udnahc.opentasks.data.sync.writeRecord
 import com.udnahc.opentasks.data.extensions.localNow
 import com.udnahc.opentasks.data.extensions.localToUtc
 import com.udnahc.opentasks.data.extensions.utcToLocal
@@ -22,6 +25,7 @@ class TagRepositoryImpl(
     private val syncTrigger: SyncTrigger,
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
     private val mutationGate: AccountMutationGate,
+    private val database: AppDatabase,
 ) : TagRepository {
 
     override fun getAllTags(): Flow<List<Tag>> =
@@ -44,7 +48,9 @@ class TagRepositoryImpl(
 
     override suspend fun insertTag(tag: Tag): Long = mutationGate.withExclusive {
         val result = withContext(ioDispatcher) {
-            tagDao.insertTag(tag.withDefaultTimestamps().withUtcTimestamps())
+            database.writeRecord("tags", tag.id) {
+                tagDao.insertTag(tag.withDefaultTimestamps().withUtcTimestamps().copy(isSynced = false))
+            }
         }
         syncTrigger.triggerSync()
         result
@@ -58,21 +64,27 @@ class TagRepositoryImpl(
             createdAt = if (taskTag.createdAt == 0L) now else taskTag.createdAt,
             updatedAt = now,
         ).withUtcTimestamps()
-        withContext(ioDispatcher) { tagDao.restoreTaskTagPreservingCreatedAt(stamped) }
+        withContext(ioDispatcher) {
+            database.writeRecord("task_tags", taskTagLocalId(taskTag.taskId, taskTag.tagId)) {
+                tagDao.restoreTaskTagPreservingCreatedAt(stamped)
+            }
+        }
         syncTrigger.triggerSync()
     }
 
     override suspend fun deleteTaskTag(taskTag: TaskTag) = mutationGate.withExclusive {
         val now = localNow()
         withContext(ioDispatcher) {
-            tagDao.tombstoneTaskTagPreservingCreatedAt(
-                taskTag.copy(
-                    isDeleted = true,
-                    isSynced = false,
-                    createdAt = if (taskTag.createdAt == 0L) now else taskTag.createdAt,
-                    updatedAt = now,
-                ).withUtcTimestamps()
-            )
+            database.writeRecord("task_tags", taskTagLocalId(taskTag.taskId, taskTag.tagId)) {
+                tagDao.tombstoneTaskTagPreservingCreatedAt(
+                    taskTag.copy(
+                        isDeleted = true,
+                        isSynced = false,
+                        createdAt = if (taskTag.createdAt == 0L) now else taskTag.createdAt,
+                        updatedAt = now,
+                    ).withUtcTimestamps()
+                )
+            }
         }
         syncTrigger.triggerSync()
     }

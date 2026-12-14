@@ -22,10 +22,11 @@ import kotlin.test.assertTrue
 
 class WidgetAccountGateTest {
     private val binding = CacheBinding(
-        canonicalEndpoint = "https://tasks.example.com:443",
-        serverInstanceId = "server",
+        canonicalEndpoint = "test-project",
+        serverInstanceId = "test-project",
         accountId = "account-a",
-        capabilityVersion = 2,
+        capabilityVersion = 1,
+        mode = CacheMode.FIREBASE,
         boundaryEpoch = 7L,
     )
     private val localBinding = CacheBinding(
@@ -79,6 +80,19 @@ class WidgetAccountGateTest {
         assertEquals(binding.asAccountBoundary(), result)
         assertEquals(1, roomReads)
         assertEquals(0, fixture.repository.restoreCalls)
+    }
+
+    @Test
+    fun authenticatedPocketBaseCallbackKeepsTheCompleteOpeningBoundary() = runTest {
+        val remote = BackendConfig.PocketBase("https://tasks.example", "one").binding("account-a", 7L)
+        val store = WidgetFakeAccountStateStore(remote)
+        val fixture = fixture(
+            AccountSessionState.Authenticated(AuthenticatedAccount("account-a"), remote, AccountSessionFreshness.OFFLINE),
+            stateStore = store,
+        )
+        assertEquals(remote.asAccountBoundary(), fixture.gate.withAuthenticatedBoundary { it })
+        store.setBinding(remote.copy(serverInstanceId = "two"))
+        assertNull(fixture.gate.withAuthenticatedBoundary<Unit> { error("stale instance") })
     }
 
     @Test
@@ -159,6 +173,20 @@ class WidgetAccountGateTest {
     }
 
     @Test
+    fun coldStaleAndMalformedCallbacksNeverStartRestoration() = runTest {
+        val mutationGate = MutexAccountMutationGate()
+        val repository = FakeAccountRepository(
+            AccountSessionState.Authenticated(AuthenticatedAccount(binding.accountId), binding, AccountSessionFreshness.ONLINE),
+            mutationGate, AccountSessionState.Restoring,
+        )
+        val executor = WidgetAccountGate(repository, AccountBoundaryGuard(WidgetFakeAccountStateStore(binding)), mutationGate)
+        assertNull(executor.withActiveCacheBoundary("other", 7L) { it })
+        assertNull(executor.withActiveCacheBoundary("account-a", 6L) { it })
+        assertNull(executor.withAuthenticatedBoundary("account-a", null) { it })
+        assertEquals(0, repository.restoreCalls)
+    }
+
+    @Test
     fun restoreUsingTheSharedNonReentrantGateDoesNotDeadlock() = runTest {
         val fixture = fixture(
             AccountSessionState.Authenticated(
@@ -208,6 +236,7 @@ class WidgetAccountGateTest {
         val states = listOf(
             AccountSessionState.Restoring,
             AccountSessionState.SignedOut,
+            AccountSessionState.LegacyBlocked(2, 1),
             AccountSessionState.Transitioning(transition),
             AccountSessionState.ReauthenticationRequired(
                 account = AuthenticatedAccount("account-a"),
@@ -614,13 +643,13 @@ internal class FakeAccountRepository(
         _sessionState.value = state
     }
 
-    override suspend fun login(endpoint: String, email: String, password: String): AccountSessionState =
+    override suspend fun login(email: String, password: String): AccountSessionState =
         error("not used")
 
     override suspend fun reauthenticate(email: String, password: String): AccountSessionState =
         error("not used")
 
-    override suspend fun switchAccount(endpoint: String, email: String, password: String): AccountSessionState =
+    override suspend fun switchAccount(email: String, password: String): AccountSessionState =
         error("not used")
 
     override suspend fun logout(): AccountSessionState = error("not used")
@@ -639,10 +668,12 @@ internal class WidgetFakeAccountStateStore(
     override suspend fun readTransition(): AccountTransition? = null
     override suspend fun writeTransition(transition: AccountTransition) = Unit
     override suspend fun clearTransition() = Unit
+    override suspend fun readBackendSettings() = testBackendSettings(binding)
 
     override suspend fun persistBindingAndTransition(
         binding: CacheBinding?,
         transition: AccountTransition?,
+        backendSettings: BackendSettings?,
     ) {
         this.binding = binding
     }

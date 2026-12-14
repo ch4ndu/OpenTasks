@@ -34,6 +34,7 @@ class NoteDraftRecoveryTest {
                 override suspend fun triggerSync() { syncRequests += 1 }
             },
             mutationGate = gate,
+            database = database,
         )
     }
 

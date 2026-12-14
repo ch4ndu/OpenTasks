@@ -14,10 +14,11 @@ import kotlin.test.assertSame
 
 class AccountBoundaryExecutorOperationalFailureTest {
     private val binding = CacheBinding(
-        canonicalEndpoint = "https://tasks.example.com",
-        serverInstanceId = "server",
+        canonicalEndpoint = "test-project",
+        serverInstanceId = "test-project",
         accountId = "account-a",
-        capabilityVersion = 2,
+        capabilityVersion = 1,
+        mode = CacheMode.FIREBASE,
         boundaryEpoch = 1L,
     )
     private val authenticated = AccountSessionState.Authenticated(
@@ -103,11 +104,11 @@ private class ExecutorTestAccountRepository(
 
     override suspend fun clearLocalData(): AccountSessionState = error("not used")
 
-    override suspend fun login(endpoint: String, email: String, password: String): AccountSessionState = error("not used")
+    override suspend fun login(email: String, password: String): AccountSessionState = error("not used")
 
     override suspend fun reauthenticate(email: String, password: String): AccountSessionState = error("not used")
 
-    override suspend fun switchAccount(endpoint: String, email: String, password: String): AccountSessionState = error("not used")
+    override suspend fun switchAccount(email: String, password: String): AccountSessionState = error("not used")
 
     override suspend fun logout(): AccountSessionState = error("not used")
 }
@@ -135,7 +136,11 @@ private class FailingBoundaryStateStore(
 
     override suspend fun clearTransition() = Unit
 
-    override suspend fun persistBindingAndTransition(binding: CacheBinding?, transition: AccountTransition?) {
+    override suspend fun readBackendSettings() = testBackendSettings(binding)
+
+    override suspend fun persistBindingAndTransition(
+        binding: CacheBinding?, transition: AccountTransition?, backendSettings: BackendSettings?,
+    ) {
         this.binding = binding
     }
 

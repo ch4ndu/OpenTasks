@@ -1,5 +1,6 @@
 package com.udnahc.opentasks.domain.action.task
 
+import com.udnahc.opentasks.data.auth.CacheMode
 import com.udnahc.opentasks.data.calendar.IcsParser
 import com.udnahc.opentasks.data.extensions.computeDeadlineUtcMillis
 import com.udnahc.opentasks.data.extensions.utcToLocal
@@ -67,8 +68,9 @@ class ImportCalendarEventsActionTest {
     @Test
     fun cancellationAndChangedAccountRejectPartialBatchMaintenance() = runTest {
         val binding = CacheBinding(
-            canonicalEndpoint = "https://tasks.example.com", serverInstanceId = "server",
-            accountId = "owner", capabilityVersion = 2, boundaryEpoch = 1L,
+            canonicalEndpoint = "test-project", serverInstanceId = "test-project",
+            accountId = "owner", capabilityVersion = 1,
+            mode = CacheMode.FIREBASE, boundaryEpoch = 1L,
         )
         val initial = AccountSessionState.Authenticated(AuthenticatedAccount("owner"), binding, AccountSessionFreshness.ONLINE)
         val events = listOf("first", "second").map { testCalendarEvent(externalId = it, calendarName = "") }

@@ -1,0 +1,206 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function owns(uid) {
+      return request.auth != null && request.auth.uid == uid;
+    }
+
+    function validId(id) {
+      return id is string && id.size() <= 1500 && id.matches('[A-Za-z0-9_:-][A-Za-z0-9_.:-]*');
+    }
+
+    function optionalTime(value) {
+      return value == null || value is int;
+    }
+
+    function optionalText(value) {
+      return value == null || value is string;
+    }
+
+    match /users/{uid} {
+      function validMarker(m) {
+        return m.keys().hasOnly(['schemaVersion', 'state', 'importId'])
+          && m.schemaVersion is int && m.schemaVersion == 1;
+      }
+
+      allow get: if owns(uid);
+      allow create: if owns(uid) && validMarker(request.resource.data)
+        && ((request.resource.data.state == 'ready' && !('importId' in request.resource.data))
+          || (request.resource.data.state == 'importing' && validId(request.resource.data.importId)));
+      allow update: if owns(uid) && validMarker(request.resource.data)
+        && resource.data.state == 'importing' && request.resource.data.state == 'ready'
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['state']);
+
+      match /{collection}/{id} {
+        // A transaction may create the ready marker alongside the first record.
+        function writable(d) {
+          let m = getAfter(/databases/$(database)/documents/users/$(uid)).data;
+          return validMarker(m) && (
+            (m.state == 'ready' && !('importId' in d)) ||
+            (m.state == 'importing' && d.revision == 1 && d.importId == m.importId)
+          );
+        }
+
+        function fields(d, names) {
+          return d.keys().hasOnly(['id', 'isDeleted', 'createdAt', 'updatedAt',
+            'revision', 'operationId', 'importId', 'changedAt'].concat(names));
+        }
+
+        function active(parent, key) {
+          return validId(key)
+            && getAfter(/databases/$(database)/documents/users/$(uid)/$(parent)/$(key)).data.isDeleted == false;
+        }
+
+        function recurrence(value) {
+          return value in ['NONE', 'DAILY', 'WEEKLY', 'MONTHLY', 'YEARLY', 'EVERY_WEEKDAY'];
+        }
+
+        // occurrenceAt identifies the original event. advanceFrom is the edited
+        // deadline from which this particular recurrence calculation started.
+        function advances(d, event) {
+          return event.occurrenceAt is int && d.status == 'TODO' && d.recurrenceType != 'NONE'
+            && d.advanceFrom is int && d.deadline is int && d.deadline > d.advanceFrom;
+        }
+
+        function eligibleCompletion(d, event) {
+          let previous = resource.data;
+          return !previous.isDeleted && previous.status != 'DONE'
+            && d.lifecycleId != previous.lifecycleId && (
+              (event.occurrenceAt == null && d.status == 'DONE'
+                && (previous.recurrenceType == 'NONE' || previous.deadline == null))
+              || (event.occurrenceAt is int && previous.recurrenceType != 'NONE'
+                && previous.deadline is int && event.occurrenceAt >= previous.deadline
+                && ((d.status == 'DONE' && d.recurrenceType == 'NONE')
+                  || advances(d, event)))
+            );
+        }
+
+        function newCompletion(d) {
+          let event = /databases/$(database)/documents/users/$(uid)/task_completions/$(d.lifecycleId);
+          let after = getAfter(event).data;
+          return (d.isDeleted ? (d.status == 'DONE' && d.completionId == null)
+              : (validId(d.completionId) && d.lifecycleId == d.completionId))
+            && !exists(event) && after.taskId == id && after.operationId == d.operationId
+            && (d.status != 'DONE' || d.advanceFrom == null)
+            && (request.method == 'create'
+              ? (d.status == 'DONE' || advances(d, after))
+              : eligibleCompletion(d, after));
+        }
+
+        // A normal reopen starts a fresh lifecycle. Other edits retain the current one.
+        function ordinaryEdit(d) {
+          let previous = resource.data;
+          let reopening = previous.status == 'DONE' && d.status != 'DONE';
+          return (d.status != 'DONE' || previous.status == 'DONE' || d.isDeleted)
+            && (reopening ? d.lifecycleId != previous.lifecycleId : d.lifecycleId == previous.lifecycleId);
+        }
+
+        function validLifecycle(d) {
+          return d.completionId == null
+            ? (d.advanceFrom == null && (request.method == 'create'
+              ? (d.isDeleted || d.status != 'DONE' || 'importId' in d)
+              : (ordinaryEdit(d) || (d.isDeleted && newCompletion(d)))))
+            : newCompletion(d);
+        }
+
+        function task(d) {
+          return fields(d, ['title', 'content', 'subtasks', 'priority', 'deadline', 'endDeadline',
+              'notifyBeforeValue', 'notifyBeforeUnit', 'recurrenceType', 'recurrenceInterval',
+              'recurrenceAnchorDay', 'status', 'completedAt', 'isStarred', 'isShortlisted',
+              'section', 'isUrgent', 'isImportant', 'categoryId', 'isAllDay', 'sourceExternalId',
+              'sourceNoteId', 'location', 'url', 'organizer', 'eventStatus', 'attendees',
+              'durationReminders', 'dateReminders', 'lifecycleId', 'completionId', 'advanceFrom'])
+            && d.title is string && d.title.size() > 0 && d.content is string && d.subtasks is string
+            && d.priority in ['NONE', 'LOW', 'MEDIUM', 'HIGH'] && optionalTime(d.deadline) && optionalTime(d.endDeadline)
+            && d.notifyBeforeValue is int && d.notifyBeforeUnit in ['NONE', 'DAYS', 'WEEKS', 'MONTHS']
+            && recurrence(d.recurrenceType) && d.recurrenceInterval is int
+            && (d.endDeadline == null || (d.deadline is int && d.endDeadline >= d.deadline))
+            && (d.recurrenceAnchorDay == null || (d.recurrenceAnchorDay is int
+              && d.recurrenceAnchorDay >= 1 && d.recurrenceAnchorDay <= 31
+              && d.deadline != null && d.recurrenceType in ['MONTHLY', 'YEARLY']))
+            && (d.status == 'DONE' ? !d.isShortlisted : d.completedAt == null)
+            && d.status in ['TODO', 'IN_PROGRESS', 'DONE'] && optionalTime(d.completedAt)
+            && d.isStarred is bool && d.isShortlisted is bool && optionalText(d.section)
+            && d.isUrgent is bool && d.isImportant is bool && validId(d.categoryId) && d.isAllDay is bool
+            && optionalText(d.sourceExternalId) && optionalText(d.sourceNoteId)
+            && d.location is string && d.url is string && d.organizer is string && d.eventStatus is string
+            && d.attendees is string && d.durationReminders is string && d.dateReminders is string
+            && validId(d.lifecycleId) && (d.isDeleted || active('categories', d.categoryId))
+            && validLifecycle(d);
+        }
+
+        function pairedTask(d) {
+          let path = /databases/$(database)/documents/users/$(uid)/tasks/$(d.taskId);
+          let parent = getAfter(path).data;
+          // A deleted DONE task can carry its last credit only in the write entering that lifecycle.
+          return parent.operationId == d.operationId && parent.changedAt == request.time
+            && (parent.completionId == id ||
+              (parent.isDeleted && parent.status == 'DONE' && parent.completionId == null
+                && parent.advanceFrom == null && parent.lifecycleId == id
+                && (!exists(path) || get(path).data.lifecycleId != id)));
+        }
+
+        function completion(d) {
+          return fields(d, ['taskId', 'title', 'categoryId', 'categoryName', 'completedAt', 'occurrenceAt'])
+            && validId(d.taskId) && d.title is string && validId(d.categoryId)
+            && d.categoryName is string && d.completedAt is int && optionalTime(d.occurrenceAt)
+            && (d.occurrenceAt == null || id == d.taskId + ':' + string(d.occurrenceAt))
+            && ('importId' in d || (!d.isDeleted && pairedTask(d)));
+        }
+
+        function image(d) {
+          return fields(d, ['ownerType', 'ownerId', 'kind', 'version', 'generation', 'mimeType', 'fileName',
+              'fileSizeBytes', 'width', 'height', 'sortOrder'])
+            && d.ownerType == 'task' && validId(d.ownerId) && d.kind == 'image'
+            && ((d.isDeleted && d.version == '' && d.generation == null)
+              || (validId(d.version) && d.generation is string && d.generation.matches('[1-9][0-9]*')))
+            && d.fileName is string && d.sortOrder is int
+            && d.width is int && d.height is int && d.fileSizeBytes is int && d.mimeType is string
+            && (d.isDeleted || (d.fileSizeBytes > 0 && d.fileSizeBytes <= 5 * 1024 * 1024
+              && d.mimeType.matches('image/(jpeg|png|webp)') && active('tasks', d.ownerId)));
+        }
+
+        function valid(d) {
+          return d.id == id && validId(id) && d.isDeleted is bool
+            && d.createdAt is int && d.updatedAt is int && d.revision is int
+            && validId(d.operationId) && d.changedAt == request.time && writable(d) && (
+              (collection == 'tasks' && task(d)) ||
+              (collection == 'task_completions' && completion(d)) ||
+              (collection == 'attachments' && image(d)) ||
+              (collection == 'categories' && fields(d, ['name', 'icon', 'sortOrder'])
+                && d.name is string && d.icon is string && d.sortOrder is int
+                && (id != '00000000-0000-0000-0000-000000000001' || !d.isDeleted)) ||
+              (collection == 'tags' && fields(d, ['name', 'color'])
+                && d.name is string && optionalText(d.color)) ||
+              (collection == 'task_tags' && fields(d, ['taskId', 'tagId'])
+                && validId(d.taskId) && validId(d.tagId)
+                && !d.taskId.matches('.*:.*') && !d.tagId.matches('.*:.*') && id == d.taskId + ':' + d.tagId
+                && (d.isDeleted || (active('tasks', d.taskId) && active('tags', d.tagId)))) ||
+              (collection == 'notes' && fields(d, ['title', 'content', 'isPinned', 'isArchived', 'tagIds', 'linkedNoteIds'])
+                && d.title is string && d.content is string && d.isPinned is bool && d.isArchived is bool
+                && d.tagIds is string && d.linkedNoteIds is string) ||
+              (collection == 'countdowns' && fields(d, ['title', 'targetDate', 'countdownType', 'countingMode',
+                  'reminders', 'recurrenceType', 'recurrenceInterval', 'recurrenceDaysOfWeek',
+                  'smartListVisibility', 'isCompleted'])
+                && d.title is string && d.targetDate is int && d.countdownType in ['HOLIDAY', 'BIRTHDAY', 'ANNIVERSARY', 'COUNTDOWN']
+                && d.countingMode in ['COUNTDOWN', 'COUNT_UP'] && d.reminders is string && recurrence(d.recurrenceType)
+                && d.recurrenceInterval is int && d.recurrenceDaysOfWeek is string
+                && d.smartListVisibility in ['ON_THE_DAY', 'THREE_DAYS_EARLY', 'SEVEN_DAYS_EARLY', 'ALWAYS', 'DO_NOT_SHOW'] && d.isCompleted is bool)
+            );
+        }
+
+        // Reads also cover absent documents and the pre-claim inventory query.
+        allow get, list: if owns(uid) && collection in [
+          'categories', 'tags', 'tasks', 'attachments', 'task_tags', 'notes', 'countdowns', 'task_completions'
+        ];
+        allow create: if owns(uid) && request.resource.data.revision == 1 && valid(request.resource.data);
+        allow update: if owns(uid) && collection != 'task_completions'
+          && (!resource.data.isDeleted || !(collection in ['tasks', 'attachments']))
+          && (collection != 'attachments' || request.resource.data.ownerId == resource.data.ownerId)
+          && request.resource.data.revision == resource.data.revision + 1
+          && request.resource.data.operationId != resource.data.operationId
+          && valid(request.resource.data);
+      }
+    }
+  }
+}

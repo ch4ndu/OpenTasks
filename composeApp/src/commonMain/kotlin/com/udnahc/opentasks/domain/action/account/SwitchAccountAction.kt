@@ -6,9 +6,6 @@ import com.udnahc.opentasks.data.auth.AccountSessionState
 class SwitchAccountAction(
     private val accountRepository: AccountRepository,
 ) {
-    suspend operator fun invoke(
-        endpoint: String,
-        email: String,
-        password: String,
-    ): AccountSessionState = accountRepository.switchAccount(endpoint, email, password)
+    suspend operator fun invoke(email: String, password: String): AccountSessionState =
+        accountRepository.switchAccount(email, password)
 }

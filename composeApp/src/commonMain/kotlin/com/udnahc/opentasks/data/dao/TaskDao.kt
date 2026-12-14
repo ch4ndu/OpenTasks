@@ -6,9 +6,7 @@ import androidx.room.Insert
 import androidx.room.Query
 import androidx.room.Update
 import androidx.room.Upsert
-import androidx.room.Transaction
 import com.udnahc.opentasks.data.model.Task
-import com.udnahc.opentasks.data.sync.RemoteMergeResult
 import kotlinx.coroutines.flow.Flow
 
 @Dao
@@ -20,7 +18,6 @@ interface TaskDao {
     @Update
     suspend fun update(task: Task)
 
-    /** Sync-only physical cleanup for a never-uploaded tombstone after child identity checks. */
     @Delete
     suspend fun delete(task: Task)
 
@@ -62,25 +59,9 @@ interface TaskDao {
     @Query("UPDATE tasks SET isSynced = 0 WHERE id = :id")
     suspend fun markUnsynced(id: String)
 
-    @Query("UPDATE tasks SET pbId = :pbId WHERE id = :id")
-    suspend fun updatePbId(
-        id: String,
-        pbId: String
-    )
-
-    @Query("UPDATE tasks SET pbId = NULL, isSynced = 0")
-    suspend fun resetSyncMetadataForServerSeed()
-
     @Upsert
     suspend fun upsert(task: Task)
 
-    @Transaction
-    suspend fun mergeRemoteIfNewer(remote: Task): RemoteMergeResult {
-        val local = findTaskByIdAnyState(remote.id)
-        if (local != null && local.updatedAt >= remote.updatedAt) return RemoteMergeResult.KeptLocal
-        upsert(remote)
-        return RemoteMergeResult.Applied
-    }
 
     @Query("SELECT * FROM tasks")
     suspend fun getAllTasksOnce(): List<Task>
@@ -112,5 +93,6 @@ interface TaskDao {
 
 sealed interface TaskMutationStorageResult {
     data object Missing : TaskMutationStorageResult
+    data object DraftRetained : TaskMutationStorageResult
     data class Existing(val previous: Task, val next: Task?) : TaskMutationStorageResult
 }

@@ -72,8 +72,7 @@ import com.udnahc.opentasks.domain.usecase.task.ObserveTasksByDayUseCase
 import com.udnahc.opentasks.domain.usecase.task.ObserveTasksForFilterUseCase
 import com.udnahc.opentasks.domain.usecase.task.ObserveTasksByPriorityUseCase
 import com.udnahc.opentasks.domain.usecase.task.TaskDueTextProvider
-import com.udnahc.opentasks.data.sync.PocketBaseClientProvider
-import com.udnahc.opentasks.data.sync.SyncService
+import com.udnahc.opentasks.data.sync.testSyncService
 import com.udnahc.opentasks.domain.usecase.task.ParseIcsUseCase
 import com.udnahc.opentasks.testutil.FakeAppSettingsRepository
 import com.udnahc.opentasks.testutil.FakeAttachmentRepository
@@ -553,18 +552,16 @@ class SharedViewModelTest : MainDispatcherRule() {
 
     @Test
     fun appRefreshUsesOneConcurrentSyncPass() = runTest(dispatcher) {
-        val provider = PocketBaseClientProvider()
         val trigger = TriggerSyncAction(
-            provider,
-            SyncService(provider, emptyList(), accountMutationGate = MutexAccountMutationGate()),
+            testSyncService({ null }),
         )
         val binding = CacheBinding(
-            canonicalEndpoint = "https://tasks.example.test",
-            serverInstanceId = "shared-view-model-server",
+            canonicalEndpoint = "test-project",
+            serverInstanceId = "test-project",
             accountId = "shared-view-model-account",
             capabilityVersion = 1,
             boundaryEpoch = 1L,
-            mode = CacheMode.POCKETBASE,
+            mode = CacheMode.FIREBASE,
         )
         val accountGate = MutexAccountMutationGate()
         val accountRepository = FakeAccountRepository(

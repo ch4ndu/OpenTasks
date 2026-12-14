@@ -1,6 +1,8 @@
 package com.udnahc.opentasks.data.repository
 
 import com.udnahc.opentasks.data.dao.NoteDao
+import com.udnahc.opentasks.data.database.AppDatabase
+import com.udnahc.opentasks.data.sync.writeRecord
 import com.udnahc.opentasks.data.extensions.localNow
 import com.udnahc.opentasks.data.extensions.localToUtc
 import com.udnahc.opentasks.data.extensions.utcToLocal
@@ -25,6 +27,7 @@ class NoteRepositoryImpl(
     private val syncTrigger: SyncTrigger,
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
     private val mutationGate: AccountMutationGate,
+    private val database: AppDatabase,
 ) : NoteRepository {
 
     override fun getAllNotes(): Flow<List<Note>> =
@@ -49,9 +52,9 @@ class NoteRepositoryImpl(
     override suspend fun insertCommitted(note: Note): CommittedMutation<Note> =
         mutationGate.withExclusive {
             log.v { "Inserting note" }
-            val committed = note.withDefaultTimestamps()
+            val committed = note.withDefaultTimestamps().copy(isSynced = false)
             withContext(ioDispatcher) {
-                noteDao.insert(committed.withUtcTimestamps())
+                database.writeRecord("notes", note.id) { noteDao.insert(committed.withUtcTimestamps()) }
             }
             withSyncWarning(committed)
         }
@@ -73,7 +76,7 @@ class NoteRepositoryImpl(
                     isSynced = false,
                     updatedAt = maxOf(localToUtc(localNow()), localToUtc(note.updatedAt), stored.updatedAt + 1),
                 )
-                noteDao.update(updated)
+                database.writeRecord("notes", note.id) { noteDao.update(updated) }
                 updated.withLocalTimestamps()
             }
             withSyncWarning(committed)
@@ -92,7 +95,7 @@ class NoteRepositoryImpl(
                     isDeleted = true, isSynced = false,
                     updatedAt = maxOf(localToUtc(localNow()), localToUtc(note.updatedAt), stored.updatedAt + 1),
                 )
-                noteDao.update(deleted)
+                database.writeRecord("notes", note.id) { noteDao.update(deleted) }
                 deleted.withLocalTimestamps()
             }
             withSyncWarning(committed)

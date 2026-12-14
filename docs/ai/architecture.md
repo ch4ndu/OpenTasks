@@ -59,35 +59,20 @@ Platform directories are `androidMain/`, `iosMain/`, and `jvmMain/`. Use `expect
 | Models | `data/model/` |
 | Version catalog | `gradle/libs.versions.toml` |
 
-## PocketBase Sync
+## Optional sync
 
-- A durable `CacheBinding` authorizes the single Room cache in either `LOCAL_ONLY` or `POCKETBASE` mode. Task UI is mounted for `AccountSessionState.LocalOnly` or `AccountSessionState.Authenticated`; restoring, transitions, and invalid mixed token/binding states keep it unmounted.
-- Local-only mode uses a reserved local owner plus boundary epoch and must not initialize PocketBase. PocketBase mode uses pre-created `users` accounts and proves endpoint, server instance, account, capability version, and epoch before activation.
-- All eight sync collections require an owner relation. PocketBase rules enforce owner-only access, and the structured gateway scopes every query/mutation and rejects raw cross-owner responses before DAO writes.
-- `AccountMutationGate` is the process-wide boundary for user writes, active-cache callbacks, sync mutation, local clear, account switch/logout, and one-cache replacement. Do not construct independent production gates.
-- Local foreground/background work uses active-cache boundaries. Provider activation, normal sync, manual/pull refresh, account switching, logout, and reauthentication remain PocketBase-only.
-- Switch/logout require an online source refresh, successful final sync, and zero unsynced rows. A durable transition marker makes crash recovery fail closed; task UI remains unmounted until the authoritative cache is activated and initially pulled.
-- Local clear persists `LOCAL_CLEAR/PRE_RESET` before resetting Room and `FILES_PENDING` before attachment cleanup; recovery resumes the indicated phase and converges to signed out.
-- Local-to-PocketBase connect is an explicitly confirmed authoritative replacement. Preflight is detached and count-only; confirmation revalidates opaque complete local/owner inventory fingerprints under the mutation gate, persists the transition before remote mutation, deletes only destination-owner rows, resets all local sync metadata without deleting content/files, exact-seeds, and activates only after final inventory equality. Any concurrent destination change retries through full delete/reset/reseed.
-- Authentication rejection requires same-account reauthentication. A connectivity-only refresh failure may enter offline mode only when an existing binding proves cache ownership.
-- Every detached or replaced PocketBase client has one owner and one idempotent close/unregister path. Candidate clients are completely configured before publication; failed setup leaves the previous active client usable.
-- `AccountClientSession` owns temporary authenticator HTTP clients. Every authenticate, refresh, capability, inventory, and validation session closes on success, ordinary failure, and cancellation.
-- Account-bound delayed callbacks carry `accountId` and `boundaryEpoch`; receivers, workers, and widgets reject stale payloads before reading or mutating task data.
-- Repositories soft-delete durable rows and trigger sync; `SyncService` and adapters use DAOs directly to avoid sync loops during pull.
-- Collections sync in dependency order: categories, tags, tasks, attachments, task_tags, notes, countdowns, task_completions.
-- Each collection pulls before pushing and uses last-write-wins by local database `updatedAt` / server `localUpdatedAt`.
-- Remote rows with newer timestamps overwrite local rows, including older unsynced local edits; unsynced local rows push only when newer. Equal timestamps succeed only when canonical payloads match.
-- App deletes are server tombstones (`isDeleted = true`) retained indefinitely, not PocketBase hard deletes. Never-synced local tombstones without `pbId` may be hard-deleted locally.
-- Owner hard deletion is permitted only inside a confirmed local-authoritative replacement against migration 012 capability `authoritativeReplaceVersion = 1`; it must never replace normal tombstone behavior.
-- After a successful full fetch, synced active local rows missing from the server are marked unsynced so push recreates them.
-- Task-tag assignments are synced as `task_tags` records with `localId = "$taskId:$tagId"` while keeping `(taskId, tagId)` as the local Room primary key.
-- Clock skew between devices can make the wrong edit win because there is no conflict UI or history.
+- Room 18 keeps one active library. A positive epoch scopes callbacks and sync state. Bind `LOCAL_ONLY` to the reserved owner or `FIREBASE` to a project, UID and supported schema. Bind `POCKETBASE_V1` to the canonical origin including its scheme, server instance, user and version. A legacy `POCKETBASE` value is upgrade evidence only. Never silently adopt or upload legacy data.
+- Local only needs no client. Select one provider at runtime through `BackendSessionFactory`. Both use shared Ktor REST with platform engines and token stores. Firebase Authentication establishes the UID, Firestore stores per-user records and Cloud Storage holds private versioned images. PocketBase uses the [versioned server package](../runbooks/pocketbase-setup.md) for conditional transactions and protected files.
+- Only local and authenticated sessions mount the navigation subtree. Serialize mutations and transitions through `AccountMutationGate`. Require an online final sync and no pending edits, reviews or files before logout or switch. Persist transition phases across process death.
+- Connecting a local library requires a detached preview, unchanged local content and an atomic empty-account reservation. Seed and verify the same import before activation. Never clear a destination to make it eligible.
+- Keep sync logic in `SyncService`, the owner-scoped gateway and adapters. Read [sync and storage](../features/common/sync-and-storage.md) and [data rules](data-sync-time.md) for checkpoints, completion history, recoverable edits and cleanup.
+- Keep builds independent of provider settings. Follow [provider verification](../runbooks/sync-provider-verification.md) before release.
 
 ## External boundaries and cleanup
 
 - External file/share data is bounded by byte count and decoded with strict UTF-8 before parsing or navigation. Rejections are typed and localized; raw platform exception text and user-authored content do not enter diagnostics.
 - Native share handoffs carry user content through a bounded, single-use platform container. The iOS extension publishes a 24-hour pending envelope before reporting success and does not depend on opening the containing app. Launch, foreground activation, and exact-shape nonce URLs only signal one serialized scanner. It may claim while the app is active and the active account UI is mounted and idle, after reserving a ticket for that readiness generation and owner/epoch; backgrounding or another readiness change invalidates publication from that ticket. An established review lease survives ordinary background/resume. The shared consumer atomically acquires one review lease while removing the queue head and holds it through task-editor exit or the terminal confirmed ICS-import path.
-- Every temporary or replaced native resource has one owner and one idempotent cleanup path. This includes PocketBase clients, `AccountClientSession` HTTP engines, attachment files, and JVM Calendar child processes. Attachment file ownership is durably leased in Room before the first write; exact row rereads transfer a referenced lease, while deletion must prove absence before releasing an unreferenced lease.
+- Every temporary or replaced native resource has one owner and one idempotent cleanup path. This includes provider sessions and Ktor HTTP engines, attachment files, and JVM Calendar child processes. Attachment file ownership is durably leased in Room before the first write; exact row rereads transfer a referenced lease, while deletion must prove absence before releasing an unreferenced lease.
 - Cancellation remains cancellation across file import, export handoff, attachment work, sync, Settings, and authenticator sessions. Do not convert `CancellationException` into ordinary failure state or continue destructive work after cancellation.
 - JVM Calendar commands use a timeout- and 16 MiB-output-bounded process runner that drains merged output without deadlock and destroys/forcibly destroys children on timeout, cancellation, or overflow.
 

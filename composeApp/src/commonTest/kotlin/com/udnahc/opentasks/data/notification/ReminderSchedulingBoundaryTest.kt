@@ -1,5 +1,6 @@
 package com.udnahc.opentasks.data.notification
 
+import com.udnahc.opentasks.data.auth.CacheMode
 import com.udnahc.opentasks.data.auth.AccountBoundary
 import com.udnahc.opentasks.data.auth.MutexAccountMutationGate
 import kotlinx.coroutines.CancellationException
@@ -14,10 +15,11 @@ import kotlin.test.assertTrue
 
 class ReminderSchedulingBoundaryTest {
     private val boundary = AccountBoundary(
-        canonicalEndpoint = "https://tasks.example.com",
-        serverInstanceId = "server",
+        canonicalEndpoint = "test-project",
+        serverInstanceId = "test-project",
         accountId = "account-a",
-        capabilityVersion = 2,
+        capabilityVersion = 1,
+        mode = CacheMode.FIREBASE,
         boundaryEpoch = 1L,
     )
 

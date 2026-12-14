@@ -11,7 +11,14 @@ import com.udnahc.opentasks.data.model.TaskStatus
 class TaskWriteNormalizer {
     fun create(task: Task, now: Long): Task = normalize(previous = null, proposal = task, now = now)
 
-    fun overlayForm(previous: Task, form: TaskFormData): Task = previous.copy(
+    fun overlayForm(previous: Task, form: TaskFormData): Task {
+        val opening = form.openingTask ?: previous
+        require(opening.id == previous.id && !opening.isDeleted)
+        val proposal = overlay(opening, form)
+        return previous.withFields(proposal, opening.changedFields(proposal))
+    }
+
+    private fun overlay(previous: Task, form: TaskFormData): Task = previous.copy(
         title = form.title,
         content = form.content,
         subtasks = form.subtasks,

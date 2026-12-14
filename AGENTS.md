@@ -1,6 +1,6 @@
 # OpenTasks Agent Instructions
 
-OpenTasks is a Kotlin Multiplatform Compose task-management app with Eisenhower Matrix prioritization, Room persistence, Koin DI, PocketBase sync, and Android Glance widgets.
+OpenTasks is a Kotlin Multiplatform Compose task-management app with Eisenhower Matrix prioritization, Room persistence, Koin DI, optional Firebase sync, and Android Glance widgets.
 
 Read this file first. Do not eagerly load every AI instruction document. Load only the files below that match the task.
 

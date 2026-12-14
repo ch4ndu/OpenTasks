@@ -5,9 +5,7 @@ import androidx.room.Delete
 import androidx.room.Insert
 import androidx.room.Query
 import androidx.room.Upsert
-import androidx.room.Transaction
 import com.udnahc.opentasks.data.model.TaskCompletion
-import com.udnahc.opentasks.data.sync.RemoteMergeResult
 import kotlinx.coroutines.flow.Flow
 
 @Dao
@@ -29,6 +27,9 @@ interface TaskCompletionDao {
     @Query("SELECT * FROM task_completions WHERE isSynced = 0")
     suspend fun getUnsynced(): List<TaskCompletion>
 
+    @Query("DELETE FROM task_completions WHERE id = :id AND taskId = :taskId AND isSynced = 0")
+    suspend fun removeProvisional(id: String, taskId: String): Int
+
     @Query("UPDATE task_completions SET isSynced = 1 WHERE id = :id AND updatedAt = :updatedAt AND isDeleted = :isDeleted")
     suspend fun markSyncedIfUnchanged(
         id: String,
@@ -39,25 +40,9 @@ interface TaskCompletionDao {
     @Query("UPDATE task_completions SET isSynced = 0 WHERE id = :id")
     suspend fun markUnsynced(id: String)
 
-    @Query("UPDATE task_completions SET pbId = :pbId WHERE id = :id")
-    suspend fun updatePbId(
-        id: String,
-        pbId: String
-    )
-
-    @Query("UPDATE task_completions SET pbId = NULL, isSynced = 0")
-    suspend fun resetSyncMetadataForServerSeed()
-
     @Upsert
     suspend fun upsert(taskCompletion: TaskCompletion)
 
-    @Transaction
-    suspend fun mergeRemoteIfNewer(remote: TaskCompletion): RemoteMergeResult {
-        val local = findTaskCompletionByIdAnyState(remote.id)
-        if (local != null && local.updatedAt >= remote.updatedAt) return RemoteMergeResult.KeptLocal
-        upsert(remote)
-        return RemoteMergeResult.Applied
-    }
 
     @Query("SELECT * FROM task_completions")
     suspend fun getAllTaskCompletionsOnce(): List<TaskCompletion>

@@ -25,12 +25,12 @@ Countdowns are stored in the `countdowns` Room table. `CountdownRepositoryImpl` 
 
 Calendar integration maps countdowns to task-like all-day rows with ids prefixed by `countdown_`. Type-to-priority color mapping is used only for display.
 
-PocketBase sync uses `CountdownSyncAdapter` and `CountdownRecord`.
+Firebase sync uses `CountdownSyncAdapter` and `CountdownRecord`.
 
 ## Shared Capabilities
 
 - [Reminders](common/reminders.md) for countdown reminder scheduling.
-- [Sync and Storage](common/sync-and-storage.md) for Room, timestamps, soft deletes, and PocketBase sync.
+- [Sync and Storage](common/sync-and-storage.md) for Room, timestamps, soft deletes, and Firebase sync.
 
 ## Current Limitations
 

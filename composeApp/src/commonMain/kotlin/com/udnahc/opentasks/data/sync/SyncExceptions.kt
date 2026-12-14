@@ -1,6 +1,8 @@
 package com.udnahc.opentasks.data.sync
 
 import com.udnahc.opentasks.data.auth.AccountBoundary
+import com.udnahc.opentasks.data.auth.BackendException
+import com.udnahc.opentasks.data.auth.BackendFailure
 
 class SyncAdapterException(
     message: String,
@@ -12,15 +14,9 @@ class SyncDegradedException(
     cause: Throwable? = null,
 ) : Exception(message, cause)
 
-/**
- * A structured authenticated PocketBase request received HTTP 401. This is
- * deliberately distinct from forbidden, timeout, and degraded-sync failures:
- * only a confirmed authentication rejection may transition the account shell
- * to reauthentication.
- */
 class SyncAuthenticationRejectedException(
     cause: Throwable? = null,
-) : Exception("PocketBase authentication was rejected during sync", cause)
+) : Exception("Authentication was rejected during sync", cause)
 
 data class SyncCollectionFailure(
     val collectionName: String,
@@ -40,18 +36,32 @@ class SyncException(
     failures.firstOrNull()?.cause,
 )
 
-class PocketBaseConnectionException(
-    message: String,
-    cause: Throwable? = null,
-) : Exception(message, cause)
+// SyncException.cause points only to the first failed collection.
+private fun Throwable.syncCauses(depth: Int = 12): Sequence<Throwable> = sequence {
+    yield(this@syncCauses)
+    if (depth <= 1) return@sequence
+    if (this@syncCauses is SyncException) {
+        for (failure in failures) yieldAll(failure.cause.syncCauses(depth - 1))
+    } else {
+        cause?.let { yieldAll(it.syncCauses(depth - 1)) }
+    }
+}
 
-class PocketBaseOwnerMismatchException(message: String) : IllegalStateException(message)
+internal fun Throwable.hasBackendFailure(reason: BackendFailure): Boolean =
+    syncCauses().any { it is BackendException && it.failure == reason }
 
-/** Preserves a confirmed authentication rejection through adapter/service wrappers. */
-fun Throwable.findSyncAuthenticationRejected(): SyncAuthenticationRejectedException? =
-    generateSequence(this) { it.cause }
-        .filterIsInstance<SyncAuthenticationRejectedException>()
-        .firstOrNull()
+internal fun Throwable.hasFirebaseFailure(reason: BackendFailure): Boolean = hasBackendFailure(reason)
+
+/** Only confirmed credential rejection may unmount a signed-in cache. */
+fun Throwable.findSyncAuthenticationRejected(): SyncAuthenticationRejectedException? {
+    for (error in syncCauses()) {
+        if (error is SyncAuthenticationRejectedException) return error
+        if (error is BackendException && error.failure == BackendFailure.REJECTED) {
+            return SyncAuthenticationRejectedException(error)
+        }
+    }
+    return null
+}
 
 fun Throwable.rethrowSyncAuthenticationRejected() {
     findSyncAuthenticationRejected()?.let { throw it }

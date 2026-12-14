@@ -6,13 +6,14 @@ import androidx.sqlite.driver.bundled.BundledSQLiteDriver
 import com.udnahc.opentasks.data.auth.AccountTransition
 import com.udnahc.opentasks.data.auth.AccountTransitionPhase
 import com.udnahc.opentasks.data.auth.AccountTransitionPurpose
+import com.udnahc.opentasks.data.auth.BackendConfig
+import com.udnahc.opentasks.data.auth.BackendSettings
 import com.udnahc.opentasks.data.auth.CacheMode
 import com.udnahc.opentasks.data.auth.LOCAL_CACHE_OWNER_ID
 import com.udnahc.opentasks.data.auth.CacheBinding
 import com.udnahc.opentasks.data.auth.SecureTokenStoreException
 import com.udnahc.opentasks.data.database.AppDatabase
 import com.udnahc.opentasks.data.model.AppSettings
-import com.udnahc.opentasks.domain.usecase.settings.ObservePocketBaseUrlUseCase.Companion.KEY_POCKETBASE_URL
 import java.io.File
 import kotlinx.coroutines.test.runTest
 import kotlin.test.AfterTest
@@ -24,6 +25,7 @@ import kotlin.test.assertTrue
 import kotlin.test.assertNull
 
 class AccountStateStoreTest {
+    private val legacyUrl = "pocketbase_url"
     private lateinit var databaseFile: File
     private lateinit var database: AppDatabase
 
@@ -43,23 +45,23 @@ class AccountStateStoreTest {
     }
 
     @Test
-    fun bindingWritesCanonicalEndpointAndClearingBindingRetainsIt() = runTest {
+    fun firebaseBindingDoesNotPublishAnEditableEndpoint() = runTest {
         val store = RoomAccountStateStore(database)
         val binding = binding()
 
         store.writeCacheBinding(binding)
 
         assertEquals(binding, store.readCacheBinding())
-        assertEquals(binding.canonicalEndpoint, database.appSettingsDao().getValue(KEY_POCKETBASE_URL))
+        assertNull(database.appSettingsDao().getValue(legacyUrl))
 
         store.clearCacheBinding()
 
         assertNull(store.readCacheBinding())
-        assertEquals(binding.canonicalEndpoint, database.appSettingsDao().getValue(KEY_POCKETBASE_URL))
+        assertNull(database.appSettingsDao().getValue(legacyUrl))
     }
 
     @Test
-    fun atomicBoundaryWritesRoundTripAndLogoutCleanupDoesNotEraseEndpoint() = runTest {
+    fun atomicBoundaryWritesRoundTripAndLogoutPreservesEpoch() = runTest {
         val store = RoomAccountStateStore(database)
         val binding = binding()
         val transition = transition(AccountTransitionPhase.NEEDS_ACTIVATION)
@@ -68,16 +70,42 @@ class AccountStateStoreTest {
 
         assertEquals(binding, store.readCacheBinding())
         assertEquals(transition, store.readTransition())
-        assertEquals(binding.canonicalEndpoint, database.appSettingsDao().getValue(KEY_POCKETBASE_URL))
+        assertNull(database.appSettingsDao().getValue(legacyUrl))
 
-        val logoutTransition = transition(AccountTransitionPhase.NEEDS_ACTIVATION).copy(
-            destinationAccountId = "",
+        val logoutTransition = transition(AccountTransitionPhase.FILES_PENDING).copy(
+            destinationAccountId = "", boundaryEpoch = 6, sourceEpoch = 5, sourceAccountId = binding.accountId,
         )
         store.replaceCacheAndPersist(binding = null, transition = logoutTransition) { Unit }
 
         assertNull(store.readCacheBinding())
         assertEquals(logoutTransition, store.readTransition())
-        assertEquals(binding.canonicalEndpoint, database.appSettingsDao().getValue(KEY_POCKETBASE_URL))
+        assertEquals(6L, store.readLastBoundaryEpoch())
+        assertNull(database.appSettingsDao().getValue(legacyUrl))
+    }
+
+    @Test
+    fun pocketBaseSwitchPreservesSourceSettingsUntilPromotionAndRejectsUnknownMode() = runTest {
+        val store = RoomAccountStateStore(database)
+        val server = BackendConfig.PocketBase("https://tasks.example:8090", "installation")
+        val source = server.binding("account-a", 4)
+        val destination = server.binding("account-b", 5)
+        val marker = transition(AccountTransitionPhase.PRE_RESET).copy(
+            canonicalEndpoint = server.origin, serverInstanceId = server.instanceId, mode = server.mode,
+        )
+        val staged = BackendSettings(active = server, pending = server, rejectedBinding = destination, rejectedSequence = 42L)
+        store.persistBindingAndTransition(source, marker, staged)
+        assertEquals(marker, store.readTransition())
+        assertEquals(staged, store.readBackendSettings())
+        val files = marker.copy(phase = AccountTransitionPhase.FILES_PENDING)
+        store.replaceCacheAndPersist(destination, files) { Unit }
+        assertEquals(files, store.readTransition())
+        assertEquals(staged, store.readBackendSettings())
+        store.persistBindingAndTransition(destination, null, BackendSettings(active = server))
+        assertEquals(destination, store.readCacheBinding())
+        assertEquals(BackendSettings(active = server), store.readBackendSettings())
+        assertNull(store.readTransition())
+        store.writeTransition(marker.copy(mode = CacheMode.POCKETBASE))
+        assertFailsWith<SecureTokenStoreException> { store.readTransition() }
     }
 
     @Test
@@ -104,7 +132,7 @@ class AccountStateStoreTest {
     @Test
     fun localBindingAndLocalClearPhasesRoundTripWithoutWritingAFakeEndpoint() = runTest {
         val store = RoomAccountStateStore(database)
-        database.appSettingsDao().setValue(AppSettings(KEY_POCKETBASE_URL, "https://stale.example.com"))
+        database.appSettingsDao().setValue(AppSettings(legacyUrl, "https://stale.example.com"))
         val localBinding = CacheBinding(
             canonicalEndpoint = "",
             serverInstanceId = "",
@@ -124,15 +152,17 @@ class AccountStateStoreTest {
             purpose = AccountTransitionPurpose.LOCAL_CLEAR,
         )
 
-        store.persistBindingAndTransition(localBinding, filesPending)
-
+        store.writeCacheBinding(localBinding)
         assertEquals(localBinding, store.readCacheBinding())
+        store.persistBindingAndTransition(null, filesPending)
+
+        assertNull(store.readCacheBinding())
         assertEquals(filesPending, store.readTransition())
-        assertNull(database.appSettingsDao().getValue(KEY_POCKETBASE_URL))
+        assertNull(database.appSettingsDao().getValue(legacyUrl))
     }
 
     @Test
-    fun authoritativeReplacementPersistsOnlyExecutableRecoveryPhases() = runTest {
+    fun previousReplacementMarkersRemainRecognizableButInvalidPhasesFailClosed() = runTest {
         val store = RoomAccountStateStore(database)
         val replacement = AccountTransition(
             sourceAccountId = LOCAL_CACHE_OWNER_ID,
@@ -168,21 +198,49 @@ class AccountStateStoreTest {
         })
     }
 
-    private fun binding() = CacheBinding(
-        canonicalEndpoint = "https://tasks.example.com:443",
-        serverInstanceId = "server",
-        accountId = "account-a",
-        capabilityVersion = 2,
-        boundaryEpoch = 4L,
-    )
+    @Test
+    fun pendingImportPreservesTheLocalBindingAndExactDigestThroughReopen() = runTest {
+        val source = CacheBinding("", "", LOCAL_CACHE_OWNER_ID, 0, 4L, CacheMode.LOCAL_ONLY)
+        val marker = transition(AccountTransitionPhase.CLAIM_PENDING).copy(
+            sourceAccountId = LOCAL_CACHE_OWNER_ID, purpose = AccountTransitionPurpose.LOCAL_UPLOAD,
+            importId = "import-one", sourceDigest = "a".repeat(64),
+        )
+        val settings = BackendSettings(
+            pending = BackendConfig.Firebase("test-project", "key", "test-project.appspot.com"),
+            remembered = BackendConfig.PocketBase("https://tasks.example", "one"),
+        )
+        RoomAccountStateStore(database).persistBindingAndTransition(source, marker, settings)
+        database.close()
+        database = Room.databaseBuilder<AppDatabase>(name = databaseFile.absolutePath)
+            .setDriver(BundledSQLiteDriver()).setJournalMode(RoomDatabase.JournalMode.TRUNCATE).build()
+        val reopened = RoomAccountStateStore(database)
+        assertEquals(source, reopened.readCacheBinding())
+        assertEquals(marker, reopened.readTransition())
+        assertEquals(settings, reopened.readBackendSettings())
+        assertEquals(5L, reopened.readLastBoundaryEpoch())
+        val seeding = marker.copy(phase = AccountTransitionPhase.EXACT_SEED_PENDING)
+        val verified = settings.copy(verifiedImportId = seeding.importId)
+        reopened.persistBindingAndTransition(source, seeding, verified)
+        assertEquals(source, reopened.readCacheBinding())
+        assertEquals(seeding, reopened.readTransition())
+        assertEquals(verified, reopened.readBackendSettings())
+        reopened.persistBindingAndTransition(binding(), null, BackendSettings(active = settings.pending))
+        assertNull(reopened.readBackendSettings().verifiedImportId)
+        reopened.writeTransition(marker.copy(sourceDigest = null))
+        assertFailsWith<SecureTokenStoreException> { reopened.readTransition() }
+    }
+
+    private fun binding() = CacheBinding("test-project", "test-project", "account-b", 1, 5L, CacheMode.FIREBASE)
 
     private fun transition(phase: AccountTransitionPhase) = AccountTransition(
         sourceAccountId = "account-a",
         destinationAccountId = "account-b",
-        canonicalEndpoint = "https://tasks.example.com:443",
-        serverInstanceId = "server",
-        capabilityVersion = 2,
+        canonicalEndpoint = "test-project",
+        serverInstanceId = "test-project",
+        capabilityVersion = 1,
         boundaryEpoch = 5L,
         phase = phase,
+        purpose = AccountTransitionPurpose.FIREBASE_CHANGE,
+        sourceEpoch = 4L,
     )
 }

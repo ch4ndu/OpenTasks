@@ -1,41 +1,30 @@
 package com.udnahc.opentasks.data.sync.records
 
+import com.udnahc.opentasks.data.auth.firebaseSegment
 import com.udnahc.opentasks.data.model.TaskTag
-import io.github.agrevster.pocketbaseKotlin.models.utils.BaseModel
-import kotlinx.serialization.SerialName
+import com.udnahc.opentasks.data.sync.SyncRecord
 import kotlinx.serialization.Serializable
 
 @Serializable
-class TaskTagRecord(
-    val localId: String = "",
-    val taskId: String = "",
-    val tagId: String = "",
-    val isDeleted: Boolean = false,
-    @SerialName("localCreatedAt") val createdAtUtc: Long = 0L,
-    @SerialName("localUpdatedAt") val updatedAtUtc: Long = 0L,
-) : BaseModel()
+internal data class TaskTagRecord(
+    override val id: String,
+    val taskId: String,
+    val tagId: String,
+    override val isDeleted: Boolean,
+    val createdAt: Long,
+    override val updatedAt: Long,
+) : SyncRecord {
+    init {
+        require(':' !in taskId && ':' !in tagId && id == taskTagLocalId(firebaseSegment(taskId), firebaseSegment(tagId)))
+    }
+}
 
-fun TaskTag.toTaskTagRecord(): TaskTagRecord = TaskTagRecord(
-    localId = taskTagLocalId(taskId, tagId),
-    taskId = taskId,
-    tagId = tagId,
-    isDeleted = isDeleted,
-    createdAtUtc = createdAt,
-    updatedAtUtc = updatedAt,
+internal fun TaskTag.toTaskTagRecord() = TaskTagRecord(
+    taskTagLocalId(taskId, tagId), taskId, tagId, isDeleted, createdAt, updatedAt,
 )
 
-fun TaskTagRecord.toTaskTag(): TaskTag = TaskTag(
-    taskId = taskId,
-    tagId = tagId,
-    pbId = id,
-    isSynced = true,
-    isDeleted = isDeleted,
-    createdAt = createdAtUtc,
-    updatedAt = updatedAtUtc,
+internal fun TaskTagRecord.toTaskTag() = TaskTag(
+    taskId, tagId, isSynced = true, isDeleted = isDeleted, createdAt = createdAt, updatedAt = updatedAt,
 )
 
-fun taskTagLocalId(
-    taskId: String,
-    tagId: String
-): String = "$taskId:$tagId"
-
+fun taskTagLocalId(taskId: String, tagId: String): String = "$taskId:$tagId"

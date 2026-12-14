@@ -19,8 +19,7 @@ import com.udnahc.opentasks.data.model.CalendarEvent
 import com.udnahc.opentasks.data.model.Task
 import com.udnahc.opentasks.data.notification.NotificationPermissionChecker
 import com.udnahc.opentasks.data.repository.TaskRepository
-import com.udnahc.opentasks.data.sync.PocketBaseClientProvider
-import com.udnahc.opentasks.data.sync.SyncService
+import com.udnahc.opentasks.data.sync.testSyncService
 import com.udnahc.opentasks.domain.action.settings.SaveTextSizePreferenceAction
 import com.udnahc.opentasks.domain.action.settings.SaveThemePreferenceAction
 import com.udnahc.opentasks.domain.action.settings.SaveUiExperienceAction
@@ -427,15 +426,13 @@ class SettingsExportOwnershipTest : MainDispatcherRule() {
         checker: CheckNotificationPermissionUseCase = CheckNotificationPermissionUseCase(NotificationPermissionChecker()),
     ): SettingsViewModel {
         val settings = FakeAppSettingsRepository()
-        val provider = PocketBaseClientProvider()
         val mutationGate = MutexAccountMutationGate()
         return SettingsViewModel(
             observeUiExperience = ObserveUiExperienceUseCase(settings),
             observeThemePreference = ObserveThemePreferenceUseCase(settings),
             observeTextSizePreference = ObserveTextSizePreferenceUseCase(settings),
             triggerSyncAction = TriggerSyncAction(
-                provider,
-                SyncService(provider, emptyList(), accountMutationGate = mutationGate),
+                testSyncService({ null }),
                 coroutineDispatcher = dispatcher,
             ),
             saveUiExperienceAction = SaveUiExperienceAction(settings),
