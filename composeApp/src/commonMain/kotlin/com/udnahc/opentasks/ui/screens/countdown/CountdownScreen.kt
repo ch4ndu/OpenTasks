@@ -58,6 +58,7 @@ import com.udnahc.opentasks.ui.theme.PrimaryBlue
 import com.udnahc.opentasks.ui.theme.PriorityHigh
 import com.udnahc.opentasks.ui.theme.PriorityMedium
 import com.udnahc.opentasks.ui.theme.PriorityNone
+import com.udnahc.opentasks.viewmodel.CountdownIntent
 import com.udnahc.opentasks.viewmodel.CountdownViewModel
 import opentasks.composeapp.generated.resources.Res
 import opentasks.composeapp.generated.resources.countdown_days_ago
@@ -119,26 +120,28 @@ fun CountdownScreen(
     onCountdownClick: (Countdown) -> Unit,
     onSettingsClick: () -> Unit = {},
 ) {
-    val hasStoredCountdowns by viewModel.hasStoredCountdowns.collectAsState()
-    val selectedFilter by viewModel.selectedFilter.collectAsState()
-    val loadState by viewModel.loadState.collectAsState()
+    val selectFilter: (CountdownType?) -> Unit = { viewModel.onIntent(CountdownIntent.SelectFilter(it)) }
+    val retry = { viewModel.onIntent(CountdownIntent.Retry) }
     if (isReimagined) {
-        val items by viewModel.reimaginedCountdownItems.collectAsState()
-        ReimaginedCountdownContent(items, hasStoredCountdowns, selectedFilter, viewModel::selectFilter, onCountdownClick, onCreateCountdown, onSettingsClick, loadState, viewModel::retryLoad)
-        return
+        val state by viewModel.reimaginedState.collectAsState()
+        ReimaginedCountdownContent(
+            state.items, state.hasStoredCountdowns, state.selectedFilter, selectFilter,
+            onCountdownClick, onCreateCountdown, onSettingsClick, state.loadState, retry,
+        )
+    } else {
+        val state by viewModel.state.collectAsState()
+        CountdownContent(
+            onCreateCountdown = onCreateCountdown,
+            countdowns = state.items,
+            hasStoredCountdowns = state.hasStoredCountdowns,
+            selectedFilter = state.selectedFilter,
+            onFilterSelected = selectFilter,
+            onCountdownClick = onCountdownClick,
+            onSettingsClick = onSettingsClick,
+            loadState = state.loadState,
+            onRetry = retry,
+        )
     }
-    val countdowns by viewModel.visibleCountdownItems.collectAsState()
-    CountdownContent(
-        onCreateCountdown = onCreateCountdown,
-        countdowns = countdowns,
-        hasStoredCountdowns = hasStoredCountdowns,
-        selectedFilter = selectedFilter,
-        onFilterSelected = viewModel::selectFilter,
-        onCountdownClick = onCountdownClick,
-        onSettingsClick = onSettingsClick,
-        loadState = loadState,
-        onRetry = viewModel::retryLoad,
-    )
 }
 
 @OptIn(ExperimentalMaterial3Api::class)

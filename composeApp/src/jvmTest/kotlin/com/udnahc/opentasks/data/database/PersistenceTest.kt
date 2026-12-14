@@ -15,15 +15,24 @@ import com.udnahc.opentasks.data.auth.AccountTransitionPhase
 import com.udnahc.opentasks.data.auth.AccountTransitionPurpose
 import com.udnahc.opentasks.data.auth.LOCAL_CACHE_OWNER_ID
 import com.udnahc.opentasks.data.extensions.MILLIS_PER_DAY
+import com.udnahc.opentasks.data.extensions.computeLocalMillis
+import com.udnahc.opentasks.data.extensions.dayKey
 import com.udnahc.opentasks.data.extensions.localNow
 import com.udnahc.opentasks.data.extensions.localToUtc
 import com.udnahc.opentasks.data.extensions.utcToLocal
 import com.udnahc.opentasks.data.model.AttachmentSyncState
 import com.udnahc.opentasks.data.model.AppSettings
 import com.udnahc.opentasks.data.model.ATTACHMENT_OWNER_TASK
+import com.udnahc.opentasks.data.model.CalendarTaskSpan
 import com.udnahc.opentasks.data.model.Countdown
+import com.udnahc.opentasks.data.model.LinkedTaskRow
+import com.udnahc.opentasks.data.model.NoteTaskLink
+import com.udnahc.opentasks.data.model.RecurrenceType
 import com.udnahc.opentasks.data.model.TaskCompletion
+import com.udnahc.opentasks.data.model.TaskListFilter
+import com.udnahc.opentasks.data.model.TaskPriority
 import com.udnahc.opentasks.data.model.TaskStatus
+import com.udnahc.opentasks.data.repository.AttachmentRepository
 import com.udnahc.opentasks.data.repository.AttachmentRepositoryImpl
 import com.udnahc.opentasks.data.repository.AppSettingsRepositoryImpl
 import com.udnahc.opentasks.data.repository.CategoryRepositoryImpl
@@ -32,6 +41,7 @@ import com.udnahc.opentasks.data.repository.NoteRepositoryImpl
 import com.udnahc.opentasks.data.repository.PostCommitWarningPhase
 import com.udnahc.opentasks.data.repository.TagRepositoryImpl
 import com.udnahc.opentasks.data.repository.TaskRepositoryImpl
+import com.udnahc.opentasks.data.repository.withUtcTimestamps
 import com.udnahc.opentasks.data.sync.SyncTrigger
 import com.udnahc.opentasks.data.settings.RoomAccountStateStore
 import com.udnahc.opentasks.domain.action.task.DeleteTaskAction
@@ -55,12 +65,25 @@ import java.io.File
 import com.udnahc.opentasks.domain.action.task.TaskWriteCoordinator
 import com.udnahc.opentasks.domain.action.task.TaskWriteIntent
 import com.udnahc.opentasks.domain.action.task.TaskWriteResult
+import com.udnahc.opentasks.domain.time.LocalDaySignal
+import com.udnahc.opentasks.domain.usecase.attachment.ObserveTaskImageSummariesUseCase
+import com.udnahc.opentasks.domain.usecase.task.ObserveActiveTaskIdsUseCase
+import com.udnahc.opentasks.domain.usecase.task.ObserveAllTasksUseCase
+import com.udnahc.opentasks.domain.usecase.task.ObserveLinkedTasksUseCase
+import com.udnahc.opentasks.domain.usecase.task.ObserveNoteTaskLinksUseCase
 import com.udnahc.opentasks.domain.usecase.task.ObserveTaskByIdUseCase
+import com.udnahc.opentasks.domain.usecase.task.ObserveTaskOverviewCountsUseCase
+import com.udnahc.opentasks.domain.usecase.task.ObserveTasksByDayUseCase
+import com.udnahc.opentasks.domain.usecase.task.ObserveTasksByPriorityUseCase
+import com.udnahc.opentasks.domain.usecase.task.ObserveTasksForFilterUseCase
 import com.udnahc.opentasks.domain.usecase.task.TaskReminderEligibilityUseCase
 import com.udnahc.opentasks.ui.screens.tapTaskFormDone
 import com.udnahc.opentasks.ui.screens.toTaskFormData
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.test.runTest
+import kotlinx.datetime.LocalDate
 import kotlin.test.AfterTest
 import kotlin.test.BeforeTest
 import kotlin.test.Test
@@ -439,6 +462,120 @@ class PersistenceTest {
 
         database.taskDao().getAllTasks().test {
             assertEquals(listOf("new", "old"), awaitItem().map { it.id })
+            cancelAndIgnoreRemainingEvents()
+        }
+    }
+
+    @Test
+    fun overviewAndDisplayRowsKeepFilterBoundariesOrderAndOnlyRequestedFields() = runTest {
+        val dao = database.taskDao()
+        val repository = TaskRepositoryImpl(dao, NoOpSyncTrigger, database, mutationGate = mutationGate)
+        val signal = LocalDaySignal(currentDate = { LocalDate(2026, 5, 4) })
+        val today = computeLocalMillis(2026, 5, 4, hour = 0)
+        val category = TaskListFilter.Category("work")
+        val overdue = testTask(
+            id = "overdue", categoryId = category.id, deadline = today - 1, priority = TaskPriority.HIGH,
+            isStarred = true, recurrenceType = RecurrenceType.DAILY, isSynced = true, pbId = "remote",
+            updatedAt = today,
+        ).copy(isShortlisted = true)
+        val done = testTask(
+            id = "completed", categoryId = category.id, status = TaskStatus.DONE, priority = TaskPriority.HIGH,
+            deadline = today + MILLIS_PER_DAY, isStarred = true, updatedAt = today + 4,
+        ).copy(completedAt = today)
+        val due = testTask(id = "today", categoryId = category.id, deadline = today, updatedAt = today + 3)
+        val later = testTask(id = "next-week", categoryId = category.id, deadline = today + 7 * MILLIS_PER_DAY, updatedAt = today + 2)
+        val undated = testTask(id = "undated", categoryId = category.id, updatedAt = today + 1)
+        val deleted = overdue.copy(id = "deleted", isDeleted = true)
+        for (task in listOf(overdue, done, deleted, undated, due, later)) dao.insert(task.withUtcTimestamps())
+
+        val full = repository.getAllTasks().first()
+        assertEquals(listOf(done, due, later, undated, overdue), full)
+        val counts = ObserveTaskOverviewCountsUseCase(repository, signal)().first()
+        assertEquals(
+            mapOf(
+                category to 4, TaskListFilter.Today to 2, TaskListFilter.Overdue to 1,
+                TaskListFilter.Starred to 1, TaskListFilter.HighPriority to 1, TaskListFilter.NoDate to 1,
+                TaskListFilter.Shortlist to 1, TaskListFilter.DueThisWeek to 1,
+            ),
+            counts,
+        )
+        val filtered = ObserveTasksForFilterUseCase(repository, signal)
+        val list = full.map { it.copy(pbId = null, isSynced = false) }
+        assertEquals(list, filtered.displayRows(category, includeContent = true).first())
+        val board = list.map { it.copy(content = "") }
+        assertEquals(board, ObserveAllTasksUseCase(repository).displayRows().first())
+        assertEquals(
+            board.filter { it.id in setOf(done.id, due.id, overdue.id) },
+            filtered.displayRows(TaskListFilter.Today, includeContent = false).first(),
+        )
+        val matrix = ObserveTasksByPriorityUseCase(repository)
+        val groups = matrix().first()
+        assertEquals(listOf(overdue, done), groups[TaskPriority.HIGH])
+        assertEquals(groups, matrix.displayRows(includeContent = true).first())
+        assertEquals(
+            groups.mapValues { (_, tasks) -> tasks.map { it.copy(content = "") } },
+            matrix.displayRows(includeContent = false).first(),
+        )
+    }
+
+    @Test
+    fun calendarRowsKeepOriginalOccurrencesCompletedSpansAndStartDayGrouping() = runTest {
+        val dao = database.taskDao()
+        val repository = TaskRepositoryImpl(dao, NoOpSyncTrigger, database, mutationGate = mutationGate)
+        val start = computeLocalMillis(2026, 5, 4, 23, 30)
+        val event = testTask(
+            id = "overnight", deadline = start, endDeadline = start + MILLIS_PER_DAY,
+            recurrenceType = RecurrenceType.WEEKLY, categoryId = "work", priority = TaskPriority.HIGH,
+            isSynced = true, pbId = "remote", updatedAt = start,
+        ).copy(notifyBeforeValue = 15)
+        val done = testTask(
+            id = "done", deadline = start - 1, isAllDay = true, status = TaskStatus.DONE, updatedAt = start + 1,
+        )
+        for (task in listOf(event, done, event.copy(id = "deleted", isDeleted = true), testTask(id = "undated"))) {
+            dao.insert(task.withUtcTimestamps())
+        }
+        val calendar = ObserveTasksByDayUseCase(repository)
+        val expected = calendar().first().mapValues { (_, tasks) -> tasks.map { it.copy(content = "", createdAt = 0L) } }
+        assertEquals(setOf(dayKey(start)), expected.keys)
+        assertEquals(listOf("done", "overnight"), expected.getValue(dayKey(start)).map { it.id })
+        assertEquals(expected, calendar.displayRows().first())
+        assertEquals(
+            listOf(CalendarTaskSpan(start - 1, null), CalendarTaskSpan(start, event.endDeadline)),
+            calendar.occupancy().first().sortedBy { it.deadline },
+        )
+    }
+
+    @Test
+    fun activeIdsAndNoteLinksKeepCompletedRowsAndExcludeTombstones() = runTest {
+        val dao = database.taskDao()
+        val repository = TaskRepositoryImpl(dao, NoOpSyncTrigger, database, mutationGate = mutationGate)
+        val start = computeLocalMillis(2026, 5, 4)
+        val open = testTask(
+            id = "open", deadline = start, recurrenceType = RecurrenceType.DAILY, updatedAt = start,
+            status = TaskStatus.IN_PROGRESS, categoryId = "work",
+        ).copy(sourceNoteId = "mixed")
+        val done = testTask(id = "done", status = TaskStatus.DONE, updatedAt = start + 1).copy(sourceNoteId = "mixed")
+        val closed = done.copy(id = "closed", sourceNoteId = "finished")
+        val deleted = open.copy(id = "deleted", sourceNoteId = "finished", isDeleted = true)
+        for (task in listOf(open, done, closed, deleted, testTask(id = "unlinked"))) dao.insert(task.withUtcTimestamps())
+
+        val links = ObserveNoteTaskLinksUseCase(repository)
+        assertEquals(
+            listOf(NoteTaskLink("finished", 1, false), NoteTaskLink("mixed", 2, true)),
+            links().first().sortedBy { it.sourceNoteId },
+        )
+        val linked = ObserveLinkedTasksUseCase(repository)
+        val expected = repository.getAllTasks().first().filter { it.sourceNoteId == "mixed" }.map {
+            LinkedTaskRow(it.id, "mixed", it.title, it.categoryId, it.status, it.recurrenceType, it.deadline, it.updatedAt)
+        }
+        assertEquals(listOf("done", "open"), expected.map { it.id })
+        assertEquals(expected, linked("mixed").first())
+        assertEquals(emptyList(), linked("missing").first())
+        ObserveActiveTaskIdsUseCase(repository)().test {
+            assertEquals(setOf("open", "done", "closed", "unlinked"), awaitItem())
+            dao.update(open.copy(title = "Renamed").withUtcTimestamps())
+            dao.update(done.copy(isDeleted = true).withUtcTimestamps())
+            assertEquals(setOf("open", "closed", "unlinked"), awaitItem())
             cancelAndIgnoreRemainingEvents()
         }
     }
@@ -1016,6 +1153,30 @@ class PersistenceTest {
             assertEquals(AttachmentSyncState.FAILED, summary.worstSyncState)
             cancelAndIgnoreRemainingEvents()
         }
+        val dao = database.attachmentDao()
+        dao.insert(testAttachment(id = "other", ownerId = "outside", syncState = AttachmentSyncState.BLOCKED))
+        dao.insert(testAttachment(id = "file", ownerId = "task", kind = "file"))
+        val initial = repository.observeTaskImageSummaries().first()
+        val original = initial.single { it.ownerId == "task" }
+        assertEquals(2, original.imageCount)
+        assertEquals(AttachmentSyncState.FAILED, original.worstSyncState)
+        dao.insert(testAttachment(id = "unrelated", ownerId = "outside"))
+        val unrelated = repository.observeTaskImageSummaries().first()
+        assertEquals(2, unrelated.single { it.ownerId == "outside" }.imageCount)
+        dao.insert(testAttachment(id = "blocked", ownerId = "task", sortOrder = 3, syncState = AttachmentSyncState.BLOCKED))
+        val changed = repository.observeTaskImageSummaries().first()
+
+        // Replay each Room snapshot so invalidation coalescing cannot hide an unrelated emission.
+        val snapshots = object : AttachmentRepository by repository {
+            override fun observeTaskImageSummaries() = flowOf(initial, unrelated, changed)
+        }
+        val summaries = ObserveTaskImageSummariesUseCase(snapshots)
+        val blocked = original.copy(imageCount = 3, worstSyncState = AttachmentSyncState.BLOCKED)
+        assertEquals(
+            listOf(mapOf("task" to original), mapOf("task" to blocked)),
+            summaries(setOf("task", "missing")).toList(),
+        )
+        assertEquals(emptyMap(), summaries(emptySet()).toList().single())
     }
 
     @Test

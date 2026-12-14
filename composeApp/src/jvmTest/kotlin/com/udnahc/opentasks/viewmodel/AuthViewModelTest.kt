@@ -23,18 +23,25 @@ import com.udnahc.opentasks.domain.action.account.*
 import com.udnahc.opentasks.domain.action.settings.ClearLocalDataAction
 import com.udnahc.opentasks.domain.usecase.account.GetBackendConfigUseCase
 import com.udnahc.opentasks.domain.usecase.account.ObserveAccountSessionUseCase
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
+import kotlin.test.assertIs
+import kotlin.test.assertNotNull
 import kotlin.test.assertNull
+import kotlin.test.assertSame
 import kotlin.test.assertTrue
 
 @OptIn(ExperimentalCoroutinesApi::class)
@@ -48,18 +55,18 @@ class AuthViewModelTest : MainDispatcherRule() {
         val repository = FakeAccountRepository(loginGate = releaseLogin)
         val viewModel = authViewModel(repository)
 
-        viewModel.login(firebase, "first@example.com", "first-password")
+        viewModel.onIntent(AuthIntent.Login(firebase, "first@example.com", "first-password"))
         runCurrent()
-        viewModel.login(firebase, "second@example.com", "second-password")
+        viewModel.onIntent(AuthIntent.Login(firebase, "second@example.com", "second-password"))
 
         assertEquals(1, repository.loginRequests.size)
         assertEquals("first@example.com", repository.loginRequests.single().email)
-        assertEquals(AccountOperation.SIGNING_IN, viewModel.operation.value)
+        assertEquals(AccountOperation.SIGNING_IN, viewModel.uiState.value.operation)
 
         releaseLogin.complete(Unit)
         advanceUntilIdle()
 
-        assertNull(viewModel.operation.value)
+        assertNull(viewModel.uiState.value.operation)
     }
 
     @Test
@@ -67,7 +74,7 @@ class AuthViewModelTest : MainDispatcherRule() {
         val repository = FakeAccountRepository(initialState = authenticatedState())
         val viewModel = authViewModel(repository)
 
-        viewModel.reauthenticate(firebase, "a@example.com", "fresh-password")
+        viewModel.onIntent(AuthIntent.Reauthenticate(firebase, "a@example.com", "fresh-password"))
         advanceUntilIdle()
 
         assertEquals(
@@ -76,7 +83,7 @@ class AuthViewModelTest : MainDispatcherRule() {
         )
         assertTrue(repository.switchRequests.isEmpty())
         assertEquals("account-a", (viewModel.sessionState.value as AccountSessionState.Authenticated).account.accountId)
-        assertNull(viewModel.operation.value)
+        assertNull(viewModel.uiState.value.operation)
     }
 
     @Test
@@ -84,9 +91,9 @@ class AuthViewModelTest : MainDispatcherRule() {
         val repository = FakeAccountRepository(initialState = authenticatedState())
         val viewModel = authViewModel(repository)
 
-        viewModel.switchAccount(authenticatedState().binding, "b@example.com", "destination-password")
+        viewModel.onIntent(AuthIntent.SwitchAccount(authenticatedState().binding, "b@example.com", "destination-password"))
         advanceUntilIdle()
-        viewModel.logout()
+        viewModel.onIntent(AuthIntent.Logout)
         advanceUntilIdle()
 
         assertEquals(
@@ -109,39 +116,169 @@ class AuthViewModelTest : MainDispatcherRule() {
         )
         val viewModel = authViewModel(repository)
 
-        viewModel.restoreSession()
+        viewModel.onIntent(AuthIntent.RestoreSession)
         advanceUntilIdle()
 
         assertEquals(AccountSessionState.Restoring, viewModel.sessionState.value)
-        assertEquals(AccountUiError.SESSION_RESTORE_FAILED, viewModel.error.value)
-        assertNull(viewModel.operation.value)
+        assertEquals(AccountUiError.SESSION_RESTORE_FAILED, viewModel.uiState.value.error)
+        assertNull(viewModel.uiState.value.operation)
     }
 
     @Test
     fun noSelectionKeepsLocalUseAndRejectsSignInWithoutAuthenticating() = runTest(dispatcher) {
         val repository = FakeAccountRepository()
         val model = authViewModel(repository)
-        model.login(null, "user@example.com", "password")
+        model.onIntent(AuthIntent.Login(null, "user@example.com", "password"))
         advanceUntilIdle()
-        assertEquals(AccountUiError.UNCONFIGURED, model.error.value)
+        assertEquals(AccountUiError.UNCONFIGURED, model.uiState.value.error)
         assertTrue(repository.loginRequests.isEmpty())
-        model.startLocalOnly()
+        model.onIntent(AuthIntent.StartLocalOnly)
         advanceUntilIdle()
         assertEquals(localState(), model.sessionState.value)
+    }
+
+    @Test
+    fun failedConfigLoadRequiresAFreshRetryAndThePinnedDestination() {
+        val loading = BackendSetupState(pin = server.binding("user", 7))
+        val first = assertIs<AuthIntent.LoadBackendConfig>(loading.request)
+        val failed = loading.failed(first, AccountProblem(AccountFailure.UNAVAILABLE))
+        assertEquals(AccountUiError.CONNECTION_UNAVAILABLE, failed.loadError)
+        assertNull(failed.request)
+        assertSame(failed, failed.test(server.origin))
+
+        val retry = failed.retry()
+        val second = assertIs<AuthIntent.LoadBackendConfig>(retry.request)
+        assertNull(retry.loadError)
+        assertSame(retry, retry.retry())
+        assertSame(retry, retry.loaded(first, server))
+        val changed = retry.loaded(second, server.copy(instanceId = "replacement"))
+        assertEquals(AccountUiError.DESTINATION_CHANGED, changed.loadError)
+        assertNull(changed.saved)
+        assertNull(changed.selected)
+
+        val recovery = changed.retry()
+        val loaded = recovery.loaded(assertIs<AuthIntent.LoadBackendConfig>(recovery.request), server)
+        assertTrue(loaded.configLoaded)
+        assertEquals(server, loaded.saved)
+        assertNull(loaded.loadError)
+        assertSame(loaded, loaded.choose(CacheMode.FIREBASE))
+    }
+
+    @Test
+    fun backThenRetestOfSameOriginIgnoresEveryOutcomeFromTheOldRequest() {
+        val loading = BackendSetupState(pin = null)
+        val loaded = loading.loaded(assertIs<AuthIntent.LoadBackendConfig>(loading.request), server)
+        val testing = loaded.choose(CacheMode.POCKETBASE_V1).test(server.origin)
+        val first = assertIs<AuthIntent.TestBackend>(testing.request)
+        assertSame(testing, testing.test(server.origin))
+        val back = assertNotNull(testing.back())
+        assertNull(back.request)
+        assertNull(back.provider)
+
+        val retry = back.choose(CacheMode.POCKETBASE_V1).test(server.origin)
+        val second = assertIs<AuthIntent.TestBackend>(retry.request)
+        assertSame(retry, retry.tested(first, server))
+        assertSame(retry, retry.failed(first, AccountProblem(AccountFailure.UNAVAILABLE)))
+        assertSame(retry, retry.cancelled(first))
+        assertEquals(loaded.choose(CacheMode.POCKETBASE_V1), retry.cancelled(second))
+        val reviewed = retry.tested(second, server)
+        assertEquals(server, reviewed.selected)
+        assertNull(reviewed.request)
+        assertNull(assertNotNull(reviewed.back()).selected)
+    }
+
+    @Test
+    fun duplicateSetupIsRejectedAndANewerTestSupersedesTheInFlightResult() = runTest(dispatcher) {
+        val repository = FakeAccountRepository()
+        val release = CompletableDeferred<Unit>()
+        val model = authViewModel(object : AccountRepository by repository {
+            override suspend fun testBackend(origin: String): BackendConfig.PocketBase {
+                val result = repository.testBackend(origin)
+                if (repository.origins.size == 1) release.await()
+                return result
+            }
+        })
+        val intent = AuthIntent.TestBackend(server.origin)
+        val first = model.onIntent(intent)
+        runCurrent()
+        assertTrue(model.onIntent(intent).isCancelled)
+        assertEquals(listOf(server.origin), repository.origins)
+        assertEquals(server, model.onIntent(AuthIntent.TestBackend(server.origin)).awaitSetup())
+        release.complete(Unit)
+        assertFailsWith<CancellationException> { first.awaitSetup() }
+        assertEquals(listOf(server.origin, server.origin), repository.origins)
+        assertNull(model.uiState.value.error)
+    }
+
+    @Test
+    fun setupCapturesTheSessionBeforeDispatchAndRejectsFailureAfterEpochChange() = runTest(dispatcher) {
+        val repository = FakeAccountRepository(initialState = localState())
+        val config = CompletableDeferred<BackendConfig?>()
+        var reads = 0
+        val model = authViewModel(object : AccountRepository by repository {
+            override suspend fun getBackendConfig(): BackendConfig? {
+                reads++
+                return config.await()
+            }
+        })
+        val queued = model.onIntent(AuthIntent.LoadBackendConfig())
+        repository.state.value = localState(epoch = 8)
+        assertFailsWith<CancellationException> { queued.awaitSetup() }
+        assertEquals(0, reads)
+
+        val reading = model.onIntent(AuthIntent.LoadBackendConfig())
+        runCurrent()
+        assertEquals(1, reads)
+        repository.state.value = localState(epoch = 9)
+        config.completeExceptionally(AccountProblem(AccountFailure.UNAVAILABLE))
+        assertFailsWith<CancellationException> { reading.awaitSetup() }
+        assertNull(model.uiState.value.error)
+    }
+
+    @Test
+    fun leavingSetupCancelsTheOwnedConnectionTestAndAllowsRetry() = runTest(dispatcher) {
+        val repository = FakeAccountRepository()
+        val cancelled = CompletableDeferred<Unit>()
+        val model = authViewModel(object : AccountRepository by repository {
+            override suspend fun testBackend(origin: String): BackendConfig.PocketBase {
+                val result = repository.testBackend(origin)
+                if (repository.origins.size == 1) {
+                    try {
+                        awaitCancellation()
+                    } finally {
+                        cancelled.complete(Unit)
+                    }
+                }
+                return result
+            }
+        })
+        val request = model.onIntent(AuthIntent.TestBackend(server.origin))
+        val screen = launch { request.awaitSetup() }
+        runCurrent()
+        assertEquals(listOf(server.origin), repository.origins)
+        screen.cancelAndJoin()
+        runCurrent()
+        assertTrue(request.isCancelled)
+        assertTrue(cancelled.isCompleted)
+        assertNull(model.uiState.value.error)
+        assertEquals(server, model.onIntent(AuthIntent.TestBackend(server.origin)).awaitSetup())
+        assertEquals(listOf(server.origin, server.origin), repository.origins)
     }
 
     @Test
     fun pocketBaseRequiresCanonicalTestAndForwardsTheTestedInstance() = runTest(dispatcher) {
         val repository = FakeAccountRepository(saved = firebase)
         val model = authViewModel(repository)
-        assertEquals(firebase, model.loadBackendConfig())
-        assertFailsWith<IllegalArgumentException> { model.testBackend("http://tasks.example.com") }
+        assertEquals(firebase, model.onIntent(AuthIntent.LoadBackendConfig()).awaitSetup())
+        assertFailsWith<IllegalArgumentException> {
+            model.onIntent(AuthIntent.TestBackend("http://tasks.example.com")).awaitSetup()
+        }
         assertTrue(repository.origins.isEmpty())
-        val config = model.testBackend("HTTPS://TASKS.example.com:443/")
+        val config = model.onIntent(AuthIntent.TestBackend("HTTPS://TASKS.example.com:443/")).awaitSetup()
         assertEquals(listOf(server.origin), repository.origins)
         assertEquals(server, config)
         assertTrue(repository.loginRequests.isEmpty())
-        model.login(config, "user@example.com", "password")
+        model.onIntent(AuthIntent.Login(config, "user@example.com", "password"))
         advanceUntilIdle()
         assertEquals(listOf<BackendConfig>(server), repository.configs)
         assertEquals("user@example.com", repository.loginRequests.single().email)
@@ -155,27 +292,34 @@ class AuthViewModelTest : MainDispatcherRule() {
         )
         val repository = FakeAccountRepository(initialState = repair, saved = firebase)
         val model = authViewModel(repository)
-        model.reauthenticate(firebase.copy(storageBucket = "project.firebasestorage.app"), "a@example.com", "password")
+        model.onIntent(AuthIntent.Reauthenticate(firebase.copy(storageBucket = "project.firebasestorage.app"), "a@example.com", "password"))
         advanceUntilIdle()
-        assertEquals(AccountUiError.UNSUPPORTED, model.error.value)
+        assertEquals(AccountUiError.UNSUPPORTED, model.uiState.value.error)
         repository.saved = null
-        model.reauthenticate(BackendConfig.Firebase("another", "client", "another.appspot.com"), "a@example.com", "password")
+        model.onIntent(AuthIntent.Reauthenticate(BackendConfig.Firebase("another", "client", "another.appspot.com"), "a@example.com", "password"))
         advanceUntilIdle()
         assertTrue(repository.reauthenticateRequests.isEmpty())
         val rotated = firebase.copy(apiKey = "rotated")
-        model.reauthenticate(rotated, "a@example.com", "password")
+        model.onIntent(AuthIntent.Reauthenticate(rotated, "a@example.com", "password"))
         advanceUntilIdle()
         assertEquals(listOf<BackendConfig>(rotated), repository.configs)
-        assertNull(model.error.value)
+        assertNull(model.uiState.value.error)
 
         repository.state.value = repair.copy(binding = server.binding(original.account.accountId, 7))
-        assertFailsWith<AccountProblem> { model.testBackend("https://other.example.com") }
+        val wrongOrigin = assertFailsWith<AccountProblem> {
+            model.onIntent(AuthIntent.TestBackend("https://other.example.com")).awaitSetup()
+        }
+        assertEquals(AccountFailure.UNSUPPORTED, wrongOrigin.reason)
         assertTrue(repository.origins.isEmpty())
         repository.instance = "changed"
-        assertFailsWith<AccountProblem> { model.testBackend(server.origin) }
-        model.reauthenticate(server.copy(instanceId = "changed"), "a@example.com", "password")
+        val wrongInstance = assertFailsWith<AccountProblem> {
+            model.onIntent(AuthIntent.TestBackend(server.origin)).awaitSetup()
+        }
+        assertEquals(AccountFailure.UNSUPPORTED, wrongInstance.reason)
+        assertEquals(listOf(server.origin), repository.origins)
+        model.onIntent(AuthIntent.Reauthenticate(server.copy(instanceId = "changed"), "a@example.com", "password"))
         advanceUntilIdle()
-        assertEquals(AccountUiError.UNSUPPORTED, model.error.value)
+        assertEquals(AccountUiError.UNSUPPORTED, model.uiState.value.error)
         assertEquals(1, repository.reauthenticateRequests.size)
     }
 
@@ -186,21 +330,22 @@ class AuthViewModelTest : MainDispatcherRule() {
             confirmationFailure = AccountProblem(AccountFailure.SETUP_IN_PROGRESS),
         )
         val model = authViewModel(repository)
-        model.prepareLocalUpload(model.testBackend(server.origin), "user@example.com", "password")
+        val tested = model.onIntent(AuthIntent.TestBackend(server.origin)).awaitSetup()
+        model.onIntent(AuthIntent.PrepareLocalUpload(tested, "user@example.com", "password"))
         advanceUntilIdle()
         val destination = server.binding("destination", 8)
-        assertEquals(destination, model.uploadPreview.value?.destination)
-        model.confirmLocalUpload()
+        assertEquals(destination, model.uiState.value.uploadPreviewFor(localState().binding)?.destination)
+        model.onIntent(AuthIntent.ConfirmLocalUpload)
         advanceUntilIdle()
-        assertEquals(destination, model.uploadPreview.value?.destination)
-        assertEquals(true, model.uploadPreview.value?.populated)
-        model.confirmLocalUpload()
-        model.cancelLocalUpload()
+        assertEquals(destination, model.uiState.value.uploadPreviewFor(localState().binding)?.destination)
+        assertEquals(true, model.uiState.value.uploadPreviewFor(localState().binding)?.populated)
+        model.onIntent(AuthIntent.ConfirmLocalUpload)
+        model.onIntent(AuthIntent.CancelLocalUpload)
         advanceUntilIdle()
         assertEquals(1, repository.confirmations)
         assertEquals(1, repository.cancellations)
         assertEquals(localState(), model.sessionState.value)
-        assertNull(model.uploadPreview.value)
+        assertNull(model.uiState.value.candidate)
     }
 
     @Test
@@ -208,31 +353,31 @@ class AuthViewModelTest : MainDispatcherRule() {
         val repository = FakeAccountRepository(initialState = authenticatedState())
         val model = authViewModel(repository)
         repository.switchFailure = AccountFailure.INVALID_CREDENTIALS
-        model.switchAccount(authenticatedState().binding, "user@example.com", "wrong")
+        model.onIntent(AuthIntent.SwitchAccount(authenticatedState().binding, "user@example.com", "wrong"))
         advanceUntilIdle()
-        assertEquals(AccountUiError.AUTHENTICATION_REJECTED, model.error.value)
+        assertEquals(AccountUiError.AUTHENTICATION_REJECTED, model.uiState.value.error)
         assertEquals(authenticatedState(), model.sessionState.value)
         repository.switchFailure = AccountFailure.UNAVAILABLE
-        model.switchAccount(authenticatedState().binding, "user@example.com", "retry")
+        model.onIntent(AuthIntent.SwitchAccount(authenticatedState().binding, "user@example.com", "retry"))
         advanceUntilIdle()
-        assertEquals(AccountUiError.CONNECTION_UNAVAILABLE, model.error.value)
+        assertEquals(AccountUiError.CONNECTION_UNAVAILABLE, model.uiState.value.error)
         assertEquals(authenticatedState(), model.sessionState.value)
-        assertNull(model.operation.value)
+        assertNull(model.uiState.value.operation)
     }
 
     @Test
     fun emptyUploadRequiresOneConfirmationBeforeActivation() = runTest(dispatcher) {
         val repository = FakeAccountRepository(initialState = localState())
         val model = authViewModel(repository)
-        model.prepareLocalUpload(firebase, "user@example.com", "password")
+        model.onIntent(AuthIntent.PrepareLocalUpload(firebase, "user@example.com", "password"))
         advanceUntilIdle()
-        assertEquals(false, model.uploadPreview.value?.populated)
+        assertEquals(false, model.uiState.value.uploadPreviewFor(localState().binding)?.populated)
         assertEquals(0, repository.confirmations)
-        model.confirmLocalUpload()
-        model.confirmLocalUpload()
+        model.onIntent(AuthIntent.ConfirmLocalUpload)
+        model.onIntent(AuthIntent.ConfirmLocalUpload)
         advanceUntilIdle()
         assertEquals(1, repository.confirmations)
-        assertNull(model.uploadPreview.value)
+        assertNull(model.uiState.value.candidate)
         assertEquals(authenticatedState(), model.sessionState.value)
     }
 
@@ -244,20 +389,20 @@ class AuthViewModelTest : MainDispatcherRule() {
                 confirmationFailure = AccountProblem(AccountFailure.POPULATED),
             )
             val model = authViewModel(repository)
-            model.prepareLocalUpload(firebase, "user@example.com", "password")
+            model.onIntent(AuthIntent.PrepareLocalUpload(firebase, "user@example.com", "password"))
             advanceUntilIdle()
-            assertEquals(mapOf("tasks" to 3), model.uploadPreview.value?.counts)
-            model.confirmLocalUpload()
+            assertEquals(mapOf("tasks" to 3), model.uiState.value.uploadPreviewFor(localState().binding)?.counts)
+            model.onIntent(AuthIntent.ConfirmLocalUpload)
             advanceUntilIdle()
-            assertEquals(true, model.uploadPreview.value?.populated)
-            model.confirmLocalUpload()
+            assertEquals(true, model.uiState.value.uploadPreviewFor(localState().binding)?.populated)
+            model.onIntent(AuthIntent.ConfirmLocalUpload)
             advanceUntilIdle()
             assertEquals(if (populated) 0 else 1, repository.confirmations)
             assertEquals(localState(), model.sessionState.value)
-            model.cancelLocalUpload()
+            model.onIntent(AuthIntent.CancelLocalUpload)
             advanceUntilIdle()
             assertEquals(1, repository.cancellations)
-            assertNull(model.uploadPreview.value)
+            assertNull(model.uiState.value.candidate)
         }
     }
 
@@ -265,18 +410,19 @@ class AuthViewModelTest : MainDispatcherRule() {
     fun newLocalEpochInvalidatesPreviewAndLegacyResetNeedsBlockedState() = runTest(dispatcher) {
         val repository = FakeAccountRepository(initialState = localState())
         val model = authViewModel(repository)
-        model.prepareLocalUpload(firebase, "user@example.com", "password")
+        model.onIntent(AuthIntent.PrepareLocalUpload(firebase, "user@example.com", "password"))
         advanceUntilIdle()
+        assertNull(model.uiState.value.uploadPreviewFor(localState(9).binding))
         repository.state.value = localState(9)
-        model.confirmLocalUpload()
-        model.resetLegacyCache()
+        model.onIntent(AuthIntent.ConfirmLocalUpload)
+        model.onIntent(AuthIntent.ResetLegacyCache)
         advanceUntilIdle()
-        assertNull(model.uploadPreview.value)
+        assertNull(model.uiState.value.candidate)
         assertEquals(0, repository.confirmations)
         assertEquals(0, repository.resets)
         repository.state.value = AccountSessionState.LegacyBlocked(4, null)
-        model.startLocalOnly()
-        model.resetLegacyCache()
+        model.onIntent(AuthIntent.StartLocalOnly)
+        model.onIntent(AuthIntent.ResetLegacyCache)
         advanceUntilIdle()
         assertEquals(1, repository.resets)
         assertEquals(AccountSessionState.SignedOut, model.sessionState.value)
@@ -292,17 +438,17 @@ class AuthViewModelTest : MainDispatcherRule() {
                 confirmationFailure = failure,
             )
             val model = authViewModel(repository)
-            model.prepareLocalUpload(firebase, "user@example.com", "password")
+            model.onIntent(AuthIntent.PrepareLocalUpload(firebase, "user@example.com", "password"))
             advanceUntilIdle()
             if (!duringPreview) {
-                model.confirmLocalUpload()
+                model.onIntent(AuthIntent.ConfirmLocalUpload)
                 advanceUntilIdle()
             }
-            assertEquals(AccountUiError.TOO_LARGE, model.error.value)
+            assertEquals(AccountUiError.TOO_LARGE, model.uiState.value.error)
             assertEquals(localState(), model.sessionState.value)
-            assertNull(model.uploadPreview.value)
-            assertNull(model.operation.value)
-            model.confirmLocalUpload()
+            assertNull(model.uiState.value.candidate)
+            assertNull(model.uiState.value.operation)
+            model.onIntent(AuthIntent.ConfirmLocalUpload)
             advanceUntilIdle()
             assertEquals(if (duringPreview) 0 else 1, repository.confirmations)
         }
@@ -315,17 +461,17 @@ class AuthViewModelTest : MainDispatcherRule() {
             confirmationFailure = AccountProblem(AccountFailure.INVALID_FILE),
         )
         val model = authViewModel(repository)
-        model.prepareLocalUpload(firebase, "user@example.com", "password")
+        model.onIntent(AuthIntent.PrepareLocalUpload(firebase, "user@example.com", "password"))
         advanceUntilIdle()
-        model.confirmLocalUpload()
+        model.onIntent(AuthIntent.ConfirmLocalUpload)
         advanceUntilIdle()
-        assertEquals(AccountUiError.INVALID_FILE, model.error.value)
-        assertNull(model.uploadPreview.value)
+        assertEquals(AccountUiError.INVALID_FILE, model.uiState.value.error)
+        assertNull(model.uiState.value.candidate)
         repository.state.value = authenticatedState()
         repository.blockLogout = true
-        model.logout()
+        model.onIntent(AuthIntent.Logout)
         advanceUntilIdle()
-        assertEquals(AccountUiError.PENDING_CHANGES, model.error.value)
+        assertEquals(AccountUiError.PENDING_CHANGES, model.uiState.value.error)
         assertEquals(authenticatedState(), model.sessionState.value)
     }
 
@@ -339,11 +485,11 @@ class AuthViewModelTest : MainDispatcherRule() {
         val ioDispatcher = StandardTestDispatcher(ioScheduler)
         val viewModel = authViewModel(repository, ioDispatcher)
         dispatcher.scheduler.runCurrent()
-        viewModel.restoreSession()
+        viewModel.onIntent(AuthIntent.RestoreSession)
         ioScheduler.runCurrent()
         assertEquals(ioDispatcher, repository.restoreDispatcher)
-        assertEquals(AccountUiError.SETUP_IN_PROGRESS, viewModel.error.value)
-        assertNull(viewModel.operation.value)
+        assertEquals(AccountUiError.SETUP_IN_PROGRESS, viewModel.uiState.value.error)
+        assertNull(viewModel.uiState.value.operation)
     }
 
     @Test
@@ -355,7 +501,7 @@ class AuthViewModelTest : MainDispatcherRule() {
     }
 
     private fun authViewModel(
-        repository: FakeAccountRepository,
+        repository: AccountRepository,
         ioDispatcher: CoroutineDispatcher = dispatcher,
         tokenStore: AuthTokenStore = NoOpAuthTokenStore,
     ): AuthViewModel = AuthViewModel(

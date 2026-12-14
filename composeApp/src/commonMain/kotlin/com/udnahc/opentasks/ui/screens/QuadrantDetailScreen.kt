@@ -55,6 +55,7 @@ import com.udnahc.opentasks.ui.theme.OpenTasksTheme
 import com.udnahc.opentasks.ui.theme.PrimaryBlue
 import com.udnahc.opentasks.ui.theme.priorityColor
 import com.udnahc.opentasks.viewmodel.MatrixLoadState
+import com.udnahc.opentasks.viewmodel.MatrixIntent
 import com.udnahc.opentasks.viewmodel.MatrixViewModel
 import opentasks.composeapp.generated.resources.*
 import opentasks.composeapp.generated.resources.Res
@@ -87,89 +88,70 @@ fun QuadrantDetailScreen(
     onTaskMutationFailure: () -> Unit = {},
     onModalBusyChanged: (Boolean) -> Unit = {},
 ) {
-    LaunchedEffect(priority) { viewModel.selectPriority(priority) }
+    LaunchedEffect(viewModel, priority) { viewModel.onIntent(MatrixIntent.SelectPriority(priority)) }
     val taskPendingSeriesChoice by viewModel.taskPendingSeriesChoice.collectAsState()
     ModalBusyEffect(taskPendingSeriesChoice != null, onModalBusyChanged)
 
-    if (isReimagined) {
-        val loadState by viewModel.loadState.collectAsState()
-        val groups by viewModel.tasksByPriority.collectAsState()
-        val dueText by viewModel.selectedPriorityTaskDueTextById.collectAsState()
-        val images by viewModel.taskImageSummaries.collectAsState()
+    val onComplete: (Task) -> Unit = { viewModel.onIntent(MatrixIntent.ToggleComplete(it)) }
+    val onRetry: () -> Unit = { viewModel.onIntent(MatrixIntent.Retry) }
+    val reimagined = isReimagined
+    val state = if (reimagined) viewModel.reimaginedDetailState.collectAsState().value
+        else viewModel.classicDetailState.collectAsState().value
+    val loadState = if (state.priority == priority) state.loadState else MatrixLoadState.LOADING
+    if (reimagined) {
         ReimaginedQuadrantDetailContent(
             title = title,
             priority = priority,
-            tasks = groups[priority].orEmpty(),
-            dueText = dueText,
-            images = images,
+            tasks = state.tasks,
+            dueText = state.dueText,
+            images = state.images,
             loadState = loadState,
             onBack = onBack,
             onCreateTask = { onCreateTask(priority) },
             onTaskClick = onTaskClick,
-            onToggleComplete = { viewModel.toggleComplete(it) },
-            onRetry = viewModel::retryLoad,
+            onToggleComplete = onComplete,
+            onRetry = onRetry,
         )
-    } else {
-        val viewMode by viewModel.viewMode.collectAsState()
-        when (viewMode) {
-            TaskListViewMode.LIST -> {
-                val listLoadState by viewModel.classicQuadrantListLoadState.collectAsState()
-                val categorizedTasks by viewModel.categorizedTasks.collectAsState()
-                val categoryNames by viewModel.categoryNames.collectAsState()
-                val taskContentPreviews by viewModel.taskContentPreviews.collectAsState()
-                val taskDueTextById by viewModel.selectedPriorityTaskDueTextById.collectAsState()
-                val defaultCategoryName = stringResource(Res.string.inbox)
-                QuadrantDetailContent(
-                    title = title,
-                    priority = priority,
-                    categorizedTasks = categorizedTasks,
-                    categoryNames = categoryNames,
-                    taskContentPreviews = taskContentPreviews,
-                    taskDueTextById = taskDueTextById,
-                    defaultCategoryName = defaultCategoryName,
-                    onBack = onBack,
-                    onTaskClick = onTaskClick,
-                    onToggleComplete = { viewModel.toggleComplete(it) },
-                    onAddTask = { onCreateTask(priority) },
-                    viewMode = viewMode,
-                    onViewModeToggle = { viewModel.setViewMode(TaskListViewMode.BOARD) },
-                    loadState = listLoadState,
-                    onRetry = viewModel::retryLoad,
-                )
-            }
-
-            TaskListViewMode.BOARD -> {
-                val loadState by viewModel.loadState.collectAsState()
-                val tasksByStatus by viewModel.tasksByStatus.collectAsState()
-                val taskDueTextById by viewModel.selectedPriorityTaskDueTextById.collectAsState()
-                QuadrantDetailBoardContent(
-                    title = title,
-                    tasksByStatus = tasksByStatus,
-                    taskDueTextById = taskDueTextById,
-                    loadState = loadState,
-                    onBack = onBack,
-                    onTaskClick = onTaskClick,
-                    onStatusChange = { task, status -> viewModel.moveTaskToStatus(task, status) },
-                    onToggleStar = viewModel::toggleStar,
-                    onViewModeToggle = { viewModel.setViewMode(TaskListViewMode.LIST) },
-                    onCreateTask = { onCreateTask(priority) },
-                    onRetry = viewModel::retryLoad,
-                )
-            }
-        }
+    } else when (state.viewMode) {
+        TaskListViewMode.LIST -> QuadrantDetailContent(
+            title = title,
+            priority = priority,
+            categorizedTasks = state.categorizedTasks,
+            categoryNames = state.categoryNames,
+            taskContentPreviews = state.previews,
+            taskDueTextById = state.dueText,
+            defaultCategoryName = stringResource(Res.string.inbox),
+            onBack = onBack,
+            onTaskClick = onTaskClick,
+            onToggleComplete = onComplete,
+            onAddTask = { onCreateTask(priority) },
+            viewMode = state.viewMode,
+            onViewModeToggle = { viewModel.onIntent(MatrixIntent.SetViewMode(TaskListViewMode.BOARD)) },
+            loadState = loadState,
+            onRetry = onRetry,
+        )
+        TaskListViewMode.BOARD -> QuadrantDetailBoardContent(
+            title = title,
+            tasksByStatus = state.tasksByStatus,
+            taskDueTextById = state.dueText,
+            loadState = loadState,
+            onBack = onBack,
+            onTaskClick = onTaskClick,
+            onStatusChange = { task, status -> viewModel.onIntent(MatrixIntent.MoveToStatus(task, status)) },
+            onToggleStar = { viewModel.onIntent(MatrixIntent.ToggleStar(it)) },
+            onViewModeToggle = { viewModel.onIntent(MatrixIntent.SetViewMode(TaskListViewMode.LIST)) },
+            onCreateTask = { onCreateTask(priority) },
+            onRetry = onRetry,
+        )
     }
 
-    if (taskPendingSeriesChoice != null) {
-        CompleteSeriesDialog(
-            onCompleteOccurrence = { viewModel.completeOccurrence() },
-            onCompleteSeries = { viewModel.completeSeries() },
-            onDismiss = { viewModel.dismissSeriesChoice() },
-        )
+    taskPendingSeriesChoice?.let { choice ->
+        TaskSeriesDialog(choice) { viewModel.onIntent(MatrixIntent.ResolveSeries(it)) }
     }
 
     TaskMutationFailureEffect(
         eventFlow = viewModel.taskMutationFailureEvent,
-        consume = viewModel::consumeTaskMutationFailureEvent,
+        consume = { viewModel.onIntent(MatrixIntent.ConsumeFailure(it)) },
         onFailure = onTaskMutationFailure,
     )
 }

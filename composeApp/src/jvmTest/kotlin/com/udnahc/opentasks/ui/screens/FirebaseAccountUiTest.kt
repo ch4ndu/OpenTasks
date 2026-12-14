@@ -88,6 +88,35 @@ class FirebaseAccountUiTest {
     }
 
     @Test
+    fun failedConfigLoadHidesProvidersUntilRetrySucceeds() {
+        var loads = 0
+        ImageComposeScene(width = 410, height = 910) {
+            OpenTasksTheme {
+                BackendSetup(
+                    isBusy = false, error = null, storageWarning = null,
+                    loadConfig = {
+                        if (++loads == 1) throw AccountProblem(AccountFailure.UNAVAILABLE)
+                        null
+                    },
+                    testBackend = { error("Unexpected server test") },
+                    onSubmit = { _, _, _ -> error("Unexpected login") }, onClearError = {}, onCancel = {},
+                )
+            }
+        }.use { scene ->
+            scene.render().close()
+            scene.render().close()
+            assertEquals(1, loads)
+            assertFalse(scene.showsLabel("Firebase"))
+            assertFalse(scene.showsLabel("PocketBase"))
+            scene.clickLabel("Retry")
+            assertEquals(2, loads)
+            assertFalse(scene.showsLabel("Retry"))
+            assertTrue(scene.showsLabel("Firebase"))
+            assertTrue(scene.showsLabel("PocketBase"))
+        }
+    }
+
+    @Test
     fun localHttpRequiresConsentForTheTestedServerAndWarnsBeforeSignIn() {
         val allow = "Allow HTTP for this server"
         val warning = "HTTP leaves sign-in and sync unencrypted. Others on the network could read or change " +

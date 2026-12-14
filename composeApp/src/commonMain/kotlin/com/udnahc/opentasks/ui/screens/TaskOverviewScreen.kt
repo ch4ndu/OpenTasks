@@ -4,6 +4,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.runtime.saveable.rememberSaveable
 import com.udnahc.opentasks.data.model.Task
 import com.udnahc.opentasks.data.model.TaskStatus
+import com.udnahc.opentasks.viewmodel.ShortlistIntent
 import com.udnahc.opentasks.viewmodel.ShortlistViewModel
 import com.udnahc.opentasks.viewmodel.ShortlistUiState
 import com.udnahc.opentasks.ui.theme.isReimagined
@@ -57,10 +58,12 @@ import com.udnahc.opentasks.ui.theme.OpenTasksTheme
 import com.udnahc.opentasks.ui.theme.PrimaryBlue
 import com.udnahc.opentasks.ui.theme.PriorityHigh
 import com.udnahc.opentasks.ui.theme.StarGold
+import com.udnahc.opentasks.viewmodel.CategoryCreationState
 import com.udnahc.opentasks.viewmodel.EditorLoadState
 import com.udnahc.opentasks.viewmodel.ListCount
 import com.udnahc.opentasks.viewmodel.SmartViewCount
 import com.udnahc.opentasks.viewmodel.TaskOverviewState
+import com.udnahc.opentasks.viewmodel.TaskOverviewIntent
 import com.udnahc.opentasks.viewmodel.TaskOverviewViewModel
 import opentasks.composeapp.generated.resources.Res
 import opentasks.composeapp.generated.resources.filter_due_this_week
@@ -122,18 +125,29 @@ fun TaskOverviewScreen(
     if (isReimagined && shortlistViewModel != null) {
         if (showShortlistChooser) {
             val pendingIds by shortlistViewModel.pendingTaskIds.collectAsState()
-            ChooseShortlistTasksBottomSheet(shortlistViewModel, pendingIds, { shortlistViewModel.setShortlisted(it.id, true) }, { showShortlistChooser = false })
+            ChooseShortlistTasksBottomSheet(
+                viewModel = shortlistViewModel,
+                pendingTaskIds = pendingIds,
+                onAdd = { shortlistViewModel.onIntent(ShortlistIntent.SetShortlisted(it.id, true)) },
+                onDismiss = { showShortlistChooser = false },
+            )
         }
-        if (showSeriesChoice) CompleteSeriesDialog(shortlistViewModel::completeOccurrence, shortlistViewModel::completeSeries, shortlistViewModel::dismissSeriesChoice)
-        TaskMutationFailureEffect(shortlistViewModel.taskMutationFailureEvent, shortlistViewModel::consumeTaskMutationFailureEvent, onTaskMutationFailure)
+        pendingSeries?.takeIf { showSeriesChoice }?.let { choice ->
+            TaskSeriesDialog(choice) { shortlistViewModel.onIntent(ShortlistIntent.ResolveSeries(it)) }
+        }
+        TaskMutationFailureEffect(
+            shortlistViewModel.taskMutationFailureEvent,
+            { shortlistViewModel.onIntent(ShortlistIntent.ConsumeFailure(it)) },
+            onTaskMutationFailure,
+        )
     }
     TaskOverviewContent(
         shortlistState = shortlistState,
-        onRetryShortlist = { shortlistViewModel?.retryLoad() },
-        onRetry = viewModel::retryLoad,
+        onRetryShortlist = { shortlistViewModel?.onIntent(ShortlistIntent.Retry) },
+        onRetry = { viewModel.onIntent(TaskOverviewIntent.Retry) },
         onChooseShortlist = { showShortlistChooser = true },
         onTaskClick = onTaskClick,
-        onCompleteShortlistTask = { shortlistViewModel?.toggleComplete(it) },
+        onCompleteShortlistTask = { shortlistViewModel?.onIntent(ShortlistIntent.ToggleComplete(it)) },
         onCreateTask = onCreateTask,
         state = state,
         onViewClick = onViewClick,
@@ -149,11 +163,16 @@ fun TaskOverviewScreen(
 
     if (showNewListDialog) {
         val creationState by viewModel.creationState.collectAsState()
+        val revision = viewModel.creationRevision.collectAsState().value
         AddCategoryDialog(
-            onDismiss = { showNewListDialog = false },
-            onConfirm = viewModel::addCategory,
+            onDismiss = {
+                if (viewModel.creationRevision.value == revision && viewModel.creationState.value == CategoryCreationState.IDLE) {
+                    showNewListDialog = false
+                }
+            },
+            onConfirm = { viewModel.onIntent(TaskOverviewIntent.AddCategory(it)) },
             creationState = creationState,
-            onAcknowledge = viewModel::acknowledgeCreation,
+            onAcknowledge = { viewModel.onIntent(TaskOverviewIntent.AcknowledgeCreation(revision)) },
         )
     }
 }

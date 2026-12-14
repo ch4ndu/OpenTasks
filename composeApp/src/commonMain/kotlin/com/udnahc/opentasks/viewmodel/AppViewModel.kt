@@ -55,12 +55,8 @@ class AppViewModel(
 
     private val _isRefreshing = MutableStateFlow(false)
     val isRefreshing: StateFlow<Boolean> = _isRefreshing.asStateFlow()
-    private val _sharedIcsImportResult = MutableStateFlow<SharedIcsImportResult?>(null)
-    val sharedIcsImportResult: StateFlow<SharedIcsImportResult?> = _sharedIcsImportResult.asStateFlow()
-    private val _sharedIcsImportConfirmation = MutableStateFlow<Long?>(null)
-    val sharedIcsImportConfirmation: StateFlow<Long?> = _sharedIcsImportConfirmation.asStateFlow()
-    private val _isSharedIcsIntakeBusy = MutableStateFlow(false)
-    val isSharedIcsIntakeBusy: StateFlow<Boolean> = _isSharedIcsIntakeBusy.asStateFlow()
+    private val mutableSharedIcs = MutableStateFlow(SharedIcsState())
+    val sharedIcs = mutableSharedIcs.asStateFlow()
     private val sharedIcsPayloadIds = mutableSetOf<Long>()
     private val pendingSharedIcsConfirmations = ArrayDeque<PendingSharedIcs>()
     private val pendingSharedIcs = ArrayDeque<PendingSharedIcs>()
@@ -68,66 +64,58 @@ class AppViewModel(
     private var sharedIcsImportJob: Job? = null
     private var isEpochAlive = true
 
-    /**
-     * Retires the process-global handoff into this account epoch but waits for
-     * explicit user confirmation before parsing or importing its ICS content.
-     */
-    fun requestSharedIcsImport(payload: SharedTaskPayload): Boolean {
+    fun onIntent(intent: AppIntent) {
+        when (intent) {
+            AppIntent.TriggerSync -> triggerSync()
+            is AppIntent.SharedIcs -> onIntent(intent)
+        }
+    }
+
+    fun onIntent(intent: AppIntent.SharedIcs): Boolean = when (intent) {
+        is AppIntent.RequestSharedIcsImport -> requestSharedIcsImport(intent.payload)
+        is AppIntent.ConfirmSharedIcsImport -> decideSharedIcsImport(intent.payloadId, confirmed = true)
+        is AppIntent.DismissSharedIcsImport -> decideSharedIcsImport(intent.payloadId, confirmed = false)
+        is AppIntent.ConsumeSharedIcsImportResult -> consumeSharedIcsImportResult(intent.result)
+    }
+
+    private fun requestSharedIcsImport(payload: SharedTaskPayload): Boolean {
         val pending = captureSharedIcs(payload) ?: return false
         pendingSharedIcsConfirmations += pending
-        showNextSharedIcsConfirmationIfIdle()
-        refreshSharedIcsBusy()
+        mutableSharedIcs.value = sharedIcs.value.copy(confirmationId = pendingSharedIcsConfirmations.first().payload.id)
         return true
     }
 
-    fun confirmSharedIcsImport(payloadId: Long): Boolean {
-        if (!isEpochAlive || _sharedIcsImportConfirmation.value != payloadId) return false
-        val pending = pendingSharedIcsConfirmations.firstOrNull() ?: return false
-        if (pending.payload.id != payloadId) return false
-
-        pendingSharedIcsConfirmations.removeFirst()
-        _sharedIcsImportConfirmation.value = null
-        pendingSharedIcs += pending
-        startNextSharedIcsIfIdle()
-        showNextSharedIcsConfirmationIfIdle()
-        refreshSharedIcsBusy()
+    private fun decideSharedIcsImport(payloadId: Long, confirmed: Boolean): Boolean {
+        if (!isEpochAlive || pendingSharedIcsConfirmations.firstOrNull()?.payload?.id != payloadId) return false
+        val pending = pendingSharedIcsConfirmations.removeFirst()
+        if (confirmed) pendingSharedIcs += pending else completeSharedTaskReview(payloadId)
+        advanceSharedIcs()
         return true
     }
 
-    fun dismissSharedIcsImport(payloadId: Long): Boolean {
-        if (!isEpochAlive || _sharedIcsImportConfirmation.value != payloadId) return false
-        val pending = pendingSharedIcsConfirmations.firstOrNull() ?: return false
-        if (pending.payload.id != payloadId) return false
-
-        pendingSharedIcsConfirmations.removeFirst()
-        _sharedIcsImportConfirmation.value = null
-        completeSharedTaskReview(payloadId)
-        showNextSharedIcsConfirmationIfIdle()
-        refreshSharedIcsBusy()
-        return true
-    }
-
-    fun consumeSharedIcsImportResult(result: SharedIcsImportResult): Boolean {
-        if (!_sharedIcsImportResult.compareAndSet(result, null)) return false
-        if (activeSharedIcs?.payload?.id == result.payloadId) {
-            activeSharedIcs = null
-            sharedIcsImportJob = null
-        }
+    private fun consumeSharedIcsImportResult(result: SharedIcsImportResult): Boolean {
+        if (!isEpochAlive || sharedIcs.value.result !== result || activeSharedIcs?.payload?.id != result.payloadId) return false
+        activeSharedIcs = null
+        sharedIcsImportJob = null
         completeSharedTaskReview(result.payloadId)
-        startNextSharedIcsIfIdle()
-        refreshSharedIcsBusy()
+        advanceSharedIcs()
         return true
     }
 
-    private fun startNextSharedIcsIfIdle() {
-        if (!isEpochAlive || activeSharedIcs != null || _sharedIcsImportResult.value != null) return
-        val next = pendingSharedIcs.removeFirstOrNull() ?: return
+    // Publish confirmation, active lease and outcome together, including direct handoff to another claim.
+    private fun advanceSharedIcs() {
+        val confirmationId = pendingSharedIcsConfirmations.firstOrNull()?.payload?.id
+        if (activeSharedIcs != null) {
+            mutableSharedIcs.value = sharedIcs.value.copy(confirmationId = confirmationId)
+            return
+        }
+        val next = pendingSharedIcs.removeFirstOrNull()
         activeSharedIcs = next
+        mutableSharedIcs.value = SharedIcsState(confirmationId, next?.payload?.id)
+        if (next == null) return
         val boundary = next.expectedBoundary
         if (boundary == null) {
-            _sharedIcsImportResult.value = SharedIcsImportResult.Failed(
-                payloadId = next.payload.id,
-            )
+            mutableSharedIcs.value = sharedIcs.value.completed(SharedIcsImportResult.Failed(next.payload.id))
             return
         }
 
@@ -171,16 +159,9 @@ class AppViewModel(
         )
     }
 
-    private fun showNextSharedIcsConfirmationIfIdle() {
-        if (!isEpochAlive || _sharedIcsImportConfirmation.value != null) return
-        _sharedIcsImportConfirmation.value = pendingSharedIcsConfirmations.firstOrNull()?.payload?.id
-    }
-
     private suspend fun publishSharedIcsResult(result: SharedIcsImportResult) {
         withContext(Dispatchers.Main.immediate) {
-            if (isEpochAlive && activeSharedIcs?.payload?.id == result.payloadId) {
-                _sharedIcsImportResult.value = result
-            }
+            if (isEpochAlive) mutableSharedIcs.value = sharedIcs.value.completed(result)
         }
     }
 
@@ -192,21 +173,12 @@ class AppViewModel(
             // A terminal result remains owned until the host consumes it. A
             // child cancellation has no result, so it advances immediately.
             sharedIcsImportJob = null
-            if (_sharedIcsImportResult.value == null) {
+            if (sharedIcs.value.result == null) {
                 activeSharedIcs = null
                 completeSharedTaskReview(payloadId)
-                startNextSharedIcsIfIdle()
-                refreshSharedIcsBusy()
+                advanceSharedIcs()
             }
         }
-    }
-
-    private fun refreshSharedIcsBusy() {
-        _isSharedIcsIntakeBusy.value = pendingSharedIcsConfirmations.isNotEmpty() ||
-            pendingSharedIcs.isNotEmpty() ||
-            activeSharedIcs != null ||
-            _sharedIcsImportConfirmation.value != null ||
-            _sharedIcsImportResult.value != null
     }
 
     override fun onCleared() {
@@ -215,16 +187,14 @@ class AppViewModel(
         pendingSharedIcsConfirmations.clear()
         pendingSharedIcs.clear()
         activeSharedIcs = null
-        _sharedIcsImportConfirmation.value = null
-        _sharedIcsImportResult.value = null
-        _isSharedIcsIntakeBusy.value = false
+        mutableSharedIcs.value = SharedIcsState()
         sharedIcsImportJob?.cancel()
         sharedIcsImportJob = null
         sharedIcsPayloadIds.clear()
         super.onCleared()
     }
 
-    fun triggerSync() {
+    private fun triggerSync() {
         val expectedBoundary = accountBoundaryExecutor.captureAuthenticatedForegroundBoundary()
         if (expectedBoundary == null) return
         if (!_isRefreshing.compareAndSet(expect = false, update = true)) return

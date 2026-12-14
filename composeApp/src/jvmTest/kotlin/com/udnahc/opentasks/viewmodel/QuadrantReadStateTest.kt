@@ -27,19 +27,13 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.cancel
-import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flow
-import kotlinx.coroutines.flow.map
-import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.TestScope
-import kotlinx.coroutines.test.UnconfinedTestDispatcher
 import kotlinx.coroutines.test.runTest
 import kotlinx.datetime.LocalDate
 import kotlin.test.Test
 import kotlin.test.assertEquals
-import kotlin.test.assertFalse
-import kotlin.test.assertTrue
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class QuadrantReadStateTest : MainDispatcherRule() {
@@ -78,36 +72,23 @@ class QuadrantReadStateTest : MainDispatcherRule() {
             }
         }
         val viewModel = matrix(FakeTaskRepository(listOf(task)), categories)
-        val rows = backgroundScope.launch(UnconfinedTestDispatcher(testScheduler)) { viewModel.categorizedTasks.collect() }
-        val names = backgroundScope.launch(UnconfinedTestDispatcher(testScheduler)) { viewModel.categoryNames.collect() }
         try {
-            viewModel.classicQuadrantListLoadState.test {
-                awaitState(MatrixLoadState.READY)
-                viewModel.categorizedTasks.first { it.flatMap { group -> group.tasks } == listOf(task) }
-                viewModel.categoryNames.first { it[category.id] == "Original" }
-
+            viewModel.classicDetailState.test {
+                val ready = awaitState(MatrixLoadState.READY)
+                assertEquals(listOf(task), ready.categorizedTasks.flatMap { it.tasks })
+                assertEquals("Original", ready.categoryNames[category.id])
                 categoryFailure.complete(Unit)
-                awaitState(MatrixLoadState.ERROR)
-                assertEquals(MatrixLoadState.READY, viewModel.loadState.value)
-                assertTrue(viewModel.categoryNamesReadFailed.value)
-                assertEquals(listOf(task), viewModel.categorizedTasks.value.flatMap { it.tasks })
-                assertEquals("Original", viewModel.categoryNames.value[category.id])
-
-                viewModel.retryLoad()
-                awaitState(MatrixLoadState.LOADING)
-                viewModel.loadState.first { it == MatrixLoadState.READY }
-                assertEquals(MatrixLoadState.LOADING, viewModel.classicQuadrantListLoadState.value)
-                assertEquals("Original", viewModel.categoryNames.value[category.id])
+                assertEquals(ready.copy(loadState = MatrixLoadState.ERROR), awaitState(MatrixLoadState.ERROR))
+                assertEquals(MatrixLoadState.READY, viewModel.classicState.first { it.loadState != MatrixLoadState.LOADING }.loadState)
+                viewModel.onIntent(MatrixIntent.Retry)
+                assertEquals(ready.copy(loadState = MatrixLoadState.LOADING), awaitState(MatrixLoadState.LOADING))
                 finishRetry.complete(Unit)
-                awaitState(MatrixLoadState.READY)
-                viewModel.categoryNames.first { it[category.id] == "Recovered" }
-                assertFalse(viewModel.categoryNamesReadFailed.value)
+                val recovered = awaitState(MatrixLoadState.READY)
+                assertEquals("Recovered", recovered.categoryNames[category.id])
                 assertEquals(2, subscriptions.get())
                 cancelAndIgnoreRemainingEvents()
             }
         } finally {
-            rows.cancel()
-            names.cancel()
             viewModel.viewModelScope.cancel()
         }
     }
@@ -119,13 +100,13 @@ class QuadrantReadStateTest : MainDispatcherRule() {
         val taskSubscriptions = AtomicInteger()
         val categorySubscriptions = AtomicInteger()
         val repository = object : TaskRepository by FakeTaskRepository() {
-            override fun getAllTasks() = flow {
+            override fun observeTaskListRows(includeContent: Boolean, includeSyncState: Boolean) = flow {
                 if (taskSubscriptions.incrementAndGet() == 1) {
-                    emit(listOf(task))
+                    emit(FakeTaskRepository(listOf(task)).observeTaskListRows(includeContent, includeSyncState).first())
                     failure.await()
                     error("Injected task read failure")
                 }
-                emit(listOf(recovered))
+                emit(FakeTaskRepository(listOf(recovered)).observeTaskListRows(includeContent, includeSyncState).first())
                 awaitCancellation()
             }
         }
@@ -137,36 +118,29 @@ class QuadrantReadStateTest : MainDispatcherRule() {
             }
         }
         val viewModel = matrix(repository, categories)
-        if (mode == DetailMode.CLASSIC_BOARD) viewModel.setViewMode(TaskListViewMode.BOARD)
-        val detailRows = when (mode) {
-            DetailMode.CLASSIC_LIST -> viewModel.categorizedTasks.map { groups -> groups.flatMap { it.tasks } }
-            DetailMode.CLASSIC_BOARD -> viewModel.tasksByStatus.map { groups -> groups.values.flatten() }
-            DetailMode.REIMAGINED -> viewModel.tasksByPriority.map { it[TaskPriority.HIGH].orEmpty() }
+        if (mode == DetailMode.CLASSIC_BOARD) viewModel.onIntent(MatrixIntent.SetViewMode(TaskListViewMode.BOARD))
+        val list = mode == DetailMode.CLASSIC_LIST
+        val detail = if (mode == DetailMode.REIMAGINED) viewModel.reimaginedDetailState else viewModel.classicDetailState
+        fun QuadrantState.rows() = when (mode) {
+            DetailMode.CLASSIC_LIST -> categorizedTasks.flatMap { it.tasks }
+            DetailMode.CLASSIC_BOARD -> tasksByStatus.values.flatten()
+            DetailMode.REIMAGINED -> tasks
         }
-        val rows = backgroundScope.launch(UnconfinedTestDispatcher(testScheduler)) { detailRows.collect() }
-        val names = if (mode == DetailMode.CLASSIC_LIST) {
-            backgroundScope.launch(UnconfinedTestDispatcher(testScheduler)) { viewModel.categoryNames.collect() }
-        } else null
-        val status = if (mode == DetailMode.CLASSIC_LIST) viewModel.classicQuadrantListLoadState else viewModel.loadState
         try {
-            status.test {
-                awaitState(MatrixLoadState.READY)
-                assertEquals(listOf(task), detailRows.first { it.isNotEmpty() })
+            detail.test {
+                val ready = awaitState(MatrixLoadState.READY)
+                assertEquals(listOf(if (list) task else task.copy(content = "")), ready.rows())
                 failure.complete(Unit)
-                awaitState(MatrixLoadState.ERROR)
-                assertEquals(listOf(task), detailRows.first())
-                assertEquals(if (mode == DetailMode.CLASSIC_LIST) 1 else 0, categorySubscriptions.get())
-
-                viewModel.retryLoad()
-                awaitState(MatrixLoadState.READY)
-                assertEquals(listOf(recovered), detailRows.first { it == listOf(recovered) })
+                assertEquals(ready.copy(loadState = MatrixLoadState.ERROR), awaitState(MatrixLoadState.ERROR))
+                assertEquals(if (list) 1 else 0, categorySubscriptions.get())
+                viewModel.onIntent(MatrixIntent.Retry)
+                val retried = awaitState(MatrixLoadState.READY)
+                assertEquals(listOf(if (list) recovered else recovered.copy(content = "")), retried.rows())
                 assertEquals(2, taskSubscriptions.get())
-                assertEquals(if (mode == DetailMode.CLASSIC_LIST) 2 else 0, categorySubscriptions.get())
+                assertEquals(if (list) 2 else 0, categorySubscriptions.get())
                 cancelAndIgnoreRemainingEvents()
             }
         } finally {
-            rows.cancel()
-            names?.cancel()
             viewModel.viewModelScope.cancel()
         }
     }
@@ -184,8 +158,10 @@ class QuadrantReadStateTest : MainDispatcherRule() {
         )
     }
 
-    private suspend fun ReceiveTurbine<MatrixLoadState>.awaitState(expected: MatrixLoadState) {
-        while (awaitItem() != expected) Unit
+    private suspend fun ReceiveTurbine<QuadrantState>.awaitState(expected: MatrixLoadState): QuadrantState {
+        var state = awaitItem()
+        while (state.loadState != expected) state = awaitItem()
+        return state
     }
 
     private enum class DetailMode { CLASSIC_LIST, CLASSIC_BOARD, REIMAGINED }

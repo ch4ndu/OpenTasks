@@ -15,6 +15,7 @@ import com.udnahc.opentasks.domain.usecase.task.*
 import com.udnahc.opentasks.testutil.*
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.test.runTest
 import kotlin.test.*
 
@@ -41,16 +42,16 @@ class TaskWorkflowViewModelTest : MainDispatcherRule() {
             awaitMatching { !it.loading && it.rows.isNotEmpty() }
             viewModel.pendingIds.test {
                 assertTrue(awaitItem().isEmpty())
-                viewModel.complete(task)
+                viewModel.onIntent(WeeklyReviewIntent.Complete(task))
                 awaitMatching { task.id in it }
                 entered.await()
-                viewModel.complete(task)
+                viewModel.onIntent(WeeklyReviewIntent.Complete(task))
                 assertEquals(0, stored.mutateExistingCalls)
                 release.complete(Unit)
                 awaitMatching { it.isEmpty() }
                 assertEquals(TaskStatus.DONE, stored.tasks.single().status)
                 assertEquals(1, history.size)
-                viewModel.complete(task)
+                viewModel.onIntent(WeeklyReviewIntent.Complete(task))
                 awaitMatching { task.id in it }
                 awaitMatching { it.isEmpty() }
                 assertEquals(TaskStatus.DONE, stored.tasks.single().status)
@@ -72,16 +73,26 @@ class TaskWorkflowViewModelTest : MainDispatcherRule() {
         viewModel.state.test {
             awaitMatching { !it.loading && it.rows.isNotEmpty() }
             repository.mutationError = IllegalStateException("Injected write failure")
-            viewModel.complete(stale)
+            viewModel.onIntent(WeeklyReviewIntent.Complete(stale))
             viewModel.failure.test {
-                awaitMatching { it != null }
+                val failure = requireNotNull(awaitMatching { it != null })
+                assertTrue(viewModel.onIntent(WeeklyReviewIntent.ConsumeFailure(failure)))
+                assertFalse(viewModel.onIntent(WeeklyReviewIntent.ConsumeFailure(failure)))
                 cancelAndIgnoreRemainingEvents()
             }
             assertTrue(viewModel.pendingIds.value.isEmpty())
             repository.mutationError = null
-            viewModel.completion.taskPendingSeriesChoice.test {
-                viewModel.complete(stale)
-                awaitMatching { it?.expectedOccurrence == 5_000L }
+            viewModel.taskPendingSeriesChoice.test {
+                viewModel.onIntent(WeeklyReviewIntent.Complete(stale))
+                val staleChoice = requireNotNull(awaitMatching { it?.expectedOccurrence == 5_000L })
+                viewModel.pendingIds.first { it.isEmpty() }
+                viewModel.onIntent(WeeklyReviewIntent.ResolveSeries(TaskSeriesResponse(staleChoice, TaskSeriesResponse.Decision.DISMISS)))
+                awaitMatching { it == null }
+                viewModel.onIntent(WeeklyReviewIntent.Complete(stale))
+                val current = requireNotNull(awaitMatching { it?.expectedOccurrence == 5_000L })
+                viewModel.onIntent(WeeklyReviewIntent.ResolveSeries(TaskSeriesResponse(staleChoice, TaskSeriesResponse.Decision.SERIES)))
+                assertTrue(current === viewModel.taskPendingSeriesChoice.value)
+                viewModel.onIntent(WeeklyReviewIntent.ResolveSeries(TaskSeriesResponse(current, TaskSeriesResponse.Decision.DISMISS)))
                 viewModel.pendingIds.test {
                     awaitMatching { it.isEmpty() }
                     cancelAndIgnoreRemainingEvents()
@@ -89,7 +100,7 @@ class TaskWorkflowViewModelTest : MainDispatcherRule() {
                 cancelAndIgnoreRemainingEvents()
             }
             account.publishState(AccountSessionState.SignedOut)
-            viewModel.complete(stale)
+            viewModel.onIntent(WeeklyReviewIntent.Complete(stale))
             assertTrue(viewModel.pendingIds.value.isEmpty())
             assertEquals(TaskStatus.TODO, repository.tasks.single().status)
             cancelAndIgnoreRemainingEvents()
@@ -115,14 +126,14 @@ class TaskWorkflowViewModelTest : MainDispatcherRule() {
         val viewModel = BulkTasksViewModel(null, ObserveAllTasksUseCase(repository), ObserveAllCategoriesUseCase(categories), LocalDaySignal(), PlainTaskDueTextProvider, BulkUpdateTasksAction(repository, categories), boundary().first)
         viewModel.state.test {
             awaitMatching { !it.loading && it.rows.size == 2 }
-            viewModel.selectAll()
-            awaitMatching { it.selected.size == 2 }
-            viewModel.apply(BulkTaskChange.Shortlist(true))
+            viewModel.onIntent(BulkTasksIntent.SelectAll)
+            viewModel.selectedIds.first { it.size == 2 }
+            viewModel.onIntent(BulkTasksIntent.Apply(BulkTaskChange.Shortlist(true)))
             entered.await()
             assertTrue(viewModel.busy.value)
-            viewModel.clear()
-            viewModel.apply(BulkTaskChange.Shortlist(false))
-            assertEquals(setOf(first.id, second.id), viewModel.state.value.selected)
+            viewModel.onIntent(BulkTasksIntent.Clear)
+            viewModel.onIntent(BulkTasksIntent.Apply(BulkTaskChange.Shortlist(false)))
+            assertEquals(setOf(first.id, second.id), viewModel.selectedIds.first { it.isNotEmpty() })
             release.complete(Unit)
             viewModel.result.test {
                 val result = checkNotNull(awaitMatching { it != null })
@@ -135,7 +146,7 @@ class TaskWorkflowViewModelTest : MainDispatcherRule() {
                 cancelAndIgnoreRemainingEvents()
             }
             assertTrue(stored.tasks.single { it.id == first.id }.isShortlisted)
-            awaitMatching { it.selected == setOf(second.id) }
+            viewModel.selectedIds.first { it == setOf(second.id) }
             cancelAndIgnoreRemainingEvents()
         }
     }

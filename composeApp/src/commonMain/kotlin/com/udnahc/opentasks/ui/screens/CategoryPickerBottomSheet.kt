@@ -39,6 +39,7 @@ import com.udnahc.opentasks.ui.theme.OpenTasksTheme
 import com.udnahc.opentasks.ui.theme.PrimaryBlue
 import com.udnahc.opentasks.viewmodel.CategoryCreationState
 import com.udnahc.opentasks.viewmodel.EditorLoadState
+import com.udnahc.opentasks.viewmodel.TaskFormIntent
 import com.udnahc.opentasks.viewmodel.TaskFormViewModel
 import opentasks.composeapp.generated.resources.category_create_failed
 import opentasks.composeapp.generated.resources.loading
@@ -83,28 +84,37 @@ fun CategoryPickerBottomSheet(
         containerColor = MaterialTheme.colorScheme.surface,
         dragHandle = null,
     ) {
+        val picker = formModel?.categoryPickerState?.collectAsState()?.value
+        val query = formModel?.categorySearchQuery?.collectAsState()?.value ?: searchQuery
         CategoryPickerContent(
-            categories = formModel?.filteredCategories?.collectAsState()?.value ?: categories,
+            categories = picker?.categories ?: categories,
             selectedCategoryId = selectedCategoryId,
-            searchQuery = formModel?.categorySearchQuery?.collectAsState()?.value ?: searchQuery,
+            searchQuery = query,
             onSearchQueryChange = onSearchQueryChange,
             onCategorySelected = onCategorySelected,
             onAddCategoryClick = { showAddDialog = true },
-            loadState = formModel?.categoryLoadState?.collectAsState()?.value ?: EditorLoadState.READY,
-            onRetry = { formModel?.retryCategories() },
+            loadState = when {
+                picker == null -> EditorLoadState.READY
+                picker.query != query -> EditorLoadState.LOADING
+                else -> picker.loadState
+            },
+            onRetry = { formModel?.onIntent(TaskFormIntent.RetryCategories) },
             onDismiss = onDismiss,
         )
     }
 
     if (showAddDialog) {
+        val creation = formModel?.categoryCreation?.collectAsState(initial = null)?.value
         AddCategoryDialog(
             onDismiss = { showAddDialog = false },
             onConfirm = { name ->
                 onAddCategory(name)
                 if (formModel == null) showAddDialog = false
             },
-            creationState = formModel?.categoryCreationState?.collectAsState()?.value ?: CategoryCreationState.IDLE,
-            onAcknowledge = { formModel?.acknowledgeCategoryCreation() },
+            creationState = creation?.state ?: CategoryCreationState.IDLE,
+            onAcknowledge = {
+                if (creation != null) formModel?.onIntent(TaskFormIntent.AcknowledgeCategoryCreation(creation.revision))
+            },
         )
     }
 }

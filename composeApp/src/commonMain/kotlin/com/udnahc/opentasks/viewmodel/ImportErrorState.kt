@@ -1,5 +1,11 @@
 package com.udnahc.opentasks.viewmodel
 
+import com.udnahc.opentasks.ExternalInputFailure
+
+internal fun ExternalInputFailure.importError() = ImportErrorState(
+    if (this == ExternalInputFailure.TOO_LARGE) ImportErrorType.FILE_TOO_LARGE else ImportErrorType.GENERIC,
+)
+
 enum class ImportErrorType {
     GENERIC,
     FILE_TOO_LARGE,

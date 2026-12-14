@@ -1,5 +1,8 @@
 package com.udnahc.opentasks.viewmodel
 
+import com.udnahc.opentasks.data.model.TaskListViewMode
+import com.udnahc.opentasks.domain.usecase.task.ObserveNoteTaskLinksUseCase
+import com.udnahc.opentasks.domain.usecase.task.ObserveLinkedTasksUseCase
 import kotlinx.coroutines.flow.filter
 import kotlinx.coroutines.flow.map
 import app.cash.turbine.test
@@ -97,12 +100,14 @@ import kotlinx.coroutines.test.TestDispatcher
 import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.resetMain
 import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.setMain
 import kotlinx.datetime.LocalDate
 import kotlin.test.AfterTest
 import kotlin.test.BeforeTest
 import kotlin.test.Test
+import kotlin.test.assertIs
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
@@ -142,17 +147,20 @@ class SharedViewModelTest : MainDispatcherRule() {
         )
         vm.state.test {
             awaitMatching { it.loadState == EditorLoadState.READY }
-            vm.addCategory("Work")
+            vm.onIntent(TaskOverviewIntent.AddCategory("Work"))
             assertEquals(CategoryCreationState.SAVING, vm.creationState.value)
             runCurrent()
             assertEquals(CategoryCreationState.FAILED, vm.creationState.value)
             assertTrue(stored.inserted.isEmpty())
-            vm.addCategory("Work")
-            vm.addCategory("Work")
+            vm.onIntent(TaskOverviewIntent.AddCategory("Work"))
+            vm.onIntent(TaskOverviewIntent.AddCategory("Work"))
             assertEquals("Work", awaitMatching { it.lists.isNotEmpty() }.lists.single().category.name)
             assertEquals(CategoryCreationState.CREATED, vm.creationState.value)
             assertEquals(2, attempts)
-            vm.acknowledgeCreation()
+            val revision = vm.creationRevision.value
+            vm.onIntent(TaskOverviewIntent.AcknowledgeCreation(revision - 1))
+            assertEquals(CategoryCreationState.CREATED, vm.creationState.value)
+            vm.onIntent(TaskOverviewIntent.AcknowledgeCreation(revision))
             assertEquals(CategoryCreationState.IDLE, vm.creationState.value)
             cancelAndIgnoreRemainingEvents()
         }
@@ -203,12 +211,12 @@ class SharedViewModelTest : MainDispatcherRule() {
             saveCalendarViewPreference = SaveCalendarViewPreferenceAction(settingsRepository),
             observeCalendarListDisplayModePreference = ObserveCalendarListDisplayModePreferenceUseCase(settingsRepository),
             saveCalendarListDisplayModePreference = SaveCalendarListDisplayModePreferenceAction(settingsRepository),
-            localDaySignal = LocalDaySignal(),
+            localDaySignal = LocalDaySignal(currentDate = { LocalDate(2026, 5, 4) }),
             ioDispatcher = dispatcher,
             projectionDispatcher = dispatcher,
         )
 
-        viewModel.calendarRenderState.test {
+        viewModel.state.map { it.render }.test {
             val rows = awaitMatching { state ->
                 state.calendarDaysByDay[dayKey(dayStart)]?.rows?.size == 3
             }.calendarDaysByDay.getValue(dayKey(dayStart)).rows
@@ -216,9 +224,9 @@ class SharedViewModelTest : MainDispatcherRule() {
             cancelAndIgnoreRemainingEvents()
         }
 
-        viewModel.saveCalendarViewPreference(CalendarViewPreference.LIST).await()
-        viewModel.selectListDay(dayStart)
-        viewModel.calendarRenderState.map { state -> state.selectedDayProjection.rows.map { it.task } }.test {
+        viewModel.onIntent(CalendarIntent.SaveView(CalendarViewPreference.LIST)).await()
+        viewModel.onIntent(CalendarIntent.SelectListDay(dayStart))
+        viewModel.state.map { state -> state.render.selectedDayProjection.rows.map { it.task } }.test {
             assertEquals(
                 listOf("all-day", "countdown_birthday", "timed"),
                 awaitMatching { it.isNotEmpty() }.map { it.id },
@@ -226,8 +234,8 @@ class SharedViewModelTest : MainDispatcherRule() {
             cancelAndIgnoreRemainingEvents()
         }
 
-        viewModel.saveCalendarViewPreference(CalendarViewPreference.DAY)
-        viewModel.saveCalendarListDisplayModePreference(CalendarListDisplayModePreference.CARD)
+        viewModel.onIntent(CalendarIntent.SaveView(CalendarViewPreference.DAY))
+        viewModel.onIntent(CalendarIntent.SaveListMode(CalendarListDisplayModePreference.CARD))
         advanceUntilIdle()
 
         assertEquals(CalendarViewPreference.DAY.name, settingsRepository.getValue("calendar_view_preference"))
@@ -255,14 +263,14 @@ class SharedViewModelTest : MainDispatcherRule() {
                 ObserveCalendarListDisplayModePreferenceUseCase(settingsRepository),
             saveCalendarListDisplayModePreference =
                 SaveCalendarListDisplayModePreferenceAction(settingsRepository),
-            localDaySignal = LocalDaySignal(),
+            localDaySignal = LocalDaySignal(currentDate = { LocalDate(2026, 5, 4) }),
             ioDispatcher = dispatcher,
             projectionDispatcher = dispatcher,
         )
         val unchangedKey = dayKey(unchanged.deadline ?: dayStart)
         val changedKey = dayKey(changed.deadline ?: dayStart)
 
-        viewModel.calendarRenderState.map { it.calendarDaysByDay }.test {
+        viewModel.state.map { it.render.calendarDaysByDay }.test {
             val initial = awaitMatching { it.containsKey(unchangedKey) && it.containsKey(changedKey) }
             val unchangedProjection = initial.getValue(unchangedKey)
 
@@ -299,14 +307,14 @@ class SharedViewModelTest : MainDispatcherRule() {
                 ObserveCalendarListDisplayModePreferenceUseCase(settingsRepository),
             saveCalendarListDisplayModePreference =
                 SaveCalendarListDisplayModePreferenceAction(settingsRepository),
-            localDaySignal = LocalDaySignal(),
+            localDaySignal = LocalDaySignal(currentDate = { LocalDate(2026, 5, 4) }),
             ioDispatcher = dispatcher,
             projectionDispatcher = dispatcher,
         )
         val firstKeys = setOf(dayKey(firstDay), dayKey(secondDay))
 
-        viewModel.saveCalendarViewPreference(CalendarViewPreference.YEAR).await()
-        viewModel.calendarRenderState.filter { it.viewPreference == CalendarViewPreference.YEAR }.map { it.taskDayKeys }.test {
+        viewModel.onIntent(CalendarIntent.SaveView(CalendarViewPreference.YEAR)).await()
+        viewModel.state.map { it.render }.filter { it.viewPreference == CalendarViewPreference.YEAR }.map { it.taskDayKeys }.test {
             assertEquals(firstKeys, awaitMatching { it == firstKeys })
 
             taskRepository.replaceTasks(listOf(first.copy(title = "Edited"), second))
@@ -372,12 +380,12 @@ class SharedViewModelTest : MainDispatcherRule() {
         )
         val viewModel = viewModelFor(TaskListFilter.Category("inbox"))
 
-        viewModel.categoryName.test {
+        viewModel.state.map { it.categoryName }.test {
             assertEquals("Inbox", awaitMatching { it.isNotEmpty() })
             cancelAndIgnoreRemainingEvents()
         }
 
-        viewModel.listProjection.map { it.groupedActiveTasks.flatMap { group -> group.tasks } }.test {
+        viewModel.state.map { it.listProjection.groupedActiveTasks.flatMap { group -> group.tasks } }.test {
             assertEquals(
                 listOf("todo", "starred"),
                 awaitMatching { tasks -> tasks.map { it.id } == listOf("todo", "starred") }.map { it.id },
@@ -385,17 +393,18 @@ class SharedViewModelTest : MainDispatcherRule() {
             cancelAndIgnoreRemainingEvents()
         }
 
-        viewModel.listProjection.map { it.completedTasks }.test {
+        viewModel.state.map { it.listProjection.completedTasks }.test {
             assertEquals(listOf("done"), awaitMatching { it.isNotEmpty() }.map { it.id })
             cancelAndIgnoreRemainingEvents()
         }
 
-        viewModelFor(TaskListFilter.Starred).tasksForSelectedCategory.test {
+        viewModelFor(TaskListFilter.Starred).state.filter { it.loadState == TaskListLoadState.READY }.map { it.listProjection.groupedActiveTasks.flatMap { group -> group.tasks } + it.listProjection.completedTasks }.test {
             assertEquals(listOf("starred"), awaitMatching { it.map { task -> task.id } == listOf("starred") }.map { it.id })
             cancelAndIgnoreRemainingEvents()
         }
 
-        viewModel.tasksByStatus.test {
+        viewModel.onIntent(TaskListIntent.SetViewMode(TaskListViewMode.BOARD))
+        viewModel.state.map { it.tasksByStatus }.test {
             val byStatus = awaitMatching { byStatus ->
                 byStatus[TaskStatus.TODO]?.map { it.id } == listOf("todo") &&
                     byStatus[TaskStatus.IN_PROGRESS]?.map { it.id } == listOf("starred") &&
@@ -404,6 +413,26 @@ class SharedViewModelTest : MainDispatcherRule() {
             assertEquals(listOf("todo"), byStatus.getValue(TaskStatus.TODO).map { it.id })
             assertEquals(listOf("starred"), byStatus.getValue(TaskStatus.IN_PROGRESS).map { it.id })
             assertEquals(listOf("done"), byStatus.getValue(TaskStatus.DONE).map { it.id })
+            taskRepository.replaceTasks(listOf(
+                testTask(id = "z", categoryId = "inbox", title = "Z", updatedAt = 60),
+                testTask(id = "a", categoryId = "inbox", title = "A", updatedAt = 30),
+            ))
+            val reordered = awaitMatching { it[TaskStatus.TODO]?.size == 2 }
+            assertEquals(TaskStatus.entries.toList(), reordered.keys.toList())
+            assertEquals(listOf("a", "z"), reordered.getValue(TaskStatus.TODO).map { it.id })
+            assertTrue(reordered.getValue(TaskStatus.IN_PROGRESS).isEmpty())
+            assertTrue(reordered.getValue(TaskStatus.DONE).isEmpty())
+            viewModel.onIntent(TaskListIntent.SetSortOption(TaskSortOption.RECENTLY_UPDATED))
+            val recent = awaitMatching { it[TaskStatus.TODO]?.map { row -> row.id } == listOf("z", "a") }
+            viewModel.onIntent(TaskListIntent.ToggleStar(recent.getValue(TaskStatus.TODO).first()))
+            val starred = awaitMatching { it[TaskStatus.TODO]?.any { row -> row.id == "z" && row.isStarred } == true }
+            viewModel.onIntent(TaskListIntent.MoveToStatus(starred.getValue(TaskStatus.TODO).single { it.id == "z" }, TaskStatus.IN_PROGRESS))
+            val moved = awaitMatching { it[TaskStatus.IN_PROGRESS]?.singleOrNull()?.id == "z" }
+            assertEquals("a", moved.getValue(TaskStatus.TODO).single().id)
+            viewModel.onIntent(TaskListIntent.MoveToStatus(moved.getValue(TaskStatus.IN_PROGRESS).single(), TaskStatus.DONE))
+            val completed = awaitMatching { it[TaskStatus.DONE]?.singleOrNull()?.id == "z" }
+            assertTrue(completed.getValue(TaskStatus.IN_PROGRESS).isEmpty())
+            assertTrue(completed.getValue(TaskStatus.DONE).single().isStarred)
             cancelAndIgnoreRemainingEvents()
         }
     }
@@ -435,7 +464,7 @@ class SharedViewModelTest : MainDispatcherRule() {
             localDaySignal = localDaySignal,
         )
 
-        viewModel.tasksForSelectedCategory.test {
+        viewModel.state.filter { it.loadState == TaskListLoadState.READY }.map { it.listProjection.groupedActiveTasks.flatMap { group -> group.tasks } + it.listProjection.completedTasks }.test {
             assertEquals(emptyList(), awaitItem())
 
             currentDay = LocalDate(2026, 5, 5)
@@ -470,7 +499,7 @@ class SharedViewModelTest : MainDispatcherRule() {
             localDaySignal = localDaySignal,
         )
 
-        viewModel.categorizedTasks.test {
+        viewModel.classicDetailState.map { it.categorizedTasks }.test {
             val initial = awaitMatching { groups ->
                 groups.firstOrNull { it.category == TaskCategory.TODAY }
                     ?.tasks?.map { it.id } == listOf("moves-to-overdue")
@@ -523,21 +552,33 @@ class SharedViewModelTest : MainDispatcherRule() {
             taskDueTextProvider = dueTextProvider,
         )
 
-        viewModel.priorityProjections.test {
-            val projection = awaitMatching { it[TaskPriority.HIGH]?.tasks?.size == 7 }
+        viewModel.classicState.map { it.projections }.test {
+            val projection = awaitMatching { it[TaskPriority.HIGH]?.totalCount == 7 }
             assertEquals(6, projection.getValue(TaskPriority.HIGH).visibleTasks.size)
+            assertEquals(7, projection.getValue(TaskPriority.HIGH).totalCount)
             assertTrue(projection.getValue(TaskPriority.HIGH).hasMore)
             cancelAndIgnoreRemainingEvents()
         }
-        viewModel.taskDueTextById.test {
+        viewModel.classicState.map { it.dueText }.test {
             assertEquals("matrix:task-0", awaitMatching { it["task-0"] != null }["task-0"])
             cancelAndIgnoreRemainingEvents()
         }
         assertEquals(1, taskRepository.allTasksSubscriptionCount)
+        viewModel.classicDetailState.test {
+            val high = awaitMatching { it.loadState == MatrixLoadState.READY }
+            assertEquals(7, high.tasks.size)
+            viewModel.onIntent(MatrixIntent.SelectPriority(TaskPriority.MEDIUM))
+            val medium = awaitMatching { it.priority == TaskPriority.MEDIUM && it.loadState == MatrixLoadState.READY }
+            assertTrue(medium.tasks.isEmpty())
+            assertTrue(medium.dueText.isEmpty())
+            assertTrue(medium.previews.isEmpty())
+            cancelAndIgnoreRemainingEvents()
+        }
     }
 
     @Test
     fun taskListProjectsLocalizedDueTextForListAndBoardConsumers() = runTest(dispatcher) {
+        val settings = FakeAppSettingsRepository()
         val task = testTask(id = "dated", categoryId = "inbox", deadline = dayStart)
         val taskRepository = FakeTaskRepository(listOf(task))
         val categoryRepository = FakeCategoryRepository()
@@ -555,17 +596,17 @@ class SharedViewModelTest : MainDispatcherRule() {
             observeAllCategories = ObserveAllCategoriesUseCase(categoryRepository),
             toggleTaskCompleteAction = ToggleTaskCompleteAction(taskRepository, scheduler),
             toggleTaskStarredAction = ToggleTaskStarredAction(taskRepository),
-            observeTaskSortOption = ObserveTaskSortOptionUseCase(FakeAppSettingsRepository()),
-            saveTaskSortOptionAction = SaveTaskSortOptionAction(FakeAppSettingsRepository()),
-            observeTaskListViewMode = ObserveTaskListViewModeUseCase(FakeAppSettingsRepository()),
-            saveTaskListViewModeAction = SaveTaskListViewModeAction(FakeAppSettingsRepository()),
+            observeTaskSortOption = ObserveTaskSortOptionUseCase(settings),
+            saveTaskSortOptionAction = SaveTaskSortOptionAction(settings),
+            observeTaskListViewMode = ObserveTaskListViewModeUseCase(settings),
+            saveTaskListViewModeAction = SaveTaskListViewModeAction(settings),
             updateTaskStatusAction = UpdateTaskStatusAction(taskRepository, scheduler),
             observeTaskImageSummaries = ObserveTaskImageSummariesUseCase(FakeAttachmentRepository()),
             localDaySignal = LocalDaySignal(),
             taskDueTextProvider = dueTextProvider,
         )
 
-        viewModel.taskDueTextById.test {
+        viewModel.state.map { it.dueText }.test {
             assertEquals(
                 "localized-list:$dayStart",
                 awaitMatching { it["dated"] != null }["dated"],
@@ -577,7 +618,8 @@ class SharedViewModelTest : MainDispatcherRule() {
             )
             cancelAndIgnoreRemainingEvents()
         }
-        viewModel.boardTaskDueTextById.test {
+        viewModel.onIntent(TaskListIntent.SetViewMode(TaskListViewMode.BOARD))
+        viewModel.state.filter { it.viewMode == TaskListViewMode.BOARD }.map { it.dueText }.test {
             assertEquals(
                 "localized-matrix:${dayStart + MILLIS_PER_HOUR}",
                 awaitMatching { it["dated"] != null }["dated"],
@@ -639,8 +681,8 @@ class SharedViewModelTest : MainDispatcherRule() {
             ioDispatcher = dispatcher,
         )
 
-        viewModel.triggerSync()
-        viewModel.triggerSync()
+        viewModel.onIntent(AppIntent.TriggerSync)
+        viewModel.onIntent(AppIntent.TriggerSync)
         runCurrent()
 
         assertEquals(1, syncCount)
@@ -657,6 +699,8 @@ class SharedViewModelTest : MainDispatcherRule() {
         val tasks = FakeTaskRepository()
         val viewModel = NoteViewModel(
             toggleTaskCompleteAction = ToggleTaskCompleteAction(tasks, ScheduleTaskRemindersAction(NotificationScheduler(), tasks)),
+            observeNoteTaskLinks = ObserveNoteTaskLinksUseCase(tasks),
+            observeLinkedTasks = ObserveLinkedTasksUseCase(tasks),
             observeAllNotes = ObserveAllNotesUseCase(noteRepository),
             observeNoteById = ObserveNoteByIdUseCase(noteRepository),
             addNoteAction = AddNoteAction(noteRepository),
@@ -669,14 +713,14 @@ class SharedViewModelTest : MainDispatcherRule() {
             cancelAndIgnoreRemainingEvents()
         }
 
-        viewModel.selectNote("one")
+        viewModel.onIntent(NoteIntent.Select("one"))
         viewModel.selectedNoteState.test {
             val ready = awaitMatching { it is NoteSelectionState.Ready } as NoteSelectionState.Ready
             assertEquals("one", ready.note.id)
             cancelAndIgnoreRemainingEvents()
         }
 
-        viewModel.addNote("Two", "Body")
+        viewModel.onIntent(NoteIntent.Create(1L, "Two", "Body"))
         viewModel.noteListItems.test {
             assertEquals(listOf("One", "Two"), awaitMatching { it.size == 2 }.map { it.note.title })
             cancelAndIgnoreRemainingEvents()
@@ -690,7 +734,15 @@ class SharedViewModelTest : MainDispatcherRule() {
             listOf(testTask(id = "notify", title = "Notify me", deadline = deadline))
         )
         val scheduler = ScheduleTaskRemindersAction(NotificationScheduler(), taskRepository)
+        val binding = CacheBinding("test-project", "test-project", "account", 1, 1L, CacheMode.FIREBASE)
+        val gate = MutexAccountMutationGate()
+        val session = AccountSessionState.Authenticated(
+            account = AuthenticatedAccount("account"), binding = binding, freshness = AccountSessionFreshness.ONLINE,
+        )
         val viewModel = TaskNotificationViewModel(
+            accountBoundaryExecutor = AccountBoundaryExecutor(
+                FakeAccountRepository(session, gate), AccountBoundaryGuard(WidgetFakeAccountStateStore(binding)), gate,
+            ),
             observeTaskById = ObserveTaskByIdUseCase(taskRepository),
             markTaskNotificationDoneAction = MarkTaskNotificationDoneAction(
                 UpdateTaskAction(taskRepository, scheduler),
@@ -703,21 +755,20 @@ class SharedViewModelTest : MainDispatcherRule() {
             ioDispatcher = dispatcher,
         )
 
-        viewModel.setNotificationEvent(
-            NotificationDeepLinkEvent(
+        val event = NotificationDeepLinkEvent(
+            eventId = "notify",
+            occurrenceDeadlineUtcMillis = localToUtc(deadline),
+            notificationAtUtcMillis = localToUtc(deadline),
+            semanticKey = ReminderIdentity(
                 eventId = "notify",
-                occurrenceDeadlineUtcMillis = localToUtc(deadline),
-                notificationAtUtcMillis = localToUtc(deadline),
-                semanticKey = ReminderIdentity(
-                    eventId = "notify",
-                    occurrenceUtcMillis = localToUtc(deadline),
-                    kind = ReminderKind.DATE,
-                    ordinal = 0,
-                ).semanticKey,
-                accountId = "account",
-                boundaryEpoch = 1L,
-            )
+                occurrenceUtcMillis = localToUtc(deadline),
+                kind = ReminderKind.DATE,
+                ordinal = 0,
+            ).semanticKey,
+            accountId = "account",
+            boundaryEpoch = 1L,
         )
+        viewModel.onIntent(TaskNotificationIntent.Show(event))
 
         viewModel.uiState.test {
             val ready = awaitMatching { it.task?.id == "notify" }
@@ -725,11 +776,33 @@ class SharedViewModelTest : MainDispatcherRule() {
             assertEquals(true, ready.notificationTimeText.isNotBlank())
             assertEquals(true, ready.dueText.isNotBlank())
 
-            var completed = false
-            viewModel.markDone { completed = true }
-            advanceUntilIdle()
+            taskRepository.mutationError = CancellationException("Cancelled notification action")
+            viewModel.onIntent(TaskNotificationIntent.MarkDone(event) {})
+            runCurrent()
+            assertEquals(1, taskRepository.mutateExistingCalls)
+            assertTrue(taskRepository.updated.isEmpty())
+            assertFalse(viewModel.uiState.value.isBusy)
+            assertFalse(viewModel.uiState.value.hasActionError)
+            assertEquals(null, viewModel.uiState.value.outcome)
+            taskRepository.mutationError = null
 
-            assertEquals(true, completed)
+            val refresh = CompletableDeferred<Unit>()
+            val release = CompletableDeferred<Unit>()
+            viewModel.onIntent(TaskNotificationIntent.MarkDone(event) {
+                refresh.complete(Unit)
+                release.await()
+            })
+            viewModel.onIntent(TaskNotificationIntent.MarkDone(event) {})
+            refresh.await()
+            assertEquals(2, taskRepository.mutateExistingCalls)
+            assertEquals(TaskStatus.DONE, taskRepository.updated.single().status)
+            assertEquals(null, viewModel.uiState.value.outcome)
+            release.complete(Unit)
+            val result = awaitMatching { it.outcome is TaskNotificationOutcome.MarkedDone }
+            val completed = assertIs<TaskNotificationOutcome.MarkedDone>(result.outcome)
+            assertEquals(event, completed.event)
+            assertTrue(viewModel.onIntent(TaskNotificationIntent.ConsumeOutcome(completed)))
+            assertFalse(viewModel.onIntent(TaskNotificationIntent.ConsumeOutcome(completed)))
             assertEquals(TaskStatus.DONE, taskRepository.updated.single().status)
             cancelAndIgnoreRemainingEvents()
         }
@@ -756,34 +829,37 @@ class SharedViewModelTest : MainDispatcherRule() {
         )
 
         val occurrenceUtc = localToUtc(deadline)
-        viewModel.setNotificationEvent(
-            NotificationDeepLinkEvent(
+        val event = NotificationDeepLinkEvent(
+            eventId = "ongoing-notify",
+            occurrenceDeadlineUtcMillis = occurrenceUtc,
+            notificationAtUtcMillis = occurrenceUtc,
+            semanticKey = ReminderIdentity(
                 eventId = "ongoing-notify",
-                occurrenceDeadlineUtcMillis = occurrenceUtc,
-                notificationAtUtcMillis = occurrenceUtc,
-                semanticKey = ReminderIdentity(
-                    eventId = "ongoing-notify",
-                    occurrenceUtcMillis = occurrenceUtc,
-                    kind = ReminderKind.ONGOING,
-                    ordinal = 0,
-                ).semanticKey,
-                accountId = "account",
-                boundaryEpoch = 1L,
-            )
+                occurrenceUtcMillis = occurrenceUtc,
+                kind = ReminderKind.ONGOING,
+                ordinal = 0,
+            ).semanticKey,
+            accountId = "account",
+            boundaryEpoch = 1L,
         )
+        viewModel.onIntent(TaskNotificationIntent.Show(event))
 
         viewModel.uiState.test {
             awaitMatching { it.task?.id == "ongoing-notify" }
-            var dismissed = false
-            viewModel.gotIt { dismissed = true }
-            advanceUntilIdle()
-            assertTrue(dismissed)
+            viewModel.onIntent(TaskNotificationIntent.GotIt(event))
+            val dismissed = assertIs<TaskNotificationOutcome.Dismissed>(awaitMatching { it.outcome != null }.outcome)
+            assertEquals(event, dismissed.event)
+            assertFalse(viewModel.onIntent(TaskNotificationIntent.ConsumeOutcome(TaskNotificationOutcome.Dismissed(event))))
+            assertTrue(viewModel.onIntent(TaskNotificationIntent.ConsumeOutcome(dismissed)))
+            assertFalse(viewModel.onIntent(TaskNotificationIntent.ConsumeOutcome(dismissed)))
 
-            var completed = false
-            viewModel.markDone { completed = true }
-            advanceUntilIdle()
-
-            assertEquals(true, completed)
+            viewModel.onIntent(TaskNotificationIntent.MarkDone(event) {})
+            viewModel.onIntent(TaskNotificationIntent.MarkDone(event) {})
+            val result = awaitMatching { it.outcome is TaskNotificationOutcome.MarkedDone }
+            val completed = assertIs<TaskNotificationOutcome.MarkedDone>(result.outcome)
+            assertEquals(event, completed.event)
+            assertTrue(viewModel.onIntent(TaskNotificationIntent.ConsumeOutcome(completed)))
+            assertFalse(viewModel.onIntent(TaskNotificationIntent.ConsumeOutcome(completed)))
             assertEquals(TaskStatus.DONE, taskRepository.updated.single().status)
             cancelAndIgnoreRemainingEvents()
         }
@@ -808,29 +884,37 @@ class SharedViewModelTest : MainDispatcherRule() {
             ioDispatcher = dispatcher,
         )
         val occurrenceUtc = localToUtc(deadline)
-        viewModel.setNotificationEvent(
-            NotificationDeepLinkEvent(
-                eventId = taskRepository.tasks.single().id,
-                occurrenceDeadlineUtcMillis = occurrenceUtc,
-                notificationAtUtcMillis = occurrenceUtc,
-                semanticKey = ReminderIdentity(
-                    eventId = "ordinary-sheet",
-                    occurrenceUtcMillis = occurrenceUtc,
-                    kind = ReminderKind.DATE,
-                    ordinal = 0,
-                ).semanticKey,
-                accountId = "account",
-                boundaryEpoch = 1L,
-            ),
+        val event = NotificationDeepLinkEvent(
+            eventId = taskRepository.tasks.single().id,
+            occurrenceDeadlineUtcMillis = occurrenceUtc,
+            notificationAtUtcMillis = occurrenceUtc,
+            semanticKey = ReminderIdentity(
+                eventId = "ordinary-sheet",
+                occurrenceUtcMillis = occurrenceUtc,
+                kind = ReminderKind.DATE,
+                ordinal = 0,
+            ).semanticKey,
+            accountId = "account",
+            boundaryEpoch = 1L,
         )
+        viewModel.onIntent(TaskNotificationIntent.Show(event))
 
         viewModel.uiState.test {
             awaitMatching { it.task?.id == "ordinary-sheet" }
-            var dismissed = false
-            viewModel.gotIt { dismissed = true }
-            advanceUntilIdle()
-            assertTrue(dismissed)
+            viewModel.onIntent(TaskNotificationIntent.GotIt(event))
+            val dismissed = assertIs<TaskNotificationOutcome.Dismissed>(awaitMatching { it.outcome != null }.outcome)
+            assertEquals(event, dismissed.event)
+            assertFalse(viewModel.onIntent(TaskNotificationIntent.ConsumeOutcome(TaskNotificationOutcome.Dismissed(event))))
+            assertTrue(viewModel.onIntent(TaskNotificationIntent.ConsumeOutcome(dismissed)))
+            assertFalse(viewModel.onIntent(TaskNotificationIntent.ConsumeOutcome(dismissed)))
             assertFalse(viewModel.uiState.value.hasActionError)
+            val replacement = event.copy(deliverySequence = event.deliverySequence + 1)
+            viewModel.onIntent(TaskNotificationIntent.Show(replacement))
+            assertFalse(viewModel.onIntent(TaskNotificationIntent.Clear(event)))
+            viewModel.onIntent(TaskNotificationIntent.GotIt(event))
+            val next = awaitMatching { it.event == replacement && !it.isLoading }
+            assertEquals(null, next.outcome)
+            assertTrue(viewModel.onIntent(TaskNotificationIntent.Clear(replacement)))
             cancelAndIgnoreRemainingEvents()
         }
     }
@@ -852,7 +936,7 @@ class SharedViewModelTest : MainDispatcherRule() {
             localDaySignal = localDaySignal,
         )
 
-        viewModel.visibleCountdownItems.test {
+        viewModel.state.filter { it.loadState == CountdownLoadState.READY }.map { it.items }.test {
             assertEquals(emptyList(), awaitItem())
 
             currentDay = LocalDate(2026, 5, 7)
@@ -886,9 +970,9 @@ class SharedViewModelTest : MainDispatcherRule() {
             localDaySignal = localDaySignal,
             ioDispatcher = dispatcher,
         )
-        viewModel.setCountdownId("monthly")
+        viewModel.onIntent(CountdownFormIntent.Open("monthly"))
 
-        viewModel.destinationState.map { (it as? CountdownDestinationState.Ready)?.occurrence }.test {
+        viewModel.state.map { (it.destination as? CountdownDestinationState.Ready)?.occurrence }.test {
             val initial = awaitMatching { it?.effectiveDate == LocalDate(2026, 5, 1) }
             assertEquals(-14, initial?.daysUntil)
 
@@ -933,7 +1017,7 @@ class SharedViewModelTest : MainDispatcherRule() {
         val mayFourth = dayKey(startOfDayLocalMillis(2026, 5, 4))
         val mayFifth = dayKey(startOfDayLocalMillis(2026, 5, 5))
 
-        viewModel.calendarRenderState.test {
+        viewModel.state.map { it.render }.test {
             val initial = awaitMatching { it.taskDayKeys == setOf(mayFourth) }
             val firstDay = initial.calendarDaysByDay.getValue(mayFourth)
             assertTrue(firstDay.isToday)
@@ -964,23 +1048,23 @@ class SharedViewModelTest : MainDispatcherRule() {
             localDaySignal = LocalDaySignal(),
         )
 
-        viewModel.hasStoredCountdowns.test {
+        viewModel.state.map { it.hasStoredCountdowns }.test {
             assertEquals(true, awaitMatching { it })
             cancelAndIgnoreRemainingEvents()
         }
-        viewModel.visibleCountdownItems.test {
+        viewModel.state.filter { it.loadState == CountdownLoadState.READY }.map { it.items }.test {
             assertEquals(
                 listOf("birthday", "holiday"),
                 awaitMatching { it.size == 2 }.map { it.countdown.id },
             )
-            viewModel.selectFilter(CountdownType.BIRTHDAY)
+            viewModel.onIntent(CountdownIntent.SelectFilter(CountdownType.BIRTHDAY))
             assertEquals(
                 listOf("birthday"),
                 awaitMatching { items ->
                     items.map { it.countdown.id } == listOf("birthday")
                 }.map { it.countdown.id },
             )
-            viewModel.selectFilter(null)
+            viewModel.onIntent(CountdownIntent.SelectFilter(null))
             assertEquals(
                 listOf("birthday", "holiday"),
                 awaitMatching { it.size == 2 }.map { it.countdown.id },

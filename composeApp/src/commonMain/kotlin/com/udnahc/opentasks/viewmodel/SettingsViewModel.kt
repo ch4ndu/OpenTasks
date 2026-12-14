@@ -94,33 +94,52 @@ class SettingsViewModel(
         .map(::toSettingsSyncStatus)
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), SyncStatus.IDLE)
 
-    private val _notificationGranted = MutableStateFlow(true)
-    val notificationGranted: StateFlow<Boolean> = _notificationGranted.asStateFlow()
     val notificationCapability: NotificationCapability = checkNotificationPermission.capability
-
-    private val _exactReminderStatus = MutableStateFlow(ExactReminderPermissionStatus.NOT_REQUIRED)
-    val exactReminderStatus: StateFlow<ExactReminderPermissionStatus> =
-        _exactReminderStatus.asStateFlow()
-
-    private val _calendarGranted = MutableStateFlow(false)
-    val calendarGranted: StateFlow<Boolean> = _calendarGranted.asStateFlow()
+    private val mutablePermissions = MutableStateFlow(SettingsPermissions())
+    internal val permissions = mutablePermissions.asStateFlow()
+    private var permissionCheck: Job? = null
+    private var calendarPermissionRevision = 0L
 
     private val _settingsLaunchFailure = MutableStateFlow<SettingsLaunchFailureEvent?>(null)
     val settingsLaunchFailure: StateFlow<SettingsLaunchFailureEvent?> =
         _settingsLaunchFailure.asStateFlow()
     private var nextSettingsLaunchFailureId = 0L
 
-    private val _exportResult = MutableStateFlow<ExportResult>(ExportResult.Idle)
-    val exportResult: StateFlow<ExportResult> = _exportResult.asStateFlow()
-    private val _pendingExportNotifications = MutableStateFlow(emptyList<ExportNotification>())
-    internal val pendingExportNotifications = _pendingExportNotifications.asStateFlow()
-    private val _exportInProgress = MutableStateFlow(false)
-    val exportInProgress: StateFlow<Boolean> = _exportInProgress.asStateFlow()
+    private val mutableExport = MutableStateFlow(SettingsExportState())
+    internal val exportState = mutableExport.asStateFlow()
     private var pendingExportCount = 0
     private var exportPreparationJob: Job? = null
     private var exportGeneration = 0L
 
-    fun triggerSync() {
+    internal fun onIntent(intent: SettingsIntent.Action) {
+        when (intent) {
+            SettingsIntent.TriggerSync -> triggerSync()
+            is SettingsIntent.SaveUiExperience -> launchSettingsOperation { saveUiExperienceAction(intent.experience) }
+            is SettingsIntent.SaveThemePreference -> launchSettingsOperation { saveThemePreferenceAction(intent.mode) }
+            is SettingsIntent.SaveTextSizePreference -> launchSettingsOperation { saveTextSizePreferenceAction(intent.preference) }
+            SettingsIntent.RecheckPermissions -> recheckPermissions()
+            is SettingsIntent.CalendarPermissionResult -> {
+                calendarPermissionRevision++
+                mutablePermissions.update { it.copy(calendarGranted = intent.granted) }
+            }
+            is SettingsIntent.OpenSettings -> openSettings(intent.target)
+            is SettingsIntent.PrepareCsvExport -> prepareCsvExport(intent.launcher)
+            is SettingsIntent.PrepareIcsExport -> prepareIcsExport(intent.launcher)
+            is SettingsIntent.ExportFinished -> finishExport(intent.result.toUiResult(pendingExportCount))
+            SettingsIntent.AbandonExport -> abandonExport()
+            SettingsIntent.ClearExportResult -> mutableExport.update { it.copy(result = ExportResult.Idle) }
+        }
+    }
+
+    internal fun onIntent(intent: SettingsIntent.Acknowledgement): Boolean = when (intent) {
+        is SettingsIntent.ConsumeSettingsLaunchFailure -> _settingsLaunchFailure.compareAndSet(intent.event, null)
+        is SettingsIntent.ConsumeExportNotification -> {
+            val previous = mutableExport.getAndUpdate { it.consume(intent.notification) }
+            previous.pendingNotifications.firstOrNull() === intent.notification
+        }
+    }
+
+    private fun triggerSync() {
         log.d { "Manual sync triggered" }
         viewModelScope.launch(ioDispatcher) {
             try {
@@ -131,18 +150,6 @@ class SettingsViewModel(
                 log.e { "Sync failed" }
             }
         }
-    }
-
-    fun saveUiExperience(experience: UiExperience) {
-        launchSettingsOperation { saveUiExperienceAction(experience) }
-    }
-
-    fun saveThemePreference(mode: ThemeMode) {
-        launchSettingsOperation { saveThemePreferenceAction(mode) }
-    }
-
-    fun saveTextSizePreference(preference: TextSizePreference) {
-        launchSettingsOperation { saveTextSizePreferenceAction(preference) }
     }
 
     private fun launchSettingsOperation(block: suspend () -> Unit) {
@@ -157,54 +164,54 @@ class SettingsViewModel(
         }
     }
 
-    fun openNotificationSettings() {
-        if (notificationCapability != NotificationCapability.SUPPORTED || _notificationGranted.value) return
-        viewModelScope.launch {
-            publishSettingsLaunchResult(
-                target = SettingsLaunchTarget.NOTIFICATION_SETTINGS,
-                result = checkNotificationPermission.openSettings(),
-            )
+    private fun openSettings(target: SettingsLaunchTarget) {
+        if (notificationCapability != NotificationCapability.SUPPORTED) return
+        val state = permissions.value
+        when (target) {
+            SettingsLaunchTarget.NOTIFICATION_SETTINGS -> if (state.notificationGranted) return
+            SettingsLaunchTarget.EXACT_REMINDER_SETTINGS ->
+                if (state.exactReminderStatus != ExactReminderPermissionStatus.NOT_GRANTED) return
         }
-    }
-
-    fun openExactReminderSettings() {
-        if (
-            notificationCapability != NotificationCapability.SUPPORTED ||
-            _exactReminderStatus.value != ExactReminderPermissionStatus.NOT_GRANTED
-        ) return
         viewModelScope.launch {
-            publishSettingsLaunchResult(
-                target = SettingsLaunchTarget.EXACT_REMINDER_SETTINGS,
-                result = checkNotificationPermission.openExactReminderSettings(),
-            )
-        }
-    }
-
-    fun consumeSettingsLaunchFailure(event: SettingsLaunchFailureEvent): Boolean =
-        _settingsLaunchFailure.compareAndSet(expect = event, update = null)
-
-    fun recheckPermissions() {
-        launchSettingsOperation {
-            if (notificationCapability == NotificationCapability.SUPPORTED) {
-                _notificationGranted.value = checkNotificationPermission()
-                _exactReminderStatus.value = checkNotificationPermission.exactReminderStatus()
+            val result = when (target) {
+                SettingsLaunchTarget.NOTIFICATION_SETTINGS -> checkNotificationPermission.openSettings()
+                SettingsLaunchTarget.EXACT_REMINDER_SETTINGS -> checkNotificationPermission.openExactReminderSettings()
             }
-            _calendarGranted.value = checkCalendarPermission() == CalendarPermissionStatus.GRANTED
+            publishSettingsLaunchResult(target, result)
         }
     }
 
-    fun onCalendarPermissionResult(granted: Boolean) {
-        _calendarGranted.value = granted
+    private fun recheckPermissions() {
+        permissionCheck?.cancel()
+        val revision = calendarPermissionRevision
+        permissionCheck = viewModelScope.launch {
+            try {
+                if (notificationCapability == NotificationCapability.SUPPORTED) {
+                    val (granted, exact) = withContext(ioDispatcher) {
+                        checkNotificationPermission() to checkNotificationPermission.exactReminderStatus()
+                    }
+                    mutablePermissions.update { it.copy(notificationGranted = granted, exactReminderStatus = exact) }
+                }
+                val status = withContext(ioDispatcher) { checkCalendarPermission() }
+                if (calendarPermissionRevision == revision) {
+                    mutablePermissions.update { it.copy(calendarGranted = status == CalendarPermissionStatus.GRANTED) }
+                }
+            } catch (error: CancellationException) {
+                throw error
+            } catch (error: Exception) {
+                log.e(error) { "Settings operation failed" }
+            }
+        }
     }
 
-    fun prepareCsvExport(launcher: FileExportLauncher) {
+    private fun prepareCsvExport(launcher: FileExportLauncher) {
         prepareExport(launcher) {
             val csv = generateCsvExport.generateWithDetails()
             FileExportRequest("opentasks_export.csv", csv.content, "text/csv", csv.itemCount, csv.omissions)
         }
     }
 
-    fun prepareIcsExport(launcher: FileExportLauncher) {
+    private fun prepareIcsExport(launcher: FileExportLauncher) {
         prepareExport(launcher) {
             val (content, count) = generateIcsExport()
             FileExportRequest("opentasks_export.ics", content, "text/calendar", count)
@@ -215,8 +222,7 @@ class SettingsViewModel(
         launcher: FileExportLauncher,
         generate: suspend () -> FileExportRequest,
     ) {
-        if (launcher.isBusy || !_exportInProgress.compareAndSet(expect = false, update = true)) return
-        clearExportResult()
+        if (launcher.isBusy || mutableExport.getAndUpdate { it.start() }.inProgress) return
         val generation = ++exportGeneration
         val job = viewModelScope.launch(start = CoroutineStart.LAZY) {
             var handedOff = false
@@ -225,18 +231,14 @@ class SettingsViewModel(
                 if (generation != exportGeneration) return@launch
                 pendingExportCount = request.itemCount ?: 0
                 handedOff = launcher.launch(request)
-                if (!handedOff) {
-                    publishExportResult(ExportResult.Error)
-                    resetExportPreparation()
-                }
+                if (!handedOff && generation == exportGeneration) finishExport(ExportResult.Error)
             } catch (e: CancellationException) {
-                if (!handedOff && generation == exportGeneration) resetExportPreparation()
+                if (!handedOff && generation == exportGeneration) finishExport(ExportResult.Idle)
                 throw e
             } catch (_: Exception) {
                 if (handedOff || generation != exportGeneration) return@launch
                 log.e { "Export preparation failed" }
-                publishExportResult(ExportResult.Error)
-                resetExportPreparation()
+                finishExport(ExportResult.Error)
             } finally {
                 if (generation == exportGeneration) exportPreparationJob = null
             }
@@ -246,42 +248,17 @@ class SettingsViewModel(
     }
 
     /** Native launchers call this only for nonconfiguration caller abandonment. */
-    fun abandonExport() {
-        clearExportResult()
+    private fun abandonExport() {
         exportGeneration += 1
         val preparation = exportPreparationJob
         exportPreparationJob = null
-        resetExportPreparation()
+        finishExport(ExportResult.Idle)
         preparation?.cancel()
     }
 
-    fun onExportResult(result: FileExportResult) {
-        publishExportResult(result.toUiResult(pendingExportCount))
+    private fun finishExport(result: ExportResult) {
         pendingExportCount = 0
-        _exportInProgress.value = false
-    }
-
-    fun clearExportResult() {
-        publishExportResult(ExportResult.Idle)
-    }
-
-    private fun publishExportResult(result: ExportResult) {
-        _exportResult.value = result
-        if (result != ExportResult.Idle) {
-            _pendingExportNotifications.update { it + ExportNotification(result) }
-        }
-    }
-
-    internal fun consumeExportNotification(notification: ExportNotification): Boolean {
-        val previous = _pendingExportNotifications.getAndUpdate { pending ->
-            if (pending.firstOrNull() === notification) pending.drop(1) else pending
-        }
-        return previous.firstOrNull() === notification
-    }
-
-    private fun resetExportPreparation() {
-        pendingExportCount = 0
-        _exportInProgress.value = false
+        mutableExport.update { it.finish(result) }
     }
 
     private fun publishSettingsLaunchResult(

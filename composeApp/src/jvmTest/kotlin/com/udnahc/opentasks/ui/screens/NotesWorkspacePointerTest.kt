@@ -1,5 +1,7 @@
 package com.udnahc.opentasks.ui.screens
 
+import com.udnahc.opentasks.data.model.Note
+import com.udnahc.opentasks.testutil.testNote
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
@@ -79,14 +81,43 @@ class NotesWorkspacePointerTest {
         }
     }
 
+    @Test
+    fun backLeavesInitializedHtmlCleanAndTreatsCaptureAsUnsaved() {
+        for (capture in listOf("", "New draft")) {
+            val existing = if (capture.isEmpty()) testNote(content = "<p><b>Saved</b> text</p>") else null
+            var closes = 0
+            var backLabel = ""
+            var discardTitle = ""
+            ImageComposeScene(width = 400, height = 800) {
+                OpenTasksTheme(themeMode = ThemeMode.LIGHT, uiExperience = UiExperience.REIMAGINED) {
+                    backLabel = stringResource(Res.string.back)
+                    discardTitle = stringResource(Res.string.note_discard_title)
+                    Workspace(loading = false, note = existing, initialCapture = capture, onClose = { closes++ })
+                }
+            }.use { scene ->
+                scene.render().close()
+                scene.tap(scene.buttonCenter(backLabel), move = false)
+                scene.render(100_000_000L).close()
+                assertEquals(if (existing == null) 0 else 1, closes)
+                assertEquals(existing == null, scene.nodes().any { it.hasLabel(discardTitle) })
+            }
+        }
+    }
+
     @androidx.compose.runtime.Composable
-    private fun Workspace(loading: Boolean, onSave: () -> Unit = {}) {
+    private fun Workspace(
+        loading: Boolean,
+        onSave: () -> Unit = {},
+        note: Note? = null,
+        initialCapture: String = "",
+        onClose: () -> Unit = {},
+    ) {
         ReimaginedNotesWorkspace(
             active = true,
             loading = loading,
             requestToken = 1L,
-            note = null,
-            initialCapture = "",
+            note = note,
+            initialCapture = initialCapture,
             savedRevision = 0L,
             isBusy = false,
             isMissing = false,
@@ -95,7 +126,7 @@ class NotesWorkspacePointerTest {
             linkedTasks = MutableStateFlow(emptyList()),
             linkedTaskPreview = MutableStateFlow(emptyList()),
             onSelectNote = {},
-            onClose = {},
+            onClose = onClose,
             onSaveAsNew = { _, _, _ -> },
             onSave = { _, _, _ -> onSave() },
             onSaveAndOpenTasks = null,

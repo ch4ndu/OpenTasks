@@ -14,39 +14,36 @@ internal data class NoteLibrarySource(
     val activeTagIds: Set<String> = emptySet(),
 )
 
-internal data class NoteTaskLinks(val counts: Map<String, Int>, val unfinishedNoteIds: Set<String>)
+private val libraryOrder = compareByDescending<NoteListItem> { it.note.isPinned }
+    .thenByDescending { it.note.updatedAt }
+    .thenBy { it.note.id }
 
-internal fun noteTaskLinks(tasks: List<Task>): NoteTaskLinks {
-    val counts = mutableMapOf<String, Int>()
-    val unfinished = mutableSetOf<String>()
-    for (task in tasks) {
-        val id = task.sourceNoteId ?: continue
-        if (task.isDeleted) continue
-        counts[id] = (counts[id] ?: 0) + 1
-        if (task.status != TaskStatus.DONE) unfinished.add(id)
-    }
-    return NoteTaskLinks(counts, unfinished)
-}
-
-internal fun noteLibrarySource(items: List<NoteListItem>, tasks: List<Task>, tags: List<Tag>): NoteLibrarySource =
-    noteLibrarySource(items, noteTaskLinks(tasks), tags)
-
-internal fun noteLibrarySource(items: List<NoteListItem>, links: NoteTaskLinks, tags: List<Tag>): NoteLibrarySource {
+internal fun noteLibrarySource(items: List<NoteListItem>, links: List<NoteTaskLink>, tags: List<Tag>): NoteLibrarySource {
     val tagsById = tags.filterNot { it.isDeleted }.associateBy { it.id }
+    val linksById = links.associateBy { it.sourceNoteId }
     return NoteLibrarySource(
-        items.filterNot { it.note.isDeleted }.map { item -> item.copy(
-            linkedTaskCount = links.counts[item.note.id] ?: 0,
-            tagNames = item.note.tagIds.mapNotNull { tagsById[it]?.name }.joinToString(", "),
-        ) },
-        links.unfinishedNoteIds,
+        items.filterNot { it.note.isDeleted }.sortedWith(libraryOrder).map { item ->
+            item.copy(
+                linkedTaskCount = linksById[item.note.id]?.taskCount ?: 0,
+                tagNames = item.note.tagIds.mapNotNull { tagsById[it]?.name }.joinToString(", "),
+            )
+        },
+        links.filter { it.hasUnfinished }.mapTo(mutableSetOf()) { it.sourceNoteId },
         tagsById.keys,
     )
 }
 
-internal fun filterNoteLibrary(source: NoteLibrarySource, query: String, filter: NoteLibraryFilter, today: LocalDate): List<NoteListItem> {
+internal fun filterNoteLibrary(
+    source: NoteLibrarySource,
+    query: String,
+    filter: NoteLibraryFilter,
+    today: LocalDate,
+    checkActive: () -> Unit = {},
+): List<NoteListItem> {
     val needle = query.trim()
     val recentStart = today.minus(6, DateTimeUnit.DAY)
-    return source.items.asSequence().filter { item ->
+    return source.items.mapNotNull { item ->
+        checkActive()
         val note = item.note
         val inView = when (filter.view) {
             NoteLibraryView.ARCHIVE -> note.isArchived
@@ -57,16 +54,17 @@ internal fun filterNoteLibrary(source: NoteLibrarySource, query: String, filter:
             NoteLibraryView.UNTAGGED -> !note.isArchived && note.tagIds.none { it in source.activeTagIds }
             NoteLibraryView.UNFINISHED_TASKS -> !note.isArchived && note.id in source.unfinishedNoteIds
         }
-        inView && (filter.tagId == null || filter.tagId in note.tagIds && filter.tagId in source.activeTagIds) &&
-            (needle.isEmpty() || note.title.contains(needle, true) || item.searchText.contains(needle, true))
-    }.map { item ->
-        val match = if (needle.isEmpty()) -1 else item.searchText.indexOf(needle, ignoreCase = true)
-        if (match < 0) item else {
-            val start = (match - 40).coerceAtLeast(0)
-            item.copy(previewText = (if (start > 0) "…" else "") + item.searchText.substring(start).take(maxOf(160, needle.length + 40)))
+        if (!inView || filter.tagId != null && (filter.tagId !in note.tagIds || filter.tagId !in source.activeTagIds)) {
+            return@mapNotNull null
         }
-    }.sortedWith(compareByDescending<NoteListItem> { it.note.isPinned }
-        .thenByDescending { it.note.updatedAt }.thenBy { it.note.id }).toList()
+        if (needle.isEmpty()) return@mapNotNull item
+        val match = item.searchText.indexOf(needle, ignoreCase = true)
+        if (match < 0) return@mapNotNull item.takeIf { note.title.contains(needle, ignoreCase = true) }
+        val start = (match - 40).coerceAtLeast(0)
+        val length = minOf(item.searchText.length - start, maxOf(160, needle.length + 40))
+        val excerpt = item.searchText.substring(start, start + length)
+        item.copy(previewText = if (start > 0) "…$excerpt" else excerpt)
+    }
 }
 
 private val scriptOrStyle = Regex("<(script|style)\\b[^>]*>.*?</\\1>", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))

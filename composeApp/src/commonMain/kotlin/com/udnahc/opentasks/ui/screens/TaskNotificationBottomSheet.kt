@@ -17,13 +17,25 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.SheetState
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import com.udnahc.opentasks.NotificationDeepLinkEvent
+import com.udnahc.opentasks.data.auth.AccountBoundary
 import com.udnahc.opentasks.ui.theme.OpenTasksTheme
+import com.udnahc.opentasks.viewmodel.TaskNotificationIntent
+import com.udnahc.opentasks.viewmodel.TaskNotificationOutcome
+import com.udnahc.opentasks.viewmodel.TaskNotificationSheetDecision
+import com.udnahc.opentasks.viewmodel.TaskNotificationSheetFeedback
 import com.udnahc.opentasks.viewmodel.TaskNotificationUiState
+import com.udnahc.opentasks.viewmodel.TaskNotificationViewModel
+import com.udnahc.opentasks.viewmodel.taskNotificationSheetDecision
 import opentasks.composeapp.generated.resources.Res
 import opentasks.composeapp.generated.resources.edit
 import opentasks.composeapp.generated.resources.ic_check
@@ -39,6 +51,46 @@ import opentasks.composeapp.generated.resources.task_notification_retry_error
 import opentasks.composeapp.generated.resources.task_notification_title
 import org.jetbrains.compose.resources.painterResource
 import org.jetbrains.compose.resources.stringResource
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+internal fun TaskNotificationSheetHost(
+    viewModel: TaskNotificationViewModel,
+    event: NotificationDeepLinkEvent,
+    onDismiss: (NotificationDeepLinkEvent) -> Boolean,
+    onTaskUpdated: suspend (AccountBoundary) -> Unit,
+    onFeedback: (TaskNotificationSheetFeedback) -> Unit,
+    onEdit: (String) -> Unit,
+) {
+    val state by viewModel.uiState.collectAsState()
+    LaunchedEffect(viewModel, event) { viewModel.onIntent(TaskNotificationIntent.Show(event)) }
+    if (state.event != event) return
+
+    fun close(): Boolean {
+        if (!viewModel.onIntent(TaskNotificationIntent.Clear(event))) return false
+        return onDismiss(event)
+    }
+
+    val outcome = state.outcome
+    LaunchedEffect(viewModel, event, outcome) {
+        if (outcome == null || !viewModel.onIntent(TaskNotificationIntent.ConsumeOutcome(outcome))) return@LaunchedEffect
+        val decision = when (outcome) {
+            is TaskNotificationOutcome.MarkedDone -> taskNotificationSheetDecision(outcome.mutation)
+            is TaskNotificationOutcome.Dismissed -> TaskNotificationSheetDecision(close = true)
+        }
+        if (decision.close && close()) decision.feedback?.let(onFeedback)
+    }
+    TaskNotificationBottomSheet(
+        sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+        uiState = state,
+        onDismiss = { close() },
+        onMarkDone = { viewModel.onIntent(TaskNotificationIntent.MarkDone(event, onTaskUpdated)) },
+        onGotIt = { viewModel.onIntent(TaskNotificationIntent.GotIt(event)) },
+        onEdit = {
+            if (close()) onEdit(event.eventId)
+        },
+    )
+}
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -88,6 +140,7 @@ internal fun TaskNotificationBottomSheetContent(
         Spacer(Modifier.height(dimens.spacerMedium))
         Text(
             text = when {
+                uiState.isLoading -> stringResource(Res.string.loading)
                 hasTask -> uiState.taskTitle
                 hasEvent -> stringResource(Res.string.task_notification_missing)
                 else -> stringResource(Res.string.loading)

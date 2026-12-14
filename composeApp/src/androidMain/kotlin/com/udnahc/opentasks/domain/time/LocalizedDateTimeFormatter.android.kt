@@ -10,6 +10,8 @@ import java.util.TimeZone
 
 actual class LocalizedDateTimeFormatter actual constructor() : DateTimeTextFormatter {
     private var context: Context? = null
+    private var cachedLocale: Locale? = null
+    private val formatters = mutableMapOf<String, SimpleDateFormat>()
 
     constructor(context: Context) : this() {
         this.context = context.applicationContext
@@ -52,11 +54,18 @@ actual class LocalizedDateTimeFormatter actual constructor() : DateTimeTextForma
     override fun formatWeekRange(startLocalMillis: Long, endLocalMillis: Long): String =
         "${formatShortDate(startLocalMillis)} – ${formatShortDate(endLocalMillis)}"
 
-    private fun format(localMillis: Long, skeleton: String): String {
-        val pattern = DateFormat.getBestDateTimePattern(locale, skeleton)
-        return SimpleDateFormat(pattern, locale).apply {
-            timeZone = UTC
-        }.format(Date(localMillis))
+    // Hour-cycle changes select a different skeleton. SimpleDateFormat also mutates during format().
+    private fun format(localMillis: Long, skeleton: String): String = synchronized(formatters) {
+        val current = locale
+        if (cachedLocale != current) {
+            formatters.clear()
+            cachedLocale = current
+        }
+        val formatter = formatters.getOrPut(skeleton) {
+            val pattern = DateFormat.getBestDateTimePattern(current, skeleton)
+            SimpleDateFormat(pattern, current).apply { timeZone = UTC }
+        }
+        formatter.format(Date(localMillis))
     }
 
     private companion object {

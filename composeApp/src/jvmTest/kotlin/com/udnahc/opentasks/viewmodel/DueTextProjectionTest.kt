@@ -1,5 +1,9 @@
 package com.udnahc.opentasks.viewmodel
 
+import androidx.lifecycle.viewModelScope
+import com.udnahc.opentasks.data.model.TaskListViewMode
+import com.udnahc.opentasks.domain.usecase.task.ObserveLinkedTasksUseCase
+import com.udnahc.opentasks.domain.usecase.task.ObserveActiveTaskIdsUseCase
 import com.udnahc.opentasks.testutil.FakeCountdownRepository
 import com.udnahc.opentasks.domain.usecase.countdown.ObserveAllCountdownsUseCase
 import com.udnahc.opentasks.data.model.SmartListVisibility
@@ -21,6 +25,7 @@ import com.udnahc.opentasks.domain.usecase.task.ObserveAllTasksUseCase
 import com.udnahc.opentasks.domain.usecase.task.ObserveCompletionsUseCase
 import com.udnahc.opentasks.testutil.FakeNoteRepository
 import com.udnahc.opentasks.testutil.testNote
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flowOf
 import com.udnahc.opentasks.data.model.TaskListFilter
 import com.udnahc.opentasks.data.model.TaskPriority
@@ -39,6 +44,9 @@ import com.udnahc.opentasks.domain.usecase.settings.ObserveTaskSortOptionUseCase
 import com.udnahc.opentasks.domain.usecase.task.ObserveTasksByPriorityUseCase
 import com.udnahc.opentasks.domain.usecase.task.ObserveTasksForFilterUseCase
 import com.udnahc.opentasks.domain.usecase.task.TaskDueTextProvider
+import com.udnahc.opentasks.domain.usecase.task.TaskDueStyle
+import com.udnahc.opentasks.domain.usecase.task.TaskRowProjector
+import com.udnahc.opentasks.domain.usecase.task.taskPreviewText
 import com.udnahc.opentasks.testutil.FakeAppSettingsRepository
 import com.udnahc.opentasks.testutil.FakeAttachmentRepository
 import com.udnahc.opentasks.testutil.FakeCategoryRepository
@@ -47,6 +55,8 @@ import com.udnahc.opentasks.testutil.testTask
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.job
 import kotlinx.coroutines.test.runTest
 import kotlinx.datetime.LocalDate
 import kotlin.test.Test
@@ -57,33 +67,79 @@ class DueTextProjectionTest : MainDispatcherRule() {
     private val task = testTask(id = "dated", priority = TaskPriority.HIGH, categoryId = "inbox", deadline = 100L)
 
     @Test
+    fun rowProjectorInvalidatesOnlyChangedInputsAndEvictsRemovedRows() = runTest(dispatcher) {
+        val provider = CountingDueTextProvider()
+        val parsed = mutableListOf<String>()
+        val projector = TaskRowProjector(provider) { html ->
+            parsed.add(html)
+            taskPreviewText(html)
+        }
+        val other = testTask(id = "other", deadline = 200L)
+        suspend fun project(rows: List<Task>, style: TaskDueStyle = TaskDueStyle.LIST, previews: Boolean = true) =
+            projector.project(rows, style, provider.formattingContextKey, previews)
+
+        val initial = project(listOf(task, other))
+        assertEquals(initial, project(listOf(other, task.copy(title = "Changed", isSynced = true))))
+        assertEquals(listOf(task.content, other.content), parsed)
+        assertEquals(2, provider.listCalls.get())
+
+        val edited = task.copy(content = "<p>New</p>")
+        assertEquals("New", project(listOf(edited, other)).previews[task.id])
+        assertEquals(listOf(task.content, other.content, edited.content), parsed)
+        assertEquals(2, provider.listCalls.get())
+        val rows = listOf(edited, other.copy(deadline = null))
+        assertEquals("list:first:null", project(rows).dueTexts[other.id])
+        assertEquals(3, provider.listCalls.get())
+
+        provider.context.set("second")
+        assertEquals("list:second:100", project(rows).dueTexts[task.id])
+        assertEquals(5, provider.listCalls.get())
+        assertEquals("second:100", project(rows, TaskDueStyle.MATRIX).dueTexts[task.id])
+        assertEquals(2, provider.matrixCalls.get())
+        assertEquals(3, parsed.size)
+
+        val retained = project(listOf(edited), TaskDueStyle.MATRIX)
+        assertEquals(setOf(task.id), retained.dueTexts.keys)
+        assertEquals(setOf(task.id), retained.previews.keys)
+        project(rows, TaskDueStyle.MATRIX)
+        assertEquals(3, provider.matrixCalls.get())
+        assertEquals(listOf(task.content, other.content, edited.content, other.content), parsed)
+        assertEquals(emptyMap(), project(listOf(testTask(id = "board")), previews = false).previews)
+        assertEquals(4, parsed.size)
+    }
+
+    @Test
     fun reimaginedOverviewReusesLabelsButPublishesCurrentTasksAndReformatsForContextOrDeadline() = runTest(dispatcher) {
         val repository = FakeTaskRepository(listOf(task))
         val signal = daySignal()
         val provider = CountingDueTextProvider()
         val viewModel = matrix(repository, signal, provider)
-        viewModel.reimaginedState.test {
-            awaitMatching { it.dueText[task.id] == "first:100" }
-            assertEquals(1, provider.matrixCalls.get())
+        try {
+            viewModel.reimaginedState.test {
+                awaitMatching { it.dueText[task.id] == "first:100" }
+                assertEquals(1, provider.matrixCalls.get())
 
-            val acknowledged = task.copy(pbId = "remote", isSynced = true)
-            repository.replaceTasks(listOf(acknowledged))
-            val current = awaitMatching { it.projections[TaskPriority.HIGH]?.visibleTasks?.singleOrNull()?.isSynced == true }
-            assertEquals(acknowledged, current.projections.getValue(TaskPriority.HIGH).visibleTasks.single())
-            assertEquals(1, provider.matrixCalls.get())
+                val acknowledged = task.copy(pbId = "remote", isSynced = true)
+                repository.replaceTasks(listOf(acknowledged))
+                val current = awaitMatching { it.projections[TaskPriority.HIGH]?.visibleTasks?.singleOrNull()?.isSynced == true }
+                assertEquals(acknowledged.copy(content = ""), current.projections.getValue(TaskPriority.HIGH).visibleTasks.single())
+                assertEquals(1, provider.matrixCalls.get())
 
-            provider.context.set("second")
-            signal.refresh()
-            awaitMatching { it.dueText[task.id] == "second:100" }
-            assertEquals(2, provider.matrixCalls.get())
+                provider.context.set("second")
+                signal.refresh()
+                awaitMatching { it.dueText[task.id] == "second:100" }
+                assertEquals(2, provider.matrixCalls.get())
 
-            repository.replaceTasks(listOf(acknowledged.copy(deadline = 200L)))
-            awaitMatching { it.dueText[task.id] == "second:200" }
-            assertEquals(3, provider.matrixCalls.get())
+                repository.replaceTasks(listOf(acknowledged.copy(deadline = 200L)))
+                awaitMatching { it.dueText[task.id] == "second:200" }
+                assertEquals(3, provider.matrixCalls.get())
 
-            repository.replaceTasks(emptyList())
-            assertEquals(emptyMap(), awaitMatching { it.totalCount == 0 }.dueText)
-            cancelAndIgnoreRemainingEvents()
+                repository.replaceTasks(emptyList())
+                assertEquals(emptyMap(), awaitMatching { it.totalCount == 0 }.dueText)
+                cancelAndIgnoreRemainingEvents()
+            }
+        } finally {
+            viewModel.viewModelScope.coroutineContext.job.cancelAndJoin()
         }
     }
 
@@ -93,18 +149,22 @@ class DueTextProjectionTest : MainDispatcherRule() {
         val signal = daySignal()
         val provider = CountingDueTextProvider()
         val viewModel = matrix(repository, signal, provider)
-        viewModel.taskDueTextById.test {
-            val overview = this
-            awaitMatching { it[task.id] == "first:100" }
-            viewModel.selectedPriorityTaskDueTextById.test {
-                awaitMatching { it[task.id] == "first:100" }
-                provider.context.set("second")
-                signal.refresh()
-                overview.awaitMatching { it[task.id] == "second:100" }
-                awaitMatching { it[task.id] == "second:100" }
+        try {
+            viewModel.classicState.test {
+                val overview = this
+                awaitMatching { it.dueText[task.id] == "first:100" }
+                viewModel.classicDetailState.test {
+                    awaitMatching { it.dueText[task.id] == "first:100" }
+                    provider.context.set("second")
+                    signal.refresh()
+                    overview.awaitMatching { it.dueText[task.id] == "second:100" }
+                    awaitMatching { it.dueText[task.id] == "second:100" }
+                    cancelAndIgnoreRemainingEvents()
+                }
                 cancelAndIgnoreRemainingEvents()
             }
-            cancelAndIgnoreRemainingEvents()
+        } finally {
+            viewModel.viewModelScope.coroutineContext.job.cancelAndJoin()
         }
     }
 
@@ -123,18 +183,22 @@ class DueTextProjectionTest : MainDispatcherRule() {
             UpdateTaskStatusAction(repository, scheduler), ObserveTaskImageSummariesUseCase(FakeAttachmentRepository()),
             signal, provider,
         )
-        viewModel.taskDueTextById.test {
-            val list = this
-            awaitMatching { it[task.id] == "list:first:100" }
-            viewModel.boardTaskDueTextById.test {
-                awaitMatching { it[task.id] == "first:100" }
+        try {
+            viewModel.state.test {
+                awaitMatching { it.dueText[task.id] == "list:first:100" }
                 provider.context.set("second")
                 signal.refresh()
-                list.awaitMatching { it[task.id] == "list:second:100" }
-                awaitMatching { it[task.id] == "second:100" }
+                awaitMatching { it.dueText[task.id] == "list:second:100" }
+                provider.context.set("first")
+                viewModel.onIntent(TaskListIntent.SetViewMode(TaskListViewMode.BOARD))
+                awaitMatching { it.viewMode == TaskListViewMode.BOARD && it.dueText[task.id] == "first:100" }
+                provider.context.set("second")
+                signal.refresh()
+                awaitMatching { it.dueText[task.id] == "second:100" }
                 cancelAndIgnoreRemainingEvents()
             }
-            cancelAndIgnoreRemainingEvents()
+        } finally {
+            viewModel.viewModelScope.coroutineContext.job.cancelAndJoin()
         }
     }
 
@@ -153,56 +217,76 @@ class DueTextProjectionTest : MainDispatcherRule() {
         val boundary = AccountBoundaryExecutor(FakeAccountRepository(AccountSessionState.LocalOnly(binding), gate), AccountBoundaryGuard(WidgetFakeAccountStateStore(binding)), gate)
         val weekly = WeeklyReviewViewModel(ObserveAllTasksUseCase(repository), ObserveAllCategoriesUseCase(categories), signal, weeklyDue, ToggleTaskCompleteAction(repository, reminders), SetTaskShortlistedAction(repository), boundary, UpdateTaskStatusAction(repository, reminders))
         val bulk = BulkTasksViewModel(null, ObserveAllTasksUseCase(repository), ObserveAllCategoriesUseCase(categories), signal, bulkDue, BulkUpdateTasksAction(repository, categories), boundary)
-        val notes = NoteTasksViewModel("note", ObserveNoteByIdUseCase(FakeNoteRepository(listOf(testNote(id = "note")))), ObserveAllTasksUseCase(repository), ObserveAllCategoriesUseCase(categories), noteDue, signal)
-        weekly.state.test {
-            val weeklyStates = this
-            awaitMatching { it.rows.singleOrNull()?.detail == "list:first:100" }
-            bulk.state.test {
-                val bulkStates = this
-                val projected = awaitMatching { it.rows.singleOrNull()?.detail == "list:first:100" }
-                val calls = bulkDue.listCalls.get()
-                bulk.toggle(linked.id)
-                val selected = awaitMatching { linked.id in it.selected }
-                assertEquals(calls, bulkDue.listCalls.get())
-                kotlin.test.assertSame(projected.rows, selected.rows)
-                notes.state.test {
-                    awaitMatching { it.rows.singleOrNull()?.detail == "list:first:100" }
-                    weeklyDue.context.set("second")
-                    bulkDue.context.set("second")
-                    noteDue.context.set("second")
-                    signal.refresh()
-                    weeklyStates.awaitMatching { it.rows.singleOrNull()?.detail == "list:second:100" }
-                    bulkStates.awaitMatching { it.rows.singleOrNull()?.detail == "list:second:100" }
-                    awaitMatching { it.rows.singleOrNull()?.detail == "list:second:100" }
+        val notes = NoteTasksViewModel("note", ObserveNoteByIdUseCase(FakeNoteRepository(listOf(testNote(id = "note")))), ObserveLinkedTasksUseCase(repository), ObserveAllCategoriesUseCase(categories), noteDue, signal)
+        try {
+            weekly.state.test {
+                val weeklyStates = this
+                awaitMatching { it.rows.singleOrNull()?.detail == "list:first:100" }
+                bulk.state.test {
+                    val bulkStates = this
+                    val projected = awaitMatching { it.rows.singleOrNull()?.detail == "list:first:100" }
+                    val calls = bulkDue.listCalls.get()
+                    bulk.onIntent(BulkTasksIntent.Toggle(linked.id))
+                    bulk.selectedIds.first { linked.id in it }
+                    assertEquals(calls, bulkDue.listCalls.get())
+                    kotlin.test.assertSame(projected.rows, bulk.state.value.rows)
+                    notes.state.test {
+                        awaitMatching { it.rows.singleOrNull()?.detail == "list:first:100" }
+                        weeklyDue.context.set("second")
+                        bulkDue.context.set("second")
+                        noteDue.context.set("second")
+                        signal.refresh()
+                        weeklyStates.awaitMatching { it.rows.singleOrNull()?.detail == "list:second:100" }
+                        bulkStates.awaitMatching { it.rows.singleOrNull()?.detail == "list:second:100" }
+                        awaitMatching { it.rows.singleOrNull()?.detail == "list:second:100" }
+                        cancelAndIgnoreRemainingEvents()
+                    }
                     cancelAndIgnoreRemainingEvents()
                 }
                 cancelAndIgnoreRemainingEvents()
             }
-            cancelAndIgnoreRemainingEvents()
+        } finally {
+            weekly.viewModelScope.coroutineContext.job.cancelAndJoin()
+            bulk.viewModelScope.coroutineContext.job.cancelAndJoin()
+            notes.viewModelScope.coroutineContext.job.cancelAndJoin()
         }
     }
 
     @Test
     fun logbookRefreshesSuppliedFormatterWithoutTaskHistoryOrDayChange() = runTest(dispatcher) {
+        val calls = AtomicInteger()
         val context = AtomicReference("first")
         val formatter = object : DateTimeTextFormatter by EnglishDateTimeFormatter {
             override val formattingContextKey: String get() = context.get()
             override fun formatDateWithYear(localMillis: Long) = context.get()
-            override fun formatTime(localMillis: Long) = context.get()
+            override fun formatTime(localMillis: Long) = context.get().also { calls.incrementAndGet() }
         }
         val entry = TaskCompletion("entry", task.id, task.title, task.categoryId, completedAt = 100L, createdAt = 100L, updatedAt = 100L)
         val history = object : CompletionRepository {
             override fun observeCompletions() = flowOf(listOf(entry))
         }
         val signal = daySignal()
-        val viewModel = LogbookViewModel(ObserveCompletionsUseCase(history), ObserveAllTasksUseCase(FakeTaskRepository(listOf(task))), signal, formatter)
-        viewModel.setPeriod(LogbookPeriod.ALL)
-        viewModel.state.test {
-            awaitMatching { it.rows.singleOrNull()?.dateText == "first · first" }
-            context.set("second")
-            signal.refresh()
-            awaitMatching { it.rows.singleOrNull()?.dateText == "second · second" }
-            cancelAndIgnoreRemainingEvents()
+        val tasks = FakeTaskRepository(listOf(task))
+        val viewModel = LogbookViewModel(ObserveCompletionsUseCase(history), ObserveActiveTaskIdsUseCase(tasks), signal, formatter)
+        try {
+            viewModel.onIntent(LogbookIntent.SetPeriod(LogbookPeriod.ALL))
+            viewModel.state.test {
+                val initial = awaitMatching { it.rows.singleOrNull()?.dateText == "first · first" }
+                assertEquals(setOf(task.id), initial.activeTaskIds)
+                tasks.replaceTasks(listOf(task.copy(title = "Renamed"), testTask(id = "new")))
+                val changed = awaitMatching { "new" in it.activeTaskIds }
+                kotlin.test.assertSame(initial.rows, changed.rows)
+                tasks.replaceTasks(emptyList())
+                awaitMatching { it.activeTaskIds.isEmpty() }
+                assertEquals(1, calls.get())
+                context.set("second")
+                signal.refresh()
+                awaitMatching { it.rows.singleOrNull()?.dateText == "second · second" }
+                assertEquals(2, calls.get())
+                cancelAndIgnoreRemainingEvents()
+            }
+        } finally {
+            viewModel.viewModelScope.coroutineContext.job.cancelAndJoin()
         }
     }
 
@@ -222,44 +306,53 @@ class DueTextProjectionTest : MainDispatcherRule() {
             signal,
             formatter,
         )
-        viewModel.uiState.test {
-            val selected = this
-            val ready = awaitMatching { it.loadState == EditorLoadState.READY }
-            assertEquals("first:100", ready.toTackle.single().metaText)
-            assertEquals(1, formatter.matrixCalls.get())
-            viewModel.chooserState(showAllTasks = false).test {
-                val groups = awaitMatching { it.loadState == EditorLoadState.READY }
-                assertEquals(listOf(candidate), groups.suggestions.single().rows.map { it.task })
-                assertEquals(emptyList(), groups.allTasks)
+        try {
+            viewModel.uiState.test {
+                val selected = this
+                val ready = awaitMatching { it.loadState == EditorLoadState.READY }
+                assertEquals("first:100", ready.toTackle.single().metaText)
+                assertEquals(1, formatter.matrixCalls.get())
+                viewModel.chooserState(showAllTasks = false).test {
+                    val groups = awaitMatching { it.loadState == EditorLoadState.READY }
+                    assertEquals(listOf(candidate), groups.suggestions.single().rows.map { it.task })
+                    assertEquals(emptyList(), groups.allTasks)
+                    cancelAndIgnoreRemainingEvents()
+                }
+                viewModel.chooserState(showAllTasks = true).test {
+                    val all = awaitMatching { it.loadState == EditorLoadState.READY }
+                    assertEquals("first:100", all.allTasks.single().metaText)
+                    assertEquals(emptyList(), all.suggestions)
+                    assertEquals(1, tasks.allTasksSubscriptionCount)
+                    assertEquals(2, formatter.matrixCalls.get())
+
+                    tasks.replaceTasks(listOf(shortlisted, candidate.copy(title = "renamed")))
+                    awaitMatching { it.allTasks.singleOrNull()?.task?.title == "renamed" }
+                    assertEquals(2, formatter.matrixCalls.get())
+                    formatter.context.set("second")
+                    signal.refresh()
+                    selected.awaitMatching { it.toTackle.singleOrNull()?.metaText == "second:100" }
+                    awaitMatching { it.allTasks.singleOrNull()?.metaText == "second:100" }
+                    assertEquals(4, formatter.matrixCalls.get())
+
+                    tasks.replaceTasks(listOf(shortlisted, candidate.copy(deadline = 200L)))
+                    awaitMatching { it.allTasks.singleOrNull()?.metaText == "second:200" }
+                    assertEquals(5, formatter.matrixCalls.get())
+                    tasks.replaceTasks(listOf(shortlisted))
+                    awaitMatching { it.allTasks.isEmpty() }
+                    tasks.replaceTasks(listOf(shortlisted, candidate.copy(deadline = 200L)))
+                    awaitMatching { it.allTasks.singleOrNull()?.metaText == "second:200" }
+                    assertEquals(6, formatter.matrixCalls.get())
+                    viewModel.onIntent(ShortlistIntent.SetShortlisted(candidate.id, true))
+                    val added = selected.awaitMatching { it.toTackle.size == 2 }
+                    assertEquals(setOf(shortlisted.id, candidate.id), added.toTackle.map { it.task.id }.toSet())
+                    awaitMatching { it.allTasks.isEmpty() }
+                    assertEquals(6, formatter.matrixCalls.get())
+                    cancelAndIgnoreRemainingEvents()
+                }
                 cancelAndIgnoreRemainingEvents()
             }
-            viewModel.chooserState(showAllTasks = true).test {
-                val all = awaitMatching { it.loadState == EditorLoadState.READY }
-                assertEquals("first:100", all.allTasks.single().metaText)
-                assertEquals(emptyList(), all.suggestions)
-                assertEquals(1, tasks.allTasksSubscriptionCount)
-                assertEquals(2, formatter.matrixCalls.get())
-
-                tasks.replaceTasks(listOf(shortlisted, candidate.copy(title = "renamed")))
-                awaitMatching { it.allTasks.singleOrNull()?.task?.title == "renamed" }
-                assertEquals(2, formatter.matrixCalls.get())
-                formatter.context.set("second")
-                signal.refresh()
-                selected.awaitMatching { it.toTackle.singleOrNull()?.metaText == "second:100" }
-                awaitMatching { it.allTasks.singleOrNull()?.metaText == "second:100" }
-                assertEquals(4, formatter.matrixCalls.get())
-
-                tasks.replaceTasks(listOf(shortlisted, candidate.copy(deadline = 200L)))
-                awaitMatching { it.allTasks.singleOrNull()?.metaText == "second:200" }
-                assertEquals(5, formatter.matrixCalls.get())
-                tasks.replaceTasks(listOf(shortlisted))
-                awaitMatching { it.allTasks.isEmpty() }
-                tasks.replaceTasks(listOf(shortlisted, candidate.copy(deadline = 200L)))
-                awaitMatching { it.allTasks.singleOrNull()?.metaText == "second:200" }
-                assertEquals(6, formatter.matrixCalls.get())
-                cancelAndIgnoreRemainingEvents()
-            }
-            cancelAndIgnoreRemainingEvents()
+        } finally {
+            viewModel.viewModelScope.coroutineContext.job.cancelAndJoin()
         }
     }
 
@@ -275,12 +368,16 @@ class DueTextProjectionTest : MainDispatcherRule() {
         val viewModel = CountdownViewModel(
             ObserveAllCountdownsUseCase(FakeCountdownRepository(listOf(countdown))), signal, formatter,
         )
-        viewModel.reimaginedCountdownItems.test {
-            awaitMatching { it.singleOrNull()?.dateText == "first" }
-            context.set("second")
-            signal.refresh()
-            awaitMatching { it.singleOrNull()?.dateText == "second" }
-            cancelAndIgnoreRemainingEvents()
+        try {
+            viewModel.reimaginedState.test {
+                awaitMatching { it.items.singleOrNull()?.dateText == "first" }
+                context.set("second")
+                signal.refresh()
+                awaitMatching { it.items.singleOrNull()?.dateText == "second" }
+                cancelAndIgnoreRemainingEvents()
+            }
+        } finally {
+            viewModel.viewModelScope.coroutineContext.job.cancelAndJoin()
         }
     }
 

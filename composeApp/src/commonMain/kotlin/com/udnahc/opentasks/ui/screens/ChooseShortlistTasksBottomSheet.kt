@@ -43,6 +43,7 @@ import com.udnahc.opentasks.ui.theme.OpenTasksTheme
 import com.udnahc.opentasks.ui.theme.PrimaryBlue
 import com.udnahc.opentasks.viewmodel.EditorLoadState
 import com.udnahc.opentasks.viewmodel.ShortlistChooserState
+import com.udnahc.opentasks.viewmodel.ShortlistIntent
 import com.udnahc.opentasks.viewmodel.ShortlistViewModel
 import com.udnahc.opentasks.viewmodel.ShortlistRow
 import opentasks.composeapp.generated.resources.Res
@@ -85,7 +86,7 @@ fun ChooseShortlistTasksBottomSheet(
             onTabSelected = { showAllTasks = it },
             state = state,
             pendingTaskIds = pendingTaskIds,
-            onRetry = viewModel::retryLoad,
+            onRetry = { viewModel.onIntent(ShortlistIntent.Retry) },
             onAdd = onAdd,
             onDone = onDismiss,
         )

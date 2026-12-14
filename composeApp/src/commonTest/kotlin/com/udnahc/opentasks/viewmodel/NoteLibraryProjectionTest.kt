@@ -4,8 +4,8 @@ import com.udnahc.opentasks.data.extensions.computeLocalMillis
 import com.udnahc.opentasks.data.model.*
 import com.udnahc.opentasks.domain.time.EnglishDateTimeFormatter
 import com.udnahc.opentasks.testutil.*
-import kotlinx.coroutines.flow.flowOf
-import kotlinx.coroutines.flow.toList
+import app.cash.turbine.test
+import com.udnahc.opentasks.domain.usecase.task.ObserveNoteTaskLinksUseCase
 import kotlinx.coroutines.test.runTest
 import kotlinx.datetime.LocalDate
 import kotlin.test.*
@@ -28,6 +28,20 @@ class NoteLibraryProjectionTest {
     }
 
     @Test
+    fun searchPreservesPinnedAndTieOrderAndBoundsTheFirstMatchingExcerpt() {
+        val body = "a".repeat(250) + "Target" + "b".repeat(250) + "target"
+        val source = noteLibrarySource(items(
+            testNote(id = "z", content = body),
+            testNote(id = "a", title = "Target", content = "Title only"),
+            testNote(id = "p", content = body, updatedAt = 1).copy(isPinned = true),
+        ), emptyList(), emptyList())
+        val matches = filterNoteLibrary(source, " TARGET ", NoteLibraryFilter(), today)
+        assertEquals(listOf("p", "a", "z"), matches.map { it.note.id })
+        assertEquals("…" + "a".repeat(40) + "Target" + "b".repeat(114), matches.first().previewText)
+        assertEquals("Title only", matches[1].previewText)
+    }
+
+    @Test
     fun archiveIsExcludedFromActiveViewsAndPinsSortBeforeRecentNotes() {
         val source = noteLibrarySource(items(
             testNote(id = "recent", updatedAt = 300),
@@ -45,18 +59,20 @@ class NoteLibraryProjectionTest {
         val edited = original.copy(title = "Updated", isSynced = true)
         val completed = edited.copy(status = TaskStatus.DONE)
         val moved = completed.copy(sourceNoteId = "b")
-        fun rows(task: Task) = NoteRead(listOf(task, testTask(id = "unlinked")), NoteLoadState.READY)
-
-        val links = noteLibraryLinks(flowOf(
-            rows(original), rows(edited), rows(completed), rows(moved), rows(moved.copy(isDeleted = true)),
-        )).toList()
-
-        assertEquals(listOf(
-            NoteTaskLinks(mapOf("a" to 1), setOf("a")),
-            NoteTaskLinks(mapOf("a" to 1), emptySet()),
-            NoteTaskLinks(mapOf("b" to 1), emptySet()),
-            NoteTaskLinks(emptyMap(), emptySet()),
-        ), links.map { it.value })
+        val unlinked = testTask(id = "unlinked")
+        val repository = FakeTaskRepository(listOf(original, unlinked))
+        ObserveNoteTaskLinksUseCase(repository)().test {
+            assertEquals(listOf(NoteTaskLink("a", 1, true)), awaitItem())
+            repository.replaceTasks(listOf(edited, unlinked))
+            expectNoEvents()
+            repository.replaceTasks(listOf(completed, unlinked))
+            assertEquals(listOf(NoteTaskLink("a", 1, false)), awaitItem())
+            repository.replaceTasks(listOf(moved, unlinked))
+            assertEquals(listOf(NoteTaskLink("b", 1, false)), awaitItem())
+            repository.replaceTasks(listOf(moved.copy(isDeleted = true), unlinked))
+            assertEquals(emptyList(), awaitItem())
+            cancelAndIgnoreRemainingEvents()
+        }
     }
 
     @Test
@@ -65,7 +81,7 @@ class NoteLibraryProjectionTest {
             testNote(id = "a").copy(tagIds = listOf("work")),
             testNote(id = "b").copy(tagIds = listOf("deleted")),
             testNote(id = "c"),
-        ), listOf(testTask(id = "open").copy(sourceNoteId = "a"), testTask(id = "done", status = TaskStatus.DONE).copy(sourceNoteId = "b")),
+        ), listOf(NoteTaskLink("a", 1, true), NoteTaskLink("b", 1, false)),
             listOf(testTag(id = "work", name = "Work")))
         assertEquals("Work", source.items.first().tagNames)
         assertEquals("a", filterNoteLibrary(source, "", NoteLibraryFilter(NoteLibraryView.UNFINISHED_TASKS, "work"), today).single().note.id)

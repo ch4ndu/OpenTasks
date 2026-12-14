@@ -13,11 +13,13 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOn
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.transform
 import kotlinx.coroutines.flow.update
@@ -26,6 +28,12 @@ import kotlinx.coroutines.launch
 enum class EditorLoadState { LOADING, READY, ERROR }
 
 enum class CategoryCreationState { IDLE, SAVING, FAILED, CREATED }
+
+data class CategoryPickerState(
+    val query: String = "",
+    val categories: List<Category> = emptyList(),
+    val loadState: EditorLoadState = EditorLoadState.LOADING,
+)
 
 @OptIn(ExperimentalCoroutinesApi::class)
 internal fun <K, T> Flow<K>.editorRows(
@@ -61,9 +69,9 @@ class CategoryPickerDelegate(
     private val openingBoundary = accountBoundaryExecutor?.captureForegroundBoundary()
     private val generation = MutableStateFlow(0L)
     private val load = MutableStateFlow(EditorLoadState.LOADING)
-    val loadState: StateFlow<EditorLoadState> = load
+    val loadState: StateFlow<EditorLoadState> = load.asStateFlow()
     private val creation = MutableStateFlow(CategoryCreationState.IDLE)
-    val creationState: StateFlow<CategoryCreationState> = creation
+    val creationState: StateFlow<CategoryCreationState> = creation.asStateFlow()
 
     val categories: StateFlow<List<Category>> = generation.editorRows(scope, load) { observeAllCategories() }
 
@@ -72,15 +80,20 @@ class CategoryPickerDelegate(
     }
 
     private val searchQuery = MutableStateFlow("")
-    val categorySearchQuery: StateFlow<String> = searchQuery
+    val categorySearchQuery: StateFlow<String> = searchQuery.asStateFlow()
 
-    val filteredCategories: StateFlow<List<Category>> =
-        combine(categories, searchQuery) { categories, query ->
-            if (query.isBlank()) categories
-            else categories.filter { it.name.contains(query, ignoreCase = true) }
-        }
-            .flowOn(Dispatchers.Default)
-            .stateIn(scope, SharingStarted.WhileSubscribed(0, 0), emptyList())
+    internal val pickerState = combine(categories, searchQuery, loadState) { _, query, status ->
+        val rows = categories.value
+        CategoryPickerState(
+            query = query,
+            categories = if (query.isBlank()) rows else rows.filter { it.name.contains(query, ignoreCase = true) },
+            loadState = status,
+        )
+    }.flowOn(Dispatchers.Default)
+        .stateIn(scope, SharingStarted.WhileSubscribed(0, 0), CategoryPickerState())
+
+    val filteredCategories: StateFlow<List<Category>> = pickerState.map { it.categories }
+        .stateIn(scope, SharingStarted.WhileSubscribed(0, 0), emptyList())
 
     fun setCategorySearchQuery(query: String) {
         searchQuery.value = query

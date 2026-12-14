@@ -31,7 +31,8 @@ For a new persisted entity or schema change:
 - Add or reuse one Action per write in `domain/action/{entity}/`.
 - Put derived and filtered flows in UseCases where possible.
 - Register UseCases and Actions in `di/AppModule.kt`.
-- Use a screen-specific ViewModel for screen state.
+- Define the feature's intent and render state beside its screen ViewModel. Keep passive composable callbacks and translate them at the screen or navigation boundary. Reuse existing domain Actions.
+- Test the observable outcome of each meaningful transition, including the relevant retry, stale response or cancellation case.
 - Use `AppViewModel` only for shared sheet operations such as create/edit task or note.
 - Register ViewModels in `di/AppModule.kt` with `viewModel { ... }`.
 

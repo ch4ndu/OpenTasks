@@ -1,9 +1,5 @@
 package com.udnahc.opentasks.domain.usecase.task
 
-import com.udnahc.opentasks.data.extensions.localMillisToLocalDate
-import com.udnahc.opentasks.data.extensions.startOfDayLocalMillis
-import kotlinx.datetime.DateTimeUnit
-import kotlinx.datetime.minus
 import com.udnahc.opentasks.data.extensions.MILLIS_PER_MINUTE
 import com.udnahc.opentasks.data.extensions.dayKey
 import com.udnahc.opentasks.data.extensions.dayKeyFromDate
@@ -11,6 +7,7 @@ import com.udnahc.opentasks.data.extensions.dayKeyToMillis
 import com.udnahc.opentasks.data.extensions.extractHour
 import com.udnahc.opentasks.data.extensions.extractMinute
 import com.udnahc.opentasks.data.model.CalendarListDisplayModePreference
+import com.udnahc.opentasks.data.model.CalendarTaskSpan
 import com.udnahc.opentasks.data.model.CalendarViewPreference
 import com.udnahc.opentasks.data.model.Task
 import com.udnahc.opentasks.data.model.isCountdownItem
@@ -19,43 +16,58 @@ import com.udnahc.opentasks.domain.time.EnglishDateTimeFormatter
 import kotlinx.datetime.LocalDate
 
 /** A UI-selected civil window; task spans never determine the size of expansion. */
-data class CalendarVisibleRange(val first: LocalDate, val endExclusive: LocalDate)
-
-private fun CalendarVisibleRange.firstKey(): Long = dayKeyFromDate(first.year, first.monthNumber, first.dayOfMonth)
-private fun CalendarVisibleRange.endKey(): Long = dayKeyFromDate(endExclusive.year, endExclusive.monthNumber, endExclusive.dayOfMonth)
-
-/** Clips a task's half-open interval to the bounded window before enumerating any civil days. */
-private fun calendarTaskDayRange(task: Task, window: CalendarVisibleRange): LongRange? {
-    val start = task.deadline ?: return null
-    val firstDate = localMillisToLocalDate(start)
-    val end = task.endDeadline?.takeIf { it > start }
-    val lastDate = if (end == null) firstDate else {
-        val endDate = localMillisToLocalDate(end)
-        val midnight = startOfDayLocalMillis(endDate.year, endDate.monthNumber, endDate.dayOfMonth)
-        if (end == midnight) endDate.minus(1, DateTimeUnit.DAY) else endDate
-    }
-    val firstKey = maxOf(dayKey(start), window.firstKey())
-    val lastKey = minOf(dayKeyFromDate(lastDate.year, lastDate.monthNumber, lastDate.dayOfMonth), window.endKey() - 1)
-    return (firstKey..lastKey).takeIf { firstKey <= lastKey }
+data class CalendarVisibleRange(val first: LocalDate, val endExclusive: LocalDate) {
+    internal val keys = first.toEpochDays().toLong() until endExclusive.toEpochDays().toLong()
 }
+
+// Local millis already represent civil time. Subtracting one millisecond excludes exact midnight ends.
+private fun occupiedDays(start: Long, end: Long?): LongRange =
+    dayKey(start)..dayKey(if (end != null && end > start) end - 1 else start)
+
+private fun LongRange.inside(window: CalendarVisibleRange): LongRange =
+    maxOf(first, window.keys.first)..minOf(last, window.keys.last)
 
 internal fun expandCalendarVisibleInputs(
     dayInputs: Map<Long, List<Task>>,
     window: CalendarVisibleRange,
 ): Map<Long, List<Task>> {
     val expanded = linkedMapOf<Long, MutableList<Task>>()
-    dayInputs.values.forEach { tasks -> tasks.forEach { task ->
-        calendarTaskDayRange(task, window)?.forEach { day -> expanded.getOrPut(day) { mutableListOf() }.add(task) }
-    } }
+    for (tasks in dayInputs.values) for (task in tasks) {
+        val days = occupiedDays(task.deadline ?: continue, task.endDeadline)
+        for (key in days.inside(window)) expanded.getOrPut(key) { mutableListOf() }.add(task)
+    }
     return expanded
 }
 
-internal fun calendarVisibleTaskDayKeys(dayInputs: Map<Long, List<Task>>, window: CalendarVisibleRange): Set<Long> {
+internal fun calendarOccupancyDayKeys(
+    spans: Sequence<CalendarTaskSpan>,
+    window: CalendarVisibleRange,
+    expandSpans: Boolean,
+): Set<Long> = buildSet {
+    val limit = window.keys.last - window.keys.first + 1
+    for (span in spans) {
+        if (size.toLong() >= limit) break
+        if (expandSpans) {
+            for (key in occupiedDays(span.deadline, span.endDeadline).inside(window)) add(key)
+        } else {
+            val key = dayKey(span.deadline)
+            if (key in window.keys) add(key)
+        }
+    }
+}
+
+internal fun calendarVisibleTaskDayKeys(
+    dayInputs: Map<Long, List<Task>>,
+    window: CalendarVisibleRange,
+    expandSpans: Boolean,
+): Set<Long> {
+    if (!expandSpans) return window.keys.filterTo(mutableSetOf()) { it in dayInputs }
+    val limit = window.keys.last - window.keys.first + 1
     val keys = mutableSetOf<Long>()
-    val windowSize = (window.endKey() - window.firstKey()).coerceAtLeast(0)
     for (tasks in dayInputs.values) for (task in tasks) {
-        if (keys.size.toLong() == windowSize) return keys
-        calendarTaskDayRange(task, window)?.forEach { day -> keys.add(day) }
+        if (keys.size.toLong() >= limit) return keys
+        val start = task.deadline ?: continue
+        for (key in occupiedDays(start, task.endDeadline).inside(window)) keys.add(key)
     }
     return keys
 }
@@ -125,6 +137,14 @@ internal class CalendarProjectionCache(
     private var expandedWindow: CalendarVisibleRange? = null
     private var expandedInputs: Map<Long, List<Task>> = emptyMap()
 
+    fun clearDays() {
+        sourceInputsByDay.clear()
+        projectionsByDay.clear()
+        expandedSource = null
+        expandedWindow = null
+        expandedInputs = emptyMap()
+    }
+
     fun render(
         today: LocalDate,
         dayInputs: Map<Long, List<Task>>,
@@ -134,49 +154,60 @@ internal class CalendarProjectionCache(
         listSelectedDayKey: Long?,
         monthSelectedDayKey: Long?,
         agendaDayKeys: List<Long> = emptyList(),
-        visibleRange: CalendarVisibleRange? = null,
+        visibleRange: CalendarVisibleRange,
+        expandSpans: Boolean = false,
     ): CalendarRenderState {
-        val projectionContext = formattingContextKey to (visibleRange != null)
+        val projectionContext = formattingContextKey to expandSpans
         if (contextKey != projectionContext) {
             val formattingChanged = contextKey?.first != formattingContextKey
             contextKey = projectionContext
-            sourceInputsByDay.clear()
-            projectionsByDay.clear()
+            clearDays()
             if (formattingChanged) timelineHourLabels = null
         }
 
         val todayDayKey = dayKeyFromDate(today.year, today.monthNumber, today.dayOfMonth)
         val selectedDayKey = when (viewPreference) {
             CalendarViewPreference.LIST -> listSelectedDayKey ?: todayDayKey
-            CalendarViewPreference.MONTH -> monthSelectedDayKey ?: todayDayKey
+            CalendarViewPreference.MONTH -> monthSelectedDayKey ?: todayDayKey.takeIf { it in visibleRange.keys }
             else -> null
         }
-        val taskDayKeys = if (visibleRange != null && viewPreference == CalendarViewPreference.YEAR) {
-            calendarVisibleTaskDayKeys(dayInputs, visibleRange)
-        } else dayInputs.keys.toSet()
-
         if (viewPreference == CalendarViewPreference.YEAR) {
-            if (visibleRange == null) removeChangedAndMissingEntries(dayInputs) else removeChangedAndMissingTasks(dayInputs)
+            clearDays()
             return CalendarRenderState(
                 viewPreference = viewPreference,
                 listDisplayModePreference = listDisplayModePreference,
                 today = today,
-                taskDayKeys = taskDayKeys,
+                taskDayKeys = calendarVisibleTaskDayKeys(dayInputs, visibleRange, expandSpans),
             )
         }
 
-        val visibleInputs = if (visibleRange == null) dayInputs else {
+        val requiredInputs = linkedMapOf<Long, List<Task>>()
+        if (expandSpans) {
             if (expandedSource !== dayInputs || expandedWindow != visibleRange) {
                 expandedInputs = expandCalendarVisibleInputs(dayInputs, visibleRange)
                 expandedSource = dayInputs
                 expandedWindow = visibleRange
             }
-            expandedInputs
+            requiredInputs.putAll(expandedInputs)
+        } else {
+            for (key in visibleRange.keys) dayInputs[key]?.let { requiredInputs[key] = it }
         }
-        val requiredInputs = LinkedHashMap(visibleInputs)
-        agendaDayKeys.forEach { day -> if (day !in requiredInputs) requiredInputs[day] = emptyList() }
-        if (selectedDayKey != null && selectedDayKey !in requiredInputs) {
-            requiredInputs[selectedDayKey] = emptyList()
+
+        // A selection may be far from the mounted pager. Never widen the window to bridge that gap.
+        val extraKeys = buildSet {
+            addAll(agendaDayKeys)
+            selectedDayKey?.let { add(it) }
+        }
+        for (key in extraKeys) {
+            if (key in requiredInputs) continue
+            requiredInputs[key] = when {
+                !expandSpans -> dayInputs[key].orEmpty()
+                key in visibleRange.keys -> emptyList()
+                else -> dayInputs.values.asSequence().flatten().filter { task ->
+                    val start = task.deadline ?: return@filter false
+                    key in occupiedDays(start, task.endDeadline)
+                }.toList()
+            }
         }
         val nextProjections = requiredInputs.mapValues { (day, tasks) ->
             val previous = projectionsByDay[day]
@@ -191,7 +222,7 @@ internal class CalendarProjectionCache(
                     targetDayKey = day,
                     todayDayKey = todayDayKey,
                     dateTimeFormatter = dateTimeFormatter,
-                    clipToDay = visibleRange != null,
+                    clipToDay = expandSpans,
                 )
             }
         }
@@ -214,31 +245,14 @@ internal class CalendarProjectionCache(
             viewPreference = viewPreference,
             listDisplayModePreference = listDisplayModePreference,
             today = today,
-            taskDayKeys = visibleInputs.keys.toSet(),
+            taskDayKeys = buildSet {
+                for ((key, tasks) in requiredInputs) if (tasks.isNotEmpty()) add(key)
+            },
             calendarDaysByDay = nextProjections,
             selectedDayProjection = selectedDayKey?.let(nextProjections::get)
                 ?: EMPTY_CALENDAR_DAY_PROJECTION,
             timelineHourLabels = labels,
         )
-    }
-
-    private fun removeChangedAndMissingTasks(dayInputs: Map<Long, List<Task>>) {
-        val currentTasks = dayInputs.values.flatten().associateBy { it.id }
-        sourceInputsByDay.keys.toList().forEach { day ->
-            if (sourceInputsByDay[day].orEmpty().any { currentTasks[it.id] != it }) {
-                sourceInputsByDay.remove(day)
-                projectionsByDay.remove(day)
-            }
-        }
-    }
-
-    private fun removeChangedAndMissingEntries(dayInputs: Map<Long, List<Task>>) {
-        sourceInputsByDay.keys.toList().forEach { day ->
-            if (dayInputs[day] != sourceInputsByDay[day]) {
-                sourceInputsByDay.remove(day)
-                projectionsByDay.remove(day)
-            }
-        }
     }
 }
 

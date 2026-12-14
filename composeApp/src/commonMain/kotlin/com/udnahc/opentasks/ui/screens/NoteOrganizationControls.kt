@@ -18,6 +18,9 @@ import com.udnahc.opentasks.data.model.Tag
 import com.udnahc.opentasks.data.model.NoteOrganization
 import com.udnahc.opentasks.ui.theme.OpenTasksTheme
 import com.udnahc.opentasks.viewmodel.*
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.serialization.json.Json
 import opentasks.composeapp.generated.resources.*
@@ -36,7 +39,6 @@ internal fun NoteOrganizationControls(
     onChange: (NoteOrganization) -> Unit, enabled: Boolean, onOpenNote: (Note) -> Unit,
 ) {
     var dialog by rememberSaveable { mutableStateOf<String?>(null) }
-    LaunchedEffect(noteId, value) { model.setEditorContext(noteId, value) }
     FlowRow(Modifier.fillMaxWidth()) {
         TextButton(onClick = { dialog = "organize" }, enabled = enabled) { Text(stringResource(Res.string.note_organize)) }
         TextButton(onClick = { dialog = "links" }, enabled = enabled) { Text(stringResource(Res.string.note_links)) }
@@ -46,18 +48,34 @@ internal fun NoteOrganizationControls(
     if (dialog == "organize") {
         val tags by model.tagRead.collectAsState()
         NoteOrganizationDialog(
-            value, tags.value.orEmpty(), onChange, model::createTag, onDismiss = { dialog = null },
-            loadState = tags.state, onRetry = model::retryTags,
+            value, tags.value.orEmpty(), onChange, createTag = { model.awaitTagCreation(it) },
+            onDismiss = { dialog = null },
+            loadState = tags.state, onRetry = { model.onIntent(NoteIntent.RetryTags) },
         )
     } else if (dialog == "links") {
+        val context = NoteEditorContext(noteId, value)
+        LaunchedEffect(context) { model.onIntent(NoteIntent.EditorContextChanged(context)) }
         val read by model.relationRead.collectAsState()
-        val relations = read.value?.takeIf { it.context == NoteEditorContext(noteId, value) }
+        val relations = read.value?.takeIf { it.context == context }
         NoteLinksDialog(
             value, relations ?: NoteRelations(), onChange, onDismiss = { dialog = null },
             onOpenNote = { dialog = null; onOpenNote(it) },
             loadState = if (read.state == NoteLoadState.READY && relations == null) NoteLoadState.LOADING else read.state,
-            onRetry = model::retryRelations,
+            onRetry = { model.onIntent(NoteIntent.RetryRelations) },
         )
+    }
+}
+
+/** Keep the suspend callback owned by the dialog, including cancellation on disposal. */
+private suspend fun NoteViewModel.awaitTagCreation(name: String): String? {
+    val request = NoteIntent.CreateTag(name)
+    if (!onIntent(request)) return null
+    return try {
+        val result = tagCreation.first { it == null || it.request !== request || !it.busy }
+        if (result == null || result.request !== request) throw CancellationException("Tag request retired")
+        result.tagId
+    } finally {
+        onIntent(NoteIntent.ReleaseTagRequest(request))
     }
 }
 
@@ -94,7 +112,7 @@ internal fun NoteOrganizationDialog(
                 if (failed) Text(stringResource(Res.string.note_tag_save_error), color = MaterialTheme.colorScheme.error)
                 TextButton(enabled = !adding && loadState == NoteLoadState.READY && tagName.isNotBlank(), onClick = {
                     adding = true
-                    scope.launch {
+                    scope.launch(start = CoroutineStart.UNDISPATCHED) {
                         try {
                             val id = createTag(tagName)
                             failed = id == null
@@ -168,14 +186,13 @@ internal fun NoteLinksDialog(
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 internal fun NoteLibraryControls(model: NoteViewModel, showSearch: Boolean = false) {
-    val filter by model.libraryFilter.collectAsState()
-    val selectedTagName by model.selectedTagName.collectAsState()
+    val (filter, selectedTagName) = model.filterState.collectAsState().value
     var viewMenu by remember { mutableStateOf(false) }
     var tagMenu by remember { mutableStateOf(false) }
     Column(Modifier.fillMaxWidth().padding(horizontal = OpenTasksTheme.dimens.paddingMedium)) {
         if (showSearch) {
             val query by model.searchQuery.collectAsState()
-            OutlinedTextField(query, { model.searchQuery.value = it }, singleLine = true,
+            OutlinedTextField(query, { model.onIntent(NoteIntent.Search(it)) }, singleLine = true,
                 placeholder = { Text(stringResource(Res.string.notes_search_action)) }, modifier = Modifier.fillMaxWidth())
         }
         FlowRow {
@@ -184,7 +201,8 @@ internal fun NoteLibraryControls(model: NoteViewModel, showSearch: Boolean = fal
                 DropdownMenu(expanded = viewMenu, onDismissRequest = { viewMenu = false }) {
                     NoteLibraryView.entries.forEach { view ->
                         DropdownMenuItem(text = { Text(stringResource(view.label())) }, onClick = {
-                            model.libraryFilter.value = filter.copy(view = view); viewMenu = false
+                            model.onIntent(NoteIntent.Filter.View(view))
+                            viewMenu = false
                         })
                     }
                 }
@@ -194,12 +212,12 @@ internal fun NoteLibraryControls(model: NoteViewModel, showSearch: Boolean = fal
                 if (tagMenu) {
                     val tags by model.tagRead.collectAsState()
                     NoteTagFilterDialog(
-                        tags, filter.tagId, onRetry = model::retryTags, onDismiss = { tagMenu = false },
-                        onSelect = { model.libraryFilter.value = filter.copy(tagId = it); tagMenu = false },
+                        tags, filter.tagId, onRetry = { model.onIntent(NoteIntent.RetryTags) }, onDismiss = { tagMenu = false },
+                        onSelect = { model.onIntent(NoteIntent.Filter.Tag(it)); tagMenu = false },
                     )
                 }
             }
-            if (filter != NoteLibraryFilter()) TextButton(onClick = { model.libraryFilter.value = NoteLibraryFilter() }) {
+            if (filter != NoteLibraryFilter()) TextButton(onClick = { model.onIntent(NoteIntent.Filter.Clear) }) {
                 Text(stringResource(Res.string.clear_filter))
             }
         }

@@ -84,7 +84,7 @@ internal fun DayViewContent(
     onToggleComplete: (Task) -> Unit,
     timelineHourLabels: List<String>,
     onCreateTask: () -> Unit = {},
-    stripTaskDayKeys: Set<Long> = emptySet(),
+    stripTaskDayKeys: Set<Long> = calendarDaysByDay.keys,
     onStripRangeChanged: (CalendarVisibleRange?) -> Unit = {},
 ) {
     val dimens = OpenTasksTheme.dimens
@@ -101,9 +101,7 @@ internal fun DayViewContent(
         derivedStateOf { todayMillis + (pagerState.currentPage - pagerCentre) * MILLIS_PER_DAY }
     }
 
-    val reimagined = isReimagined
-    LaunchedEffect(reimagined, stripListState, todayMillis, pagerCentre) {
-        if (!reimagined) return@LaunchedEffect
+    LaunchedEffect(stripListState, todayMillis, pagerCentre) {
         snapshotFlow {
             val visible = stripListState.layoutInfo.visibleItemsInfo
             val first = visible.firstOrNull()?.index
@@ -119,7 +117,7 @@ internal fun DayViewContent(
             }
         }
     }
-    DisposableEffect(reimagined) { onDispose { if (reimagined) onStripRangeChanged(null) } }
+    DisposableEffect(stripListState) { onDispose { onStripRangeChanged(null) } }
 
     // When timeline pager changes, scroll strip only if selected day is off-screen
     LaunchedEffect(pagerState.currentPage) {
@@ -153,7 +151,7 @@ internal fun DayViewContent(
                         dayMillis = dayMillis,
                         todayMillis = todayMillis,
                         isSelected = index == pagerState.currentPage,
-                        hasTasks = if (reimagined) dayKey(dayMillis) in stripTaskDayKeys else calendarDaysByDay.containsKey(dayKey(dayMillis)),
+                        hasTasks = dayKey(dayMillis) in stripTaskDayKeys,
                         modifier = Modifier.width(dayStripWidth),
                         onClick = { scope.launch { pagerState.scrollToPage(index) } },
                     )

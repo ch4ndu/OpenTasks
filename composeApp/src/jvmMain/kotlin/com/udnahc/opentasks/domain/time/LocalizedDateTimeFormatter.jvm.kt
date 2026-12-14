@@ -10,58 +10,57 @@ import java.time.format.FormatStyle
 import java.util.Locale
 
 actual class LocalizedDateTimeFormatter actual constructor() : DateTimeTextFormatter {
-    private val locale: Locale
-        get() = Locale.getDefault()
+    private var cached: Formatters? = null
+
+    private val formatters: Formatters
+        get() = synchronized(this) {
+            val locale = Locale.getDefault()
+            cached?.takeIf { it.locale == locale } ?: Formatters(locale).also { cached = it }
+        }
 
     override val formattingContextKey: String
-        get() = locale.toLanguageTag()
+        get() = Locale.getDefault().toLanguageTag()
 
     override fun formatShortDate(localMillis: Long): String =
-        formatDateWithoutYear(localMillis, FormatStyle.MEDIUM)
+        localDateTime(localMillis).format(formatters.shortDate)
 
     override fun formatDateWithYear(localMillis: Long): String =
-        formatDate(localMillis, FormatStyle.MEDIUM)
+        localDateTime(localMillis).format(formatters.dateWithYear)
 
     override fun formatDateLabel(localMillis: Long): String =
-        formatDateWithoutYear(localMillis, FormatStyle.FULL)
+        localDateTime(localMillis).format(formatters.dateLabel)
 
     override fun formatTime(localMillis: Long): String =
-        localDateTime(localMillis).format(DateTimeFormatter.ofLocalizedTime(FormatStyle.SHORT).withLocale(locale))
+        localDateTime(localMillis).format(formatters.time)
 
     override fun formatHour(hour: Int): String {
         val normalized = ((hour % 24) + 24) % 24
-        return localDateTime(normalized * MILLIS_PER_HOUR)
-            .format(DateTimeFormatter.ofLocalizedTime(FormatStyle.SHORT).withLocale(locale))
+        return formatTime(normalized * MILLIS_PER_HOUR)
     }
 
     override fun formatMonthYear(localMillis: Long): String =
-        localDateTime(localMillis).format(DateTimeFormatter.ofPattern("MMMM y", locale))
+        localDateTime(localMillis).format(formatters.monthYear)
 
     override fun formatShortWeekday(localMillis: Long): String =
-        localDateTime(localMillis).format(DateTimeFormatter.ofPattern("EEE", locale))
+        localDateTime(localMillis).format(formatters.shortWeekday)
 
     override fun formatWeekRange(startLocalMillis: Long, endLocalMillis: Long): String =
         "${formatShortDate(startLocalMillis)} – ${formatShortDate(endLocalMillis)}"
 
-    private fun formatDateWithoutYear(localMillis: Long, style: FormatStyle): String {
-        val pattern = localizedDatePattern(style)
-        return localDateTime(localMillis).format(
-            DateTimeFormatter.ofPattern(pattern.withoutYearOrEraCluster(), locale),
-        )
+    private class Formatters(val locale: Locale) {
+        private val medium by lazy { localizedDatePattern(FormatStyle.MEDIUM) }
+        val shortDate by lazy { DateTimeFormatter.ofPattern(medium.withoutYearOrEraCluster(), locale) }
+        val dateWithYear by lazy { DateTimeFormatter.ofPattern(medium, locale) }
+        val dateLabel by lazy {
+            DateTimeFormatter.ofPattern(localizedDatePattern(FormatStyle.FULL).withoutYearOrEraCluster(), locale)
+        }
+        val time by lazy { DateTimeFormatter.ofLocalizedTime(FormatStyle.SHORT).withLocale(locale) }
+        val monthYear by lazy { DateTimeFormatter.ofPattern("MMMM y", locale) }
+        val shortWeekday by lazy { DateTimeFormatter.ofPattern("EEE", locale) }
+
+        private fun localizedDatePattern(style: FormatStyle): String =
+            DateTimeFormatterBuilder.getLocalizedDateTimePattern(style, null, IsoChronology.INSTANCE, locale)
     }
-
-    private fun formatDate(localMillis: Long, style: FormatStyle): String =
-        localDateTime(localMillis).format(
-            DateTimeFormatter.ofPattern(localizedDatePattern(style), locale),
-        )
-
-    private fun localizedDatePattern(style: FormatStyle): String =
-        DateTimeFormatterBuilder.getLocalizedDateTimePattern(
-            style,
-            null,
-            IsoChronology.INSTANCE,
-            locale,
-        )
 
     private fun localDateTime(localMillis: Long) =
         Instant.ofEpochMilli(localMillis).atZone(ZoneOffset.UTC).toLocalDateTime()

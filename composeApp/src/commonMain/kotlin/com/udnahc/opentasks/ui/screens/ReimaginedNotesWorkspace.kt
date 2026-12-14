@@ -29,9 +29,11 @@ import com.udnahc.opentasks.data.model.TaskStatus
 import com.udnahc.opentasks.ui.util.PlatformBackHandler
 import com.udnahc.opentasks.ui.theme.OpenTasksTheme
 import com.udnahc.opentasks.ui.theme.WindowSizeCategory
+import com.udnahc.opentasks.viewmodel.NoteIntent
 import com.udnahc.opentasks.viewmodel.NoteListItem
 import com.udnahc.opentasks.viewmodel.NoteLoadState
 import com.udnahc.opentasks.viewmodel.NoteRead
+import com.udnahc.opentasks.viewmodel.forEditor
 import opentasks.composeapp.generated.resources.*
 import org.jetbrains.compose.resources.painterResource
 import org.jetbrains.compose.resources.stringResource
@@ -154,10 +156,17 @@ internal fun ReimaginedNotesWorkspace(
         return
     }
     var title by rememberSaveable(requestToken) { mutableStateOf(note?.title.orEmpty()) }
+    var emptyCaptureBaseline: String? = null
     val rich = rememberSaveable(requestToken, saver = RichTextState.Saver) {
         RichTextState().apply {
             val html = note?.content.orEmpty()
-            if (html.isNotBlank()) setHtml(html) else if (initialCapture.isNotBlank()) setText(initialCapture)
+            if (html.isNotBlank()) {
+                setHtml(html)
+            } else if (initialCapture.isNotBlank()) {
+                // Capture starts as an unsaved edit against the empty document.
+                emptyCaptureBaseline = toHtml()
+                setText(initialCapture)
+            }
         }
     }
     var organization by rememberSaveable(requestToken, stateSaver = NoteOrganizationSaver) { mutableStateOf(note?.organization() ?: NoteOrganization()) }
@@ -165,7 +174,7 @@ internal fun ReimaginedNotesWorkspace(
     var pendingOrganization by rememberSaveable(requestToken, stateSaver = NoteOrganizationSaver) { mutableStateOf(organization) }
     var baselineTitle by rememberSaveable(requestToken) { mutableStateOf(note?.title.orEmpty()) }
     var baselineHtml by rememberSaveable(requestToken) {
-        mutableStateOf(RichTextState().apply { note?.content?.takeIf { it.isNotBlank() }?.let { setHtml(it) } }.toHtml())
+        mutableStateOf(emptyCaptureBaseline ?: rich.toHtml())
     }
     var pendingTitle by rememberSaveable(requestToken) { mutableStateOf(title) }
     var pendingHtml by rememberSaveable(requestToken) { mutableStateOf(baselineHtml) }
@@ -281,7 +290,7 @@ private fun WorkspaceLibrary(
         else NoteRead(library.collectAsState().value, NoteLoadState.READY)
     Column(Modifier.width(d.libraryColumnWidth).fillMaxHeight().background(MaterialTheme.colorScheme.background).padding(d.paddingMedium)) {
         Text(stringResource(Res.string.notes), style = MaterialTheme.typography.titleLarge, modifier = Modifier.padding(d.paddingLarge))
-        NoteReadStatus(read.state) { model?.retryLibrary() }
+        NoteReadStatus(read.state) { model?.onIntent(NoteIntent.RetryLibrary) }
         if (read.state == NoteLoadState.READY && read.value.isNullOrEmpty()) {
             Text(stringResource(Res.string.empty_notes), modifier = Modifier.padding(d.paddingLarge))
         }
@@ -305,19 +314,13 @@ private fun LinkedTasksFooter(
     onLinkedTaskComplete: (Task) -> Unit,
     onSaveAndOpenTasks: () -> Unit,
 ) {
-    val read = model?.linkedTaskRead?.collectAsState()?.value
-    // Selection can trail the editor request by a frame. Never offer the previous note's tasks.
-    val current = read?.value?.takeIf { it.noteId == noteId }
-    val state = when {
-        model == null -> NoteLoadState.READY
-        read?.state == NoteLoadState.ERROR -> NoteLoadState.ERROR
-        read == null || current == null -> NoteLoadState.LOADING
-        else -> read.state
-    }
+    val read = model?.linkedTaskRead?.collectAsState()?.value?.forEditor(noteId)
+    val current = read?.value
+    val state = read?.state ?: NoteLoadState.READY
     val linkedTaskCount = if (model == null) linkedTasks.collectAsState().value.size else current?.tasks?.size
     val linkedPreview = if (model == null) linkedTaskPreview.collectAsState().value else current?.preview.orEmpty()
     HorizontalDivider()
-    NoteReadStatus(state) { model?.retryLinkedTasks() }
+    NoteReadStatus(state) { model?.onIntent(NoteIntent.RetryLinkedTasks) }
     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
         if (linkedTaskCount != null && (linkedTaskCount > 0 || state == NoteLoadState.READY)) {
             Text(stringResource(Res.string.note_linked_count, linkedTaskCount), style = MaterialTheme.typography.labelLarge, modifier = Modifier.weight(1f))

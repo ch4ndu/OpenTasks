@@ -56,17 +56,18 @@ class AppViewModelTest : MainDispatcherRule() {
         val viewModel = fixture.viewModel
         val payload = SharedTaskPayload(id = 7L, icsContent = validIcs())
 
-        assertTrue(viewModel.requestSharedIcsImport(payload))
-        assertFalse(viewModel.requestSharedIcsImport(payload))
-        assertTrue(viewModel.confirmSharedIcsImport(payload.id))
+        assertTrue(viewModel.onIntent(AppIntent.RequestSharedIcsImport(payload)))
+        assertFalse(viewModel.onIntent(AppIntent.RequestSharedIcsImport(payload)))
+        assertTrue(viewModel.onIntent(AppIntent.ConfirmSharedIcsImport(payload.id)))
 
-        val result = assertIs<SharedIcsImportResult.Success>(viewModel.sharedIcsImportResult.first { it != null })
+        val result = assertIs<SharedIcsImportResult.Success>(viewModel.sharedIcs.first { it.result != null }.result)
         assertEquals(7L, result.payloadId)
         assertEquals(1, result.importedCount)
         assertEquals(1, taskRepository.inserted.size)
-        assertTrue(viewModel.consumeSharedIcsImportResult(result))
-        assertFalse(viewModel.consumeSharedIcsImportResult(result))
-        assertNull(viewModel.sharedIcsImportResult.value)
+        assertFalse(viewModel.onIntent(AppIntent.ConsumeSharedIcsImportResult(result.copy())))
+        assertTrue(viewModel.onIntent(AppIntent.ConsumeSharedIcsImportResult(result)))
+        assertFalse(viewModel.onIntent(AppIntent.ConsumeSharedIcsImportResult(result)))
+        assertNull(viewModel.sharedIcs.value.result)
     }
 
     @Test
@@ -74,14 +75,14 @@ class AppViewModelTest : MainDispatcherRule() {
         val viewModel = fixture(FakeTaskRepository()).viewModel
         val payload = SharedTaskPayload(id = 8L, icsContent = "not an ics document")
 
-        viewModel.requestSharedIcsImport(payload)
-        assertTrue(viewModel.confirmSharedIcsImport(payload.id))
+        viewModel.onIntent(AppIntent.RequestSharedIcsImport(payload))
+        assertTrue(viewModel.onIntent(AppIntent.ConfirmSharedIcsImport(payload.id)))
         advanceUntilIdle()
 
-        val result = assertIs<SharedIcsImportResult.Failed>(viewModel.sharedIcsImportResult.value)
+        val result = assertIs<SharedIcsImportResult.Failed>(viewModel.sharedIcs.value.result)
         assertEquals(payload.id, result.payloadId)
-        assertTrue(viewModel.consumeSharedIcsImportResult(result))
-        assertNull(viewModel.sharedIcsImportResult.value)
+        assertTrue(viewModel.onIntent(AppIntent.ConsumeSharedIcsImportResult(result)))
+        assertNull(viewModel.sharedIcs.value.result)
     }
 
     @Test
@@ -104,10 +105,10 @@ class AppViewModelTest : MainDispatcherRule() {
             ioDispatcher = dispatcher,
         )
 
-        viewModel.requestSharedIcsImport(SharedTaskPayload(id = 9L, icsContent = validIcs()))
-        assertTrue(viewModel.confirmSharedIcsImport(9L))
+        viewModel.onIntent(AppIntent.RequestSharedIcsImport(SharedTaskPayload(id = 9L, icsContent = validIcs())))
+        assertTrue(viewModel.onIntent(AppIntent.ConfirmSharedIcsImport(9L)))
 
-        val result = assertIs<SharedIcsImportResult.Failed>(viewModel.sharedIcsImportResult.value)
+        val result = assertIs<SharedIcsImportResult.Failed>(viewModel.sharedIcs.value.result)
         assertEquals(9L, result.payloadId)
     }
 
@@ -116,21 +117,21 @@ class AppViewModelTest : MainDispatcherRule() {
         val taskRepository = FakeTaskRepository()
         val viewModel = fixture(taskRepository).viewModel
 
-        viewModel.requestSharedIcsImport(SharedTaskPayload(id = 10L, icsContent = validIcs("first")))
-        assertTrue(viewModel.confirmSharedIcsImport(10L))
-        viewModel.requestSharedIcsImport(SharedTaskPayload(id = 11L, icsContent = validIcs("second")))
-        assertTrue(viewModel.confirmSharedIcsImport(11L))
+        viewModel.onIntent(AppIntent.RequestSharedIcsImport(SharedTaskPayload(id = 10L, icsContent = validIcs("first"))))
+        assertTrue(viewModel.onIntent(AppIntent.ConfirmSharedIcsImport(10L)))
+        viewModel.onIntent(AppIntent.RequestSharedIcsImport(SharedTaskPayload(id = 11L, icsContent = validIcs("second"))))
+        assertTrue(viewModel.onIntent(AppIntent.ConfirmSharedIcsImport(11L)))
 
-        val first = assertIs<SharedIcsImportResult.Success>(viewModel.sharedIcsImportResult.first { it != null })
+        val first = assertIs<SharedIcsImportResult.Success>(viewModel.sharedIcs.first { it.result != null }.result)
         assertEquals(10L, first.payloadId)
         assertEquals(1, taskRepository.inserted.size)
-        assertTrue(viewModel.consumeSharedIcsImportResult(first))
+        assertTrue(viewModel.onIntent(AppIntent.ConsumeSharedIcsImportResult(first)))
 
-        val second = assertIs<SharedIcsImportResult.Success>(viewModel.sharedIcsImportResult.first { it != null })
+        val second = assertIs<SharedIcsImportResult.Success>(viewModel.sharedIcs.first { it.result != null }.result)
         assertEquals(11L, second.payloadId)
         assertEquals(2, taskRepository.inserted.size)
-        assertTrue(viewModel.consumeSharedIcsImportResult(second))
-        assertNull(viewModel.sharedIcsImportResult.value)
+        assertTrue(viewModel.onIntent(AppIntent.ConsumeSharedIcsImportResult(second)))
+        assertNull(viewModel.sharedIcs.value.result)
     }
 
     @Test
@@ -140,18 +141,18 @@ class AppViewModelTest : MainDispatcherRule() {
         val viewModel = fixture(taskRepository).viewModel
         try {
             val claimed = claimIcsForReview(payloadId, "review-result")
-            assertTrue(viewModel.requestSharedIcsImport(claimed))
-            assertTrue(viewModel.isSharedIcsIntakeBusy.value)
+            assertTrue(viewModel.onIntent(AppIntent.RequestSharedIcsImport(claimed)))
+            assertTrue(viewModel.sharedIcs.value.isBusy)
             assertEquals(payloadId, sharedTaskIntakeStatus.value.activeReviewId)
 
-            assertTrue(viewModel.confirmSharedIcsImport(payloadId))
+            assertTrue(viewModel.onIntent(AppIntent.ConfirmSharedIcsImport(payloadId)))
             // Resource loading can suspend outside the virtual test dispatcher.
-            val result = assertIs<SharedIcsImportResult.Success>(viewModel.sharedIcsImportResult.first { it != null })
-            assertTrue(viewModel.isSharedIcsIntakeBusy.value)
+            val result = assertIs<SharedIcsImportResult.Success>(viewModel.sharedIcs.first { it.result != null }.result)
+            assertTrue(viewModel.sharedIcs.value.isBusy)
             assertEquals(payloadId, sharedTaskIntakeStatus.value.activeReviewId)
 
-            assertTrue(viewModel.consumeSharedIcsImportResult(result))
-            assertFalse(viewModel.isSharedIcsIntakeBusy.value)
+            assertTrue(viewModel.onIntent(AppIntent.ConsumeSharedIcsImportResult(result)))
+            assertFalse(viewModel.sharedIcs.value.isBusy)
             assertNull(sharedTaskIntakeStatus.value.activeReviewId)
         } finally {
             completeSharedTaskReview(payloadId)
@@ -165,11 +166,11 @@ class AppViewModelTest : MainDispatcherRule() {
         val payloadId = 90_202L
         val viewModel = fixture(FakeTaskRepository()).viewModel
         try {
-            assertTrue(viewModel.requestSharedIcsImport(claimIcsForReview(payloadId, "dismiss")))
-            assertEquals(payloadId, viewModel.sharedIcsImportConfirmation.value)
+            assertTrue(viewModel.onIntent(AppIntent.RequestSharedIcsImport(claimIcsForReview(payloadId, "dismiss"))))
+            assertEquals(payloadId, viewModel.sharedIcs.value.confirmationId)
 
-            assertTrue(viewModel.dismissSharedIcsImport(payloadId))
-            assertFalse(viewModel.isSharedIcsIntakeBusy.value)
+            assertTrue(viewModel.onIntent(AppIntent.DismissSharedIcsImport(payloadId)))
+            assertFalse(viewModel.sharedIcs.value.isBusy)
             assertNull(sharedTaskIntakeStatus.value.activeReviewId)
         } finally {
             completeSharedTaskReview(payloadId)
@@ -184,12 +185,12 @@ class AppViewModelTest : MainDispatcherRule() {
         val viewModel = fixture(FakeTaskRepository()).viewModel
         var store: ViewModelStore? = null
         try {
-            assertTrue(viewModel.requestSharedIcsImport(claimIcsForReview(payloadId, "clear-review")))
+            assertTrue(viewModel.onIntent(AppIntent.RequestSharedIcsImport(claimIcsForReview(payloadId, "clear-review"))))
             store = ViewModelStore().also { it.put("shared-review", viewModel) }
 
             store.clear()
 
-            assertFalse(viewModel.isSharedIcsIntakeBusy.value)
+            assertFalse(viewModel.sharedIcs.value.isBusy)
             assertNull(sharedTaskIntakeStatus.value.activeReviewId)
         } finally {
             store?.clear()
@@ -207,12 +208,12 @@ class AppViewModelTest : MainDispatcherRule() {
         }
         val viewModel = fixture(taskRepository).viewModel
         try {
-            assertTrue(viewModel.requestSharedIcsImport(claimIcsForReview(payloadId, "cancel-review")))
-            assertTrue(viewModel.confirmSharedIcsImport(payloadId))
-            viewModel.isSharedIcsIntakeBusy.first { !it }
+            assertTrue(viewModel.onIntent(AppIntent.RequestSharedIcsImport(claimIcsForReview(payloadId, "cancel-review"))))
+            assertTrue(viewModel.onIntent(AppIntent.ConfirmSharedIcsImport(payloadId)))
+            viewModel.sharedIcs.first { !it.isBusy }
 
-            assertNull(viewModel.sharedIcsImportResult.value)
-            assertFalse(viewModel.isSharedIcsIntakeBusy.value)
+            assertNull(viewModel.sharedIcs.value.result)
+            assertFalse(viewModel.sharedIcs.value.isBusy)
             assertNull(sharedTaskIntakeStatus.value.activeReviewId)
         } finally {
             completeSharedTaskReview(payloadId)
@@ -227,15 +228,15 @@ class AppViewModelTest : MainDispatcherRule() {
         val fixture = fixture(taskRepository)
         taskRepository.insertError = CancellationException("cancel this import")
 
-        fixture.viewModel.requestSharedIcsImport(SharedTaskPayload(id = 12L, icsContent = validIcs("cancelled")))
-        assertTrue(fixture.viewModel.confirmSharedIcsImport(12L))
-        fixture.viewModel.isSharedIcsIntakeBusy.first { !it }
-        assertNull(fixture.viewModel.sharedIcsImportResult.value)
+        fixture.viewModel.onIntent(AppIntent.RequestSharedIcsImport(SharedTaskPayload(id = 12L, icsContent = validIcs("cancelled"))))
+        assertTrue(fixture.viewModel.onIntent(AppIntent.ConfirmSharedIcsImport(12L)))
+        fixture.viewModel.sharedIcs.first { !it.isBusy }
+        assertNull(fixture.viewModel.sharedIcs.value.result)
 
         taskRepository.insertError = null
-        fixture.viewModel.requestSharedIcsImport(SharedTaskPayload(id = 13L, icsContent = validIcs("retry")))
-        assertTrue(fixture.viewModel.confirmSharedIcsImport(13L))
-        val result = assertIs<SharedIcsImportResult.Success>(fixture.viewModel.sharedIcsImportResult.first { it != null })
+        fixture.viewModel.onIntent(AppIntent.RequestSharedIcsImport(SharedTaskPayload(id = 13L, icsContent = validIcs("retry"))))
+        assertTrue(fixture.viewModel.onIntent(AppIntent.ConfirmSharedIcsImport(13L)))
+        val result = assertIs<SharedIcsImportResult.Success>(fixture.viewModel.sharedIcs.first { it.result != null }.result)
         assertEquals(13L, result.payloadId)
     }
 
@@ -260,8 +261,8 @@ class AppViewModelTest : MainDispatcherRule() {
 
             val taskRepository = FakeTaskRepository()
             val fixture = fixture(taskRepository, mutationGate = gate)
-            fixture.viewModel.requestSharedIcsImport(claimed)
-            assertTrue(fixture.viewModel.confirmSharedIcsImport(claimed.id))
+            fixture.viewModel.onIntent(AppIntent.RequestSharedIcsImport(claimed))
+            assertTrue(fixture.viewModel.onIntent(AppIntent.ConfirmSharedIcsImport(claimed.id)))
             runCurrent()
 
             store = ViewModelStore().also { it.put("shared-ics-in-flight", fixture.viewModel) }
@@ -271,7 +272,7 @@ class AppViewModelTest : MainDispatcherRule() {
             advanceUntilIdle()
 
             assertTrue(taskRepository.inserted.isEmpty())
-            assertNull(fixture.viewModel.sharedIcsImportResult.value)
+            assertNull(fixture.viewModel.sharedIcs.value.result)
             assertNull(com.udnahc.opentasks.sharedTaskPayload.value)
             assertNull(claimSharedIcsPayload(payloadId))
 
@@ -300,14 +301,14 @@ class AppViewModelTest : MainDispatcherRule() {
 
             val taskRepository = FakeTaskRepository()
             val fixture = fixture(taskRepository)
-            fixture.viewModel.requestSharedIcsImport(claimed)
-            assertTrue(fixture.viewModel.confirmSharedIcsImport(claimed.id))
-            assertIs<SharedIcsImportResult.Success>(fixture.viewModel.sharedIcsImportResult.first { it != null })
+            fixture.viewModel.onIntent(AppIntent.RequestSharedIcsImport(claimed))
+            assertTrue(fixture.viewModel.onIntent(AppIntent.ConfirmSharedIcsImport(claimed.id)))
+            assertIs<SharedIcsImportResult.Success>(fixture.viewModel.sharedIcs.first { it.result != null }.result)
 
             store = ViewModelStore().also { it.put("shared-ics-pending-result", fixture.viewModel) }
             store.clear()
 
-            assertNull(fixture.viewModel.sharedIcsImportResult.value)
+            assertNull(fixture.viewModel.sharedIcs.value.result)
             assertNull(com.udnahc.opentasks.sharedTaskPayload.value)
             assertNull(claimSharedIcsPayload(payloadId))
 

@@ -10,6 +10,7 @@ import androidx.room.Transaction
 import com.udnahc.opentasks.data.model.Attachment
 import com.udnahc.opentasks.data.model.AttachmentFileCleanup
 import com.udnahc.opentasks.data.model.AttachmentSyncState
+import com.udnahc.opentasks.data.model.TaskImageSummaryRow
 import com.udnahc.opentasks.data.sync.RemoteMergeResult
 import kotlinx.coroutines.flow.Flow
 
@@ -218,6 +219,15 @@ interface AttachmentDao {
         """
     )
     fun observeActiveTaskImagesOrdered(): Flow<List<Attachment>>
+
+    @Query(
+        """
+        SELECT ownerId, thumbnailPath, syncState FROM attachments
+        WHERE ownerType = 'task' AND kind = 'image' AND isDeleted = 0
+        ORDER BY ownerId ASC, sortOrder ASC, createdAt ASC
+        """
+    )
+    fun observeTaskImageSummaryRows(): Flow<List<TaskImageSummaryRow>>
 
     @Query("SELECT COALESCE(MAX(sortOrder), -1) FROM attachments WHERE ownerType = :ownerType AND ownerId = :ownerId AND kind = :kind")
     suspend fun maxSortOrder(ownerType: String, ownerId: String, kind: String): Int

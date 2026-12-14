@@ -2,7 +2,7 @@ package com.udnahc.opentasks.ui.screens
 
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
-import androidx.compose.runtime.getValue
+import com.udnahc.opentasks.viewmodel.ImportIcsIntent
 import com.udnahc.opentasks.viewmodel.ImportIcsUiState
 import com.udnahc.opentasks.viewmodel.ImportIcsViewModel
 import opentasks.composeapp.generated.resources.Res
@@ -17,13 +17,15 @@ fun ImportIcsDialog(
     onPickFile: () -> Unit,
     onDismiss: () -> Unit,
 ) {
-    val uiState by viewModel.uiState.collectAsState()
+    val uiState = viewModel.uiState.collectAsState().value
     ImportIcsDialogContent(
         uiState = uiState,
         onPickFile = onPickFile,
         onDismiss = {
-            viewModel.resetState()
-            onDismiss()
+            if (!uiState.isLoading && viewModel.uiState.value === uiState) {
+                viewModel.onIntent(ImportIcsIntent.Dismiss(uiState))
+                onDismiss()
+            }
         },
     )
 }

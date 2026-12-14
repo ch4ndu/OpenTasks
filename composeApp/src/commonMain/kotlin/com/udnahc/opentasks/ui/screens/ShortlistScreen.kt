@@ -51,6 +51,7 @@ import com.udnahc.opentasks.ui.theme.priorityColor
 import com.udnahc.opentasks.viewmodel.EditorLoadState
 import com.udnahc.opentasks.viewmodel.ShortlistRow
 import com.udnahc.opentasks.viewmodel.ShortlistUiState
+import com.udnahc.opentasks.viewmodel.ShortlistIntent
 import com.udnahc.opentasks.viewmodel.ShortlistViewModel
 import opentasks.composeapp.generated.resources.bulk_tasks
 import opentasks.composeapp.generated.resources.Res
@@ -99,9 +100,9 @@ fun ShortlistScreen(
         onChooseTasksClick = { showChooser = true },
         onViewTodayClick = onViewTodayClick,
         onTaskClick = onTaskClick,
-        onToggleComplete = { viewModel.toggleComplete(it) },
-        onRemove = { viewModel.setShortlisted(it.id, false) },
-        onRetry = viewModel::retryLoad,
+        onToggleComplete = { viewModel.onIntent(ShortlistIntent.ToggleComplete(it)) },
+        onRemove = { viewModel.onIntent(ShortlistIntent.SetShortlisted(it.id, false)) },
+        onRetry = { viewModel.onIntent(ShortlistIntent.Retry) },
         isRefreshing = isRefreshing,
         syncEnabled = syncEnabled,
         onRefresh = onRefresh,
@@ -111,22 +112,18 @@ fun ShortlistScreen(
         ChooseShortlistTasksBottomSheet(
             viewModel = viewModel,
             pendingTaskIds = pendingTaskIds,
-            onAdd = { viewModel.setShortlisted(it.id, true) },
+            onAdd = { viewModel.onIntent(ShortlistIntent.SetShortlisted(it.id, true)) },
             onDismiss = { showChooser = false },
         )
     }
 
-    if (showSeriesChoice) {
-        CompleteSeriesDialog(
-            onCompleteOccurrence = { viewModel.completeOccurrence() },
-            onCompleteSeries = { viewModel.completeSeries() },
-            onDismiss = { viewModel.dismissSeriesChoice() },
-        )
+    taskPendingSeriesChoice?.takeIf { showSeriesChoice }?.let { choice ->
+        TaskSeriesDialog(choice) { viewModel.onIntent(ShortlistIntent.ResolveSeries(it)) }
     }
 
     TaskMutationFailureEffect(
         eventFlow = viewModel.taskMutationFailureEvent,
-        consume = viewModel::consumeTaskMutationFailureEvent,
+        consume = { viewModel.onIntent(ShortlistIntent.ConsumeFailure(it)) },
         onFailure = onTaskMutationFailure,
     )
 }

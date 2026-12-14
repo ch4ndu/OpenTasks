@@ -74,6 +74,7 @@ internal data class ConflictReviewState(
     val open: Boolean = false,
     val editorTaskId: String? = null,
     val selected: ReviewItem? = null,
+    val selectionRevision: Long = 0,
     val visibleFields: List<ReviewField> = emptyList(),
     val confirmingDiscard: Boolean = false,
     val busy: Boolean = false,
@@ -95,6 +96,7 @@ internal class ConflictReviewViewModel(
     private val recover: RecoverTaskAction,
     private val daySignal: LocalDaySignal,
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
+    private val projectionDispatcher: CoroutineDispatcher = Dispatchers.Default,
 ) : ViewModel() {
     private val mutableState = MutableStateFlow(ConflictReviewState())
     val state = mutableState.asStateFlow()
@@ -102,7 +104,31 @@ internal class ConflictReviewViewModel(
         get() = mutableState.value
         set(value) { mutableState.value = value }
     private val retries = MutableStateFlow(0)
-    private var names = ReviewNames()
+
+    fun onIntent(intent: ConflictReviewIntent.Action) {
+        when (intent) {
+            ConflictReviewIntent.Retry -> retry()
+            ConflictReviewIntent.DismissBanner -> current = current.copy(bannerDismissed = true)
+            ConflictReviewIntent.Open -> open()
+            is ConflictReviewIntent.OpenTask -> openTask(intent.taskId)
+            is ConflictReviewIntent.Select -> current = current.select(intent.item)
+            ConflictReviewIntent.Close -> current = current.leaveSelection(close = true)
+            ConflictReviewIntent.Back -> current = current.leaveSelection(close = false)
+            is ConflictReviewIntent.Later -> current = current.defer(intent.item, intent.field)
+            is ConflictReviewIntent.Choose -> choose(intent.item, intent.field, intent.choice)
+            is ConflictReviewIntent.ConfirmDiscard -> confirmDiscard(intent.item, intent.show)
+            is ConflictReviewIntent.Discard -> discard(intent.item)
+            is ConflictReviewIntent.SaveAsNew -> saveAsNew(intent.item)
+            is ConflictReviewIntent.CancelRecovery -> cancelRecovery(intent.request)
+            is ConflictReviewIntent.SaveRecovery -> saveRecovery(intent.request, intent.form)
+        }
+    }
+
+    fun onIntent(intent: ConflictReviewIntent.ConsumeSavedTask): Boolean {
+        if (current.savedTaskId != intent.id) return false
+        current = current.copy(savedTaskId = null, reminderWarning = false)
+        return true
+    }
 
     // Collected by the single sheet host for the lifetime of this active cache.
     suspend fun observe() = coroutineScope {
@@ -117,22 +143,25 @@ internal class ConflictReviewViewModel(
                 }
             }
         }
-        state.map { it.selected?.conflict }.distinctUntilChanged().collectLatest { conflict ->
+        state.map { it.selectionRevision to it.selected?.conflict }.distinctUntilChanged().collectLatest { (revision, conflict) ->
             if (conflict == null) return@collectLatest
+            // A reopened comparison can refer to the same conflict after deferring some fields.
+            if (current.visibleFields.isEmpty()) {
+                val projected = withContext(projectionDispatcher) { fields(conflict) }
+                if (current.selectionRevision != revision || current.selected?.conflict != conflict) return@collectLatest
+                current = current.copy(visibleFields = projected)
+            }
             coroutineScope {
                 if (conflict.deleted || ConflictField.SCHEDULE in conflict.fields) {
                     launch {
                         daySignal.formattingContexts { formatter.formattingContextKey }.collect {
-                            if (current.selected?.conflict == conflict) reproject(conflict, setOf(ConflictField.SCHEDULE))
+                            reproject(revision, conflict, setOf(ConflictField.SCHEDULE))
                         }
                     }
                 }
                 try {
                     observeConflicts.names(conflict).flowOn(ioDispatcher).collect { updated ->
-                        if (current.selected?.conflict == conflict) {
-                            names = updated
-                            reproject(conflict, setOf(ConflictField.CATEGORY, ConflictField.SOURCE))
-                        }
+                        reproject(revision, conflict, setOf(ConflictField.CATEGORY, ConflictField.SOURCE), updated)
                     }
                 } catch (cancelled: CancellationException) {
                     throw cancelled
@@ -143,12 +172,20 @@ internal class ConflictReviewViewModel(
         }
     }
 
-    fun retry() { retries.value++ }
+    private fun retry() { retries.value++ }
 
-    private fun reproject(conflict: TaskConflict, changed: Set<ConflictField>) {
-        current = current.copy(visibleFields = current.visibleFields.map {
-            if (it.field in changed) project(conflict, it.field) else it
-        })
+    private suspend fun reproject(
+        revision: Long,
+        conflict: TaskConflict,
+        changed: Set<ConflictField>,
+        names: ReviewNames = ReviewNames(),
+    ) {
+        val fields = current.visibleFields
+        val updated = withContext(projectionDispatcher) {
+            fields.filter { it.field in changed }.associate { it.field to project(conflict, it.field, names) }
+        }
+        if (current.selectionRevision != revision || current.selected?.conflict != conflict) return
+        current = current.copy(visibleFields = current.visibleFields.map { updated[it.field] ?: it })
     }
 
     private fun replaceReviews(rows: List<TaskReview>) {
@@ -160,18 +197,14 @@ internal class ConflictReviewViewModel(
         // A save may request review before Room emits the disputed row. Never substitute another task.
         val keepOpen = if (target != null) old == null || selected != null else current.open && items.isNotEmpty()
         val changed = old?.conflict != selected?.conflict
-        if (changed) names = ReviewNames()
         current = current.copy(
             items = items,
             readFailed = false,
             open = keepOpen,
             editorTaskId = target.takeIf { keepOpen },
             selected = selected,
-            visibleFields = when {
-                selected == null -> emptyList()
-                !changed -> current.visibleFields
-                else -> fields(selected.conflict)
-            },
+            selectionRevision = if (changed) current.selectionRevision + 1 else current.selectionRevision,
+            visibleFields = if (changed) emptyList() else current.visibleFields,
             confirmingDiscard = current.confirmingDiscard && selected === old,
             actionFailed = current.actionFailed && (current.recovery != null || selected === old),
             oversizedField = current.oversizedField.takeIf { selected === old },
@@ -179,29 +212,21 @@ internal class ConflictReviewViewModel(
         )
     }
 
-    fun dismissBanner() { current = current.copy(bannerDismissed = true) }
-
-    fun open() {
+    private fun open() {
         if (current.modalBusy || current.items.isEmpty()) return
-        current = current.copy(open = true)
-        current.items.singleOrNull()?.let(::select)
+        val opened = current.copy(open = true)
+        current = opened.items.singleOrNull()?.let { opened.select(it) } ?: opened
     }
 
     private fun List<ReviewItem>.comparisonFor(taskId: String) = asSequence()
         .filter { it.conflict.mine.id == taskId && !it.conflict.deleted }
         .maxByOrNull { it.conflict.generation }
 
-    fun openTask(taskId: String) {
+    private fun openTask(taskId: String) {
         if (current.modalBusy) return
-        current = current.copy(open = true, editorTaskId = taskId)
-        current.items.comparisonFor(taskId)?.let(::select)
+        val opened = current.copy(open = true, editorTaskId = taskId)
+        current = opened.items.comparisonFor(taskId)?.let { opened.select(it) } ?: opened
         if (current.readFailed) retry()
-    }
-
-    fun select(item: ReviewItem) {
-        if (!current.open || current.busy || current.selected != null || current.items.none { it === item }) return
-        names = ReviewNames()
-        current = current.copy(selected = item, visibleFields = fields(item.conflict), actionFailed = false)
     }
 
     private fun fields(conflict: TaskConflict) = ConflictField.entries.mapNotNull { field ->
@@ -209,26 +234,7 @@ internal class ConflictReviewViewModel(
         project(conflict, field).takeUnless { conflict.deleted && it.mine.isEmpty() }
     }
 
-    fun close() {
-        if (current.busy) return
-        current = current.copy(open = false, editorTaskId = null, selected = null, visibleFields = emptyList(),
-            confirmingDiscard = false, actionFailed = false, oversizedField = null)
-    }
-
-    fun back() {
-        if (current.busy) return
-        if (current.editorTaskId != null || current.items.size == 1) close()
-        else current = current.copy(selected = null, visibleFields = emptyList(), confirmingDiscard = false,
-            actionFailed = false, oversizedField = null)
-    }
-
-    fun later(item: ReviewItem, field: ReviewField) {
-        if (current.busy || current.selected !== item) return
-        val remaining = current.visibleFields.filterNot { it === field }
-        if (remaining.isEmpty()) back() else current = current.copy(visibleFields = remaining)
-    }
-
-    fun choose(item: ReviewItem, field: ReviewField, choice: ConflictChoice) {
+    private fun choose(item: ReviewItem, field: ReviewField, choice: ConflictChoice) {
         if (current.selected !== item || item.conflict.deleted || item.awaiting != null || field.field in item.pending ||
             current.visibleFields.none { it === field } || current.readFailed
         ) return
@@ -247,18 +253,18 @@ internal class ConflictReviewViewModel(
         }
     }
 
-    fun confirmDiscard(item: ReviewItem, show: Boolean) {
+    private fun confirmDiscard(item: ReviewItem, show: Boolean) {
         if (!current.busy && current.selected === item && item.conflict.deleted) {
             current = current.copy(confirmingDiscard = show)
         }
     }
 
-    fun discard(item: ReviewItem) {
+    private fun discard(item: ReviewItem) {
         if (current.selected !== item || !current.confirmingDiscard || current.readFailed) return
         mutate { withContext(ioDispatcher) { resolve.discard(item.review) } }
     }
 
-    fun saveAsNew(item: ReviewItem) {
+    private fun saveAsNew(item: ReviewItem) {
         if (current.selected !== item || !item.conflict.deleted || current.confirmingDiscard || current.readFailed) return
         mutate {
             val copy = withContext(ioDispatcher) { recover.prepare(item.review) } ?: return@mutate false
@@ -269,13 +275,13 @@ internal class ConflictReviewViewModel(
         }
     }
 
-    fun cancelRecovery(request: TaskRecovery) {
+    private fun cancelRecovery(request: TaskRecovery) {
         if (!current.busy && current.recovery === request) {
             current = current.copy(recovery = null, actionFailed = false, bannerDismissed = false)
         }
     }
 
-    fun saveRecovery(request: TaskRecovery, form: TaskFormData) {
+    private fun saveRecovery(request: TaskRecovery, form: TaskFormData) {
         if (current.recovery !== request || request.review.owner != owner) return
         mutate {
             val saved = withContext(ioDispatcher) { recover(request.review, request.copy, form) }
@@ -285,12 +291,6 @@ internal class ConflictReviewViewModel(
             )
             true
         }
-    }
-
-    fun consumeSavedTask(id: String): Boolean {
-        if (current.savedTaskId != id) return false
-        current = current.copy(savedTaskId = null, reminderWarning = false)
-        return true
     }
 
     private fun mutate(choiceField: ConflictField? = null, block: suspend () -> Boolean) {
@@ -314,14 +314,19 @@ internal class ConflictReviewViewModel(
         }
     }
 
-    private fun project(conflict: TaskConflict, field: ConflictField) = ReviewField(
+    private fun project(conflict: TaskConflict, field: ConflictField, names: ReviewNames = ReviewNames()) = ReviewField(
         field = field,
-        original = if (conflict.deleted) emptyList() else values(conflict.original, field),
-        synced = if (conflict.deleted) emptyList() else values(conflict.synced, field),
-        mine = values(conflict.mine, field, conflict.pendingOccurrence.takeUnless { conflict.deleted }),
+        original = if (conflict.deleted) emptyList() else values(conflict.original, field, names),
+        synced = if (conflict.deleted) emptyList() else values(conflict.synced, field, names),
+        mine = values(conflict.mine, field, names, conflict.pendingOccurrence.takeUnless { conflict.deleted }),
     )
 
-    private fun values(task: Task, field: ConflictField, pendingOccurrence: Long? = null): List<ReviewValue> = with(task) {
+    private fun values(
+        task: Task,
+        field: ConflictField,
+        names: ReviewNames,
+        pendingOccurrence: Long? = null,
+    ): List<ReviewValue> = with(task) {
         fun text(value: String) = if (value.isBlank()) emptyList() else listOf(ReviewValue(value))
         fun label(value: StringResource) = listOf(ReviewValue(resource = value))
         fun flag(value: Boolean) = label(if (value) Res.string.conflict_yes else Res.string.conflict_no)

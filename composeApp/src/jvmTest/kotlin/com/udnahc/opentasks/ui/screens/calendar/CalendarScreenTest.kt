@@ -1,5 +1,12 @@
 package com.udnahc.opentasks.ui.screens.calendar
 
+import com.udnahc.opentasks.viewmodel.CalendarNavigationDate
+import com.udnahc.opentasks.viewmodel.CalendarPagerAnchor
+import com.udnahc.opentasks.viewmodel.DAY_PAGER_CENTRE
+import com.udnahc.opentasks.viewmodel.WEEK_PAGER_CENTRE
+import com.udnahc.opentasks.viewmodel.MONTH_PAGER_CENTRE
+import com.udnahc.opentasks.viewmodel.YEAR_PAGER_CENTRE
+import androidx.compose.animation.core.Animatable
 import androidx.compose.foundation.pager.PagerState
 import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.ui.ImageComposeScene
@@ -16,6 +23,8 @@ import com.udnahc.opentasks.testutil.testTask
 import com.udnahc.opentasks.ui.theme.OpenTasksTheme
 import kotlin.test.assertTrue
 import com.udnahc.opentasks.WidgetCalendarDate
+import com.udnahc.opentasks.WidgetNavigationAction
+import com.udnahc.opentasks.WidgetNavigationEvent
 import com.udnahc.opentasks.data.extensions.MILLIS_PER_DAY
 import com.udnahc.opentasks.data.extensions.dayKey
 import com.udnahc.opentasks.data.extensions.extractDay
@@ -23,12 +32,72 @@ import com.udnahc.opentasks.data.extensions.extractMonth
 import com.udnahc.opentasks.data.extensions.extractYear
 import com.udnahc.opentasks.data.extensions.startOfDayLocalMillis
 import com.udnahc.opentasks.data.extensions.startOfWeekLocalMillis
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.test.runCurrent
+import kotlinx.coroutines.test.runTest
 import kotlinx.datetime.LocalDate
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertNotNull
 
 class CalendarScreenTest {
+    @Test
+    fun classicMonthMeasuresBothGridAndEventsAtIntermediateCollapse() {
+        val selected = CalendarDay(year = 2026, month = 5, day = 4, isCurrentMonth = true)
+        val row = CalendarTaskRowProjection(
+            task = testTask(deadline = selected.localMillis), isAllDay = true, startMinutes = 0,
+            timelineTimeText = null, cardDateText = "", cardTimeText = "",
+        )
+        val projection = CalendarDayProjection(rows = listOf(row), allDayRows = listOf(row))
+        val progress = Animatable(0.5f)
+        ImageComposeScene(width = 360, height = 580) {
+            OpenTasksTheme(uiExperience = UiExperience.CLASSIC) {
+                MonthViewContent(
+                    selectedDayProjection = projection, todayYear = 2026, todayMonth = 5, todayDay = 4,
+                    selectedDay = selected, collapseProgress = progress,
+                    pagerState = rememberPagerState(initialPage = 1) { 3 }, centreIndex = 1,
+                    calendarDaysByDay = mapOf(selected.dayKey to projection), categoryNames = emptyMap(),
+                    topBarHeight = 40.dp, navBarHeight = 40.dp, onDayClick = {}, onTaskClick = {}, onToggleComplete = {},
+                )
+            }
+        }.use { scene ->
+            scene.render().close()
+            assertTrue(scene.semanticsOwners.flatMap { it.rootSemanticsNode.descendants() }.any {
+                it.config.contains(SemanticsProperties.VerticalScrollAxisRange) && it.boundsInRoot.height > 0f
+            })
+        }
+    }
+
+    @Test
+    fun constrainedYearGridScrollsAndRemeasuresAfterPagingInBothExperiences() {
+        for (experience in UiExperience.entries) {
+            lateinit var pager: PagerState
+            ImageComposeScene(width = 360, height = 260) {
+                OpenTasksTheme(uiExperience = experience) {
+                    pager = rememberPagerState(initialPage = 1) { 3 }
+                    YearViewContent(
+                        pagerState = pager, centreIndex = 1, todayYear = 2026, todayMonth = 5, todayDay = 4,
+                        taskDayKeys = setOf(dayKey(startOfDayLocalMillis(2026, 5, 4))),
+                        topBarHeight = 32.dp, navBarHeight = 32.dp, onMonthClick = { _, _ -> },
+                    )
+                }
+            }.use { scene ->
+                scene.render(0L).close()
+                assertTrue(scene.semanticsOwners.flatMap { it.rootSemanticsNode.descendants() }.any {
+                    it.config.contains(SemanticsProperties.VerticalScrollAxisRange) &&
+                        it.config[SemanticsProperties.VerticalScrollAxisRange].maxValue() > 0f
+                })
+                pager.requestScrollToPage(2)
+                scene.render(16_000_000L).close()
+                assertEquals(2, pager.currentPage)
+            }
+        }
+    }
+
     @Test
     fun dayTimelineAndHourLabelsRetainScrollAcrossAnEmptyPage() {
         val today = startOfDayLocalMillis(2026, 3, 16)
@@ -214,6 +283,119 @@ class CalendarScreenTest {
                     dayDate = dates.getValue(CalendarViewType.DAY),
                 ),
             )
+        }
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test
+    fun widgetRetryWaitsForSuccessfulSaveAndConfirmedMonthPageAndDate() = runTest {
+        val event = WidgetNavigationEvent(
+            1L, WidgetNavigationAction.VIEW_CALENDAR, calendarDate = WidgetCalendarDate(2028, 2, 29),
+        )
+        val date = LocalDate(2028, 2, 29)
+        val page = MONTH_PAGER_CENTRE + 1
+        val status = MutableStateFlow(CalendarWidgetStatus(event.id, false, null, null))
+        val shown = mutableListOf<Pair<Int, LocalDate>>()
+        val consumed = mutableListOf<Long>()
+        var failures = 0
+        fun deliver(save: CompletableDeferred<Boolean>) = launch {
+            deliverCalendarWidget(
+                event, CalendarPagerAnchor(2028, 1, 1), status,
+                saveMonth = { save },
+                showDate = { target, day -> shown.add(target to day) },
+                onSaveFailure = { failures++ },
+                consume = { id ->
+                    consumed.add(id)
+                    status.value = status.value.copy(eventId = null)
+                },
+            )
+        }
+
+        val save = CompletableDeferred<Boolean>()
+        val first = deliver(save)
+        runCurrent()
+        assertTrue(consumed.isEmpty())
+        assertTrue(shown.isEmpty())
+        save.complete(false)
+        runCurrent()
+        assertTrue(first.isCompleted)
+        assertEquals(1, failures)
+        assertEquals(event.id, status.value.eventId)
+        assertTrue(shown.isEmpty())
+
+        val retry = deliver(CompletableDeferred(true))
+        runCurrent()
+        assertTrue(shown.isEmpty())
+        status.value = status.value.copy(monthReady = true)
+        runCurrent()
+        assertEquals(listOf(page to date), shown)
+        status.value = status.value.copy(settledPage = page - 1, selectedDate = date)
+        runCurrent()
+        assertTrue(consumed.isEmpty())
+        status.value = status.value.copy(settledPage = page, selectedDate = LocalDate(2028, 2, 28))
+        runCurrent()
+        assertTrue(consumed.isEmpty())
+        status.value = status.value.copy(monthReady = false, selectedDate = date)
+        runCurrent()
+        assertTrue(consumed.isEmpty())
+        status.value = status.value.copy(monthReady = true)
+        runCurrent()
+        assertTrue(retry.isCompleted)
+        assertEquals(listOf(event.id), consumed)
+        assertEquals(1, failures)
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test
+    fun cancellingWidgetDeliveryPreservesTheWriteAndSupersessionPreventsAcknowledgement() = runTest {
+        val event = WidgetNavigationEvent(
+            1L, WidgetNavigationAction.VIEW_CALENDAR, calendarDate = WidgetCalendarDate(2028, 2, 29),
+        )
+        val status = MutableStateFlow(CalendarWidgetStatus(event.id, true, null, null))
+        val save = CompletableDeferred<Boolean>()
+        var writes = 0
+        fun deliver() = launch {
+            deliverCalendarWidget(
+                event, CalendarPagerAnchor(2028, 1, 1), status,
+                saveMonth = {
+                    writes++
+                    save
+                },
+                showDate = { _, _ -> error("Stale navigation") },
+                onSaveFailure = { error("Stale failure") },
+                consume = { error("Stale acknowledgement") },
+            )
+        }
+
+        val cancelled = deliver()
+        runCurrent()
+        cancelled.cancelAndJoin()
+        assertTrue(save.isActive)
+        val superseded = deliver()
+        runCurrent()
+        assertEquals(2, writes)
+        status.value = status.value.copy(eventId = 2L)
+        save.complete(true)
+        runCurrent()
+        assertTrue(superseded.isCompleted)
+    }
+
+    @Test
+    fun invalidAndOutOfRangeWidgetDatesConsumeOnlyTheCurrentEventWithoutSaving() = runTest {
+        for (date in listOf(WidgetCalendarDate(2027, 2, 29), WidgetCalendarDate(2100, 1, 1))) {
+            val event = WidgetNavigationEvent(1L, WidgetNavigationAction.VIEW_CALENDAR, calendarDate = date)
+            val consumed = mutableListOf<Long>()
+            for (currentId in listOf(2L, event.id)) {
+                deliverCalendarWidget(
+                    event, CalendarPagerAnchor(2028, 1, 1),
+                    MutableStateFlow(CalendarWidgetStatus(currentId, false, null, null)),
+                    saveMonth = { error("Invalid date must not change the preference") },
+                    showDate = { _, _ -> error("Invalid date must not be shown") },
+                    onSaveFailure = { error("Unexpected save failure") },
+                    consume = { consumed.add(it) },
+                )
+                assertEquals(if (currentId == event.id) listOf(event.id) else emptyList(), consumed)
+            }
         }
     }
 

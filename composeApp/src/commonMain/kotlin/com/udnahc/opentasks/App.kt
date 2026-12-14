@@ -4,6 +4,7 @@ import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.snapshotFlow
 import kotlinx.coroutines.flow.first
 import com.udnahc.opentasks.data.auth.syncOwner
+import com.udnahc.opentasks.viewmodel.ConflictReviewIntent
 import com.udnahc.opentasks.viewmodel.ConflictReviewViewModel
 import com.udnahc.opentasks.ui.screens.ConflictReviewBanner
 import com.udnahc.opentasks.ui.screens.ConflictReviewSheet
@@ -43,6 +44,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.State
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
@@ -105,8 +107,6 @@ import com.udnahc.opentasks.domain.action.attachment.RetryAttachmentTombstoneFil
 import com.udnahc.opentasks.domain.action.reminder.RebuildReminderQueueAction
 import com.udnahc.opentasks.domain.action.settings.InitializeSyncAction
 import com.udnahc.opentasks.domain.action.settings.TriggerSyncAction
-import com.udnahc.opentasks.domain.action.task.TaskWriteResult
-import com.udnahc.opentasks.data.repository.CommittedMutation
 import com.udnahc.opentasks.domain.time.LocalDaySignal
 import com.udnahc.opentasks.domain.usecase.settings.CheckNotificationPermissionUseCase
 import com.udnahc.opentasks.domain.usecase.task.QuickTaskCreationContext
@@ -120,6 +120,7 @@ import com.udnahc.opentasks.ui.screens.AccountSessionRoute
 import com.udnahc.opentasks.ui.screens.AccountSessionScreen
 import com.udnahc.opentasks.ui.screens.AccountSessionStatusScreen
 import com.udnahc.opentasks.ui.screens.AccountTransitionScreen
+import com.udnahc.opentasks.data.model.NoteOrganization
 import com.udnahc.opentasks.data.model.withOrganization
 import com.udnahc.opentasks.ui.screens.CreateNoteBottomSheet
 import com.udnahc.opentasks.ui.screens.CreateTaskScreen
@@ -148,7 +149,8 @@ import com.udnahc.opentasks.ui.screens.TaskCreationChoiceBottomSheet
 import com.udnahc.opentasks.ui.screens.TaskListScreen
 import com.udnahc.opentasks.ui.screens.TaskMutationFailureEffect
 import com.udnahc.opentasks.ui.screens.TaskOverviewScreen
-import com.udnahc.opentasks.ui.screens.TaskNotificationBottomSheet
+import com.udnahc.opentasks.ui.screens.TaskFormCompletionDialog
+import com.udnahc.opentasks.ui.screens.TaskNotificationSheetHost
 import com.udnahc.opentasks.ui.screens.calendar.CalendarScreen
 import com.udnahc.opentasks.ui.screens.countdown.CountdownDetailScreen
 import com.udnahc.opentasks.ui.screens.countdown.CountdownScreen
@@ -162,35 +164,44 @@ import com.udnahc.opentasks.ui.screens.ReimaginedNotesWorkspace
 import com.udnahc.opentasks.ui.theme.OpenTasksTheme
 import com.udnahc.opentasks.ui.theme.PrimaryBlue
 import com.udnahc.opentasks.ui.util.PlatformBackHandler
-import com.udnahc.opentasks.ui.util.FileImportResult
 import com.udnahc.opentasks.ui.util.ImportFileType
 import com.udnahc.opentasks.ui.util.rememberFileImportLauncher
 import com.udnahc.opentasks.ui.util.rememberNotificationPermissionLauncher
+import com.udnahc.opentasks.viewmodel.AppIntent
 import com.udnahc.opentasks.viewmodel.AppViewModel
 import com.udnahc.opentasks.viewmodel.AppearanceViewModel
+import com.udnahc.opentasks.viewmodel.AuthIntent
+import com.udnahc.opentasks.viewmodel.AuthUiState
 import com.udnahc.opentasks.viewmodel.AuthViewModel
+import com.udnahc.opentasks.viewmodel.awaitSetup
 import com.udnahc.opentasks.viewmodel.CalendarViewModel
 import com.udnahc.opentasks.viewmodel.CountdownLoadState
+import com.udnahc.opentasks.viewmodel.CountdownFormIntent
 import com.udnahc.opentasks.viewmodel.CountdownFormViewModel
 import com.udnahc.opentasks.viewmodel.CountdownDestinationState
 import com.udnahc.opentasks.viewmodel.CountdownMutationEvent
 import com.udnahc.opentasks.viewmodel.CountdownViewModel
 import com.udnahc.opentasks.viewmodel.ImportCalendarViewModel
+import com.udnahc.opentasks.viewmodel.ImportCsvIntent
 import com.udnahc.opentasks.viewmodel.ImportCsvViewModel
+import com.udnahc.opentasks.viewmodel.ImportIcsIntent
 import com.udnahc.opentasks.viewmodel.ImportIcsViewModel
 import com.udnahc.opentasks.viewmodel.MatrixViewModel
 import com.udnahc.opentasks.viewmodel.NoteMutationOperation
 import com.udnahc.opentasks.viewmodel.NoteMutationState
 import com.udnahc.opentasks.viewmodel.NoteSelectionState
+import com.udnahc.opentasks.viewmodel.NoteIntent
 import com.udnahc.opentasks.viewmodel.NoteViewModel
 import com.udnahc.opentasks.viewmodel.matchesEditor
 import com.udnahc.opentasks.ui.screens.noteForOpenEditor
 import com.udnahc.opentasks.ui.screens.LoadingNoteBottomSheet
 import com.udnahc.opentasks.viewmodel.QuickAddTaskSaveEvent
 import com.udnahc.opentasks.viewmodel.QuickAddCategoryLookup
+import com.udnahc.opentasks.viewmodel.QuickAddTaskIntent
 import com.udnahc.opentasks.viewmodel.QuickAddTaskViewModel
 import com.udnahc.opentasks.viewmodel.TaskFormSaveEvent
 import com.udnahc.opentasks.viewmodel.TaskFormDestinationState
+import com.udnahc.opentasks.viewmodel.TaskFormIntent
 import com.udnahc.opentasks.viewmodel.TaskFormViewModel
 import com.udnahc.opentasks.viewmodel.ShortlistViewModel
 import com.udnahc.opentasks.viewmodel.TaskListViewModel
@@ -198,7 +209,6 @@ import com.udnahc.opentasks.viewmodel.TaskOverviewViewModel
 import com.udnahc.opentasks.viewmodel.TaskNotificationViewModel
 import com.udnahc.opentasks.viewmodel.TaskNotificationSheetFeedback
 import com.udnahc.opentasks.viewmodel.SharedIcsImportResult
-import com.udnahc.opentasks.viewmodel.taskNotificationSheetDecision
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
@@ -286,11 +296,10 @@ fun App(
 ) {
     val appearanceViewModel: AppearanceViewModel = koinViewModel()
     val authViewModel: AuthViewModel = koinViewModel()
-    val uiExperience by appearanceViewModel.uiExperience.collectAsState()
-    val themeMode by appearanceViewModel.themePreference.collectAsState()
-    val textSizePreference by appearanceViewModel.textSizePreference.collectAsState()
+    val appearance by appearanceViewModel.uiState.collectAsState()
+    val authState = authViewModel.uiState.collectAsState()
     val sessionState by authViewModel.sessionState.collectAsState()
-    LaunchedEffect(authViewModel) { authViewModel.restoreSession() }
+    LaunchedEffect(authViewModel) { authViewModel.onIntent(AuthIntent.RestoreSession) }
     val imageHandoff = koinInject<PendingTaskImageHandoff>()
     LaunchedEffect(sessionState) {
         val active = sessionState.activeBindingOrNull()
@@ -299,11 +308,11 @@ fun App(
         }
         onAccountBoundaryChanged(active)
     }
-    val loadedUiExperience = uiExperience ?: return
+    val loadedUiExperience = appearance.uiExperience ?: return
     OpenTasksTheme(
         uiExperience = loadedUiExperience,
-        themeMode = themeMode,
-        textSizePreference = textSizePreference,
+        themeMode = appearance.themePreference,
+        textSizePreference = appearance.textSizePreference,
     ) {
         val useDarkSystemBarIcons = MaterialTheme.colorScheme.background.luminance() > 0.5f
         SideEffect {
@@ -312,10 +321,10 @@ fun App(
         when (accountSessionRoute(sessionState)) {
             AccountSessionRoute.RESTORING -> AccountSessionStatusScreen(
                 hasPendingTransition = false,
-                operation = authViewModel.operation.collectAsState().value,
-                error = authViewModel.error.collectAsState().value,
-                onRetry = authViewModel::restoreSession,
-                onClearError = authViewModel::clearError,
+                operation = authState.value.operation,
+                error = authState.value.error,
+                onRetry = { authViewModel.onIntent(AuthIntent.RestoreSession) },
+                onClearError = { authViewModel.onIntent(AuthIntent.ClearError) },
             )
 
             AccountSessionRoute.SIGN_IN, AccountSessionRoute.REAUTHENTICATE -> {
@@ -323,33 +332,44 @@ fun App(
                 key(repair?.binding, repair?.account?.accountId) {
                     AccountSessionScreen(
                         reauthentication = repair,
-                        operation = authViewModel.operation.collectAsState().value,
-                        error = authViewModel.error.collectAsState().value,
+                        operation = authState.value.operation,
+                        error = authState.value.error,
                         storageWarning = authViewModel.storageWarning,
-                        loadConfig = authViewModel::loadBackendConfig,
-                        testBackend = authViewModel::testBackend,
-                        onSubmit = if (repair == null) authViewModel::login else authViewModel::reauthenticate,
-                        onUseWithoutSync = authViewModel::startLocalOnly,
-                        onRetry = authViewModel::restoreSession,
-                        onClearError = authViewModel::clearError,
+                        loadConfig = {
+                            authViewModel.onIntent(AuthIntent.LoadBackendConfig()).awaitSetup()
+                        },
+                        testBackend = { origin ->
+                            authViewModel.onIntent(AuthIntent.TestBackend(origin)).awaitSetup()
+                        },
+                        onSubmit = { config, email, password ->
+                            val intent = if (repair == null) {
+                                AuthIntent.Login(config, email, password)
+                            } else {
+                                AuthIntent.Reauthenticate(config, email, password)
+                            }
+                            authViewModel.onIntent(intent)
+                        },
+                        onUseWithoutSync = { authViewModel.onIntent(AuthIntent.StartLocalOnly) },
+                        onRetry = { authViewModel.onIntent(AuthIntent.RestoreSession) },
+                        onClearError = { authViewModel.onIntent(AuthIntent.ClearError) },
                     )
                 }
             }
 
             AccountSessionRoute.LEGACY_BLOCKED -> LegacyBlockedScreen(
                 state = sessionState as AccountSessionState.LegacyBlocked,
-                operation = authViewModel.operation.collectAsState().value,
-                error = authViewModel.error.collectAsState().value,
-                onReset = authViewModel::resetLegacyCache,
-                onClearError = authViewModel::clearError,
+                operation = authState.value.operation,
+                error = authState.value.error,
+                onReset = { authViewModel.onIntent(AuthIntent.ResetLegacyCache) },
+                onClearError = { authViewModel.onIntent(AuthIntent.ClearError) },
             )
 
             AccountSessionRoute.TRANSITIONING -> {
                 AccountTransitionScreen(
-                    operation = authViewModel.operation.collectAsState().value,
-                    error = authViewModel.error.collectAsState().value,
-                    onRetry = authViewModel::restoreSession,
-                    onClearError = authViewModel::clearError,
+                    operation = authState.value.operation,
+                    error = authState.value.error,
+                    onRetry = { authViewModel.onIntent(AuthIntent.RestoreSession) },
+                    onClearError = { authViewModel.onIntent(AuthIntent.ClearError) },
                 )
             }
 
@@ -360,6 +380,7 @@ fun App(
                     ActiveAppContent(
                         sessionState = sessionState,
                         authViewModel = authViewModel,
+                        authState = authState,
                         deepLinkNotificationEvent = deepLinkNotificationEvent,
                         widgetNavigationEvent = widgetNavigationEvent,
                         onNotificationDeepLinkEventConsumed = onNotificationDeepLinkEventConsumed,
@@ -375,6 +396,7 @@ fun App(
 private fun ActiveAppContent(
     sessionState: AccountSessionState,
     authViewModel: AuthViewModel,
+    authState: State<AuthUiState>,
     deepLinkNotificationEvent: NotificationDeepLinkEvent?,
     widgetNavigationEvent: WidgetNavigationEvent?,
     onNotificationDeepLinkEventConsumed: (NotificationDeepLinkEvent) -> Unit,
@@ -553,12 +575,17 @@ private fun ActiveAppContent(
                 calendarNavigationEvent = consumeCalendarNavigationEvent(calendarNavigationEvent, eventId)
             },
             taskNotificationEvent = taskNotificationEvent,
-            onTaskNotificationDismiss = { taskNotificationEvent = null },
+            onTaskNotificationDismiss = { expected ->
+                dismissTaskNotificationIfCurrent(taskNotificationEvent, expected) {
+                    taskNotificationEvent = null
+                }
+            },
             onTaskNotificationWidgetsRefresh = onTaskNotificationWidgetsRefresh,
             binding = binding,
             currentAccount = sessionState.authenticatedAccountOrNull(),
             isRemoteSyncEnabled = isRemoteSyncEnabled,
             authViewModel = authViewModel,
+            authState = authState,
         )
     }
 }
@@ -577,6 +604,17 @@ internal suspend fun deliverNotificationEvent(
     // A cancelled wait leaves the event available to the next collector.
     handle(event)
     consume(event)
+}
+
+internal fun dismissTaskNotificationIfCurrent(
+    current: NotificationDeepLinkEvent?,
+    expected: NotificationDeepLinkEvent,
+    clear: () -> Unit,
+): Boolean {
+    // The parent can receive a newer delivery before the sheet observes it.
+    if (current != expected) return false
+    clear()
+    return true
 }
 
 /** Keep external events suspended through picker delivery and unsaved image review. */
@@ -695,7 +733,7 @@ private fun RecoveryEditorHost(
     LaunchedEffect(review, state.savedTaskId) {
         val id = state.savedTaskId ?: return@LaunchedEffect
         val warning = state.reminderWarning
-        if (review.consumeSavedTask(id)) onSaved(id, warning)
+        if (review.onIntent(ConflictReviewIntent.ConsumeSavedTask(id))) onSaved(id, warning)
     }
 }
 
@@ -711,12 +749,13 @@ private fun MainScreen(
     calendarNavigationEvent: WidgetNavigationEvent?,
     onCalendarNavigationConsumed: (Long) -> Unit,
     taskNotificationEvent: NotificationDeepLinkEvent?,
-    onTaskNotificationDismiss: () -> Unit,
+    onTaskNotificationDismiss: (NotificationDeepLinkEvent) -> Boolean,
     onTaskNotificationWidgetsRefresh: suspend (AccountBoundary) -> Unit,
     binding: CacheBinding,
     currentAccount: com.udnahc.opentasks.data.auth.AuthenticatedAccount?,
     isRemoteSyncEnabled: Boolean,
     authViewModel: AuthViewModel,
+    authState: State<AuthUiState>,
 ) {
     val reimagined = isReimagined
     val expandedExperience = reimagined && OpenTasksTheme.windowSizeCategory != WindowSizeCategory.COMPACT
@@ -727,17 +766,15 @@ private fun MainScreen(
     val taskNotificationViewModel: TaskNotificationViewModel = koinViewModel()
     val appViewModel: AppViewModel = koinViewModel()
     val noteMutationState by noteViewModel.mutationState.collectAsState()
-    val accountOperation by authViewModel.operation.collectAsState()
-    val uploadPreview by authViewModel.uploadPreview.collectAsState()
+    val uploadPreview = authState.value.uploadPreviewFor(binding)
     val reviewState = review?.state?.collectAsState()
     val reviewing by remember(reviewState) { derivedStateOf { reviewState?.value?.modalBusy == true } }
     val isRefreshing by appViewModel.isRefreshing.collectAsState()
-    val sharedIcsImportConfirmationId by appViewModel.sharedIcsImportConfirmation.collectAsState()
-    val isSharedIcsIntakeBusy by appViewModel.isSharedIcsIntakeBusy.collectAsState()
+    val sharedIcs by appViewModel.sharedIcs.collectAsState()
     val sharedPayloadEvent by sharedTaskPayload.collectAsState()
     val sharedIntakeStatus by sharedTaskIntakeStatus.collectAsState()
     val onPullToRefresh = remember(appViewModel, isRemoteSyncEnabled) {
-        if (isRemoteSyncEnabled) ({ appViewModel.triggerSync() }) else ({})
+        if (isRemoteSyncEnabled) ({ appViewModel.onIntent(AppIntent.TriggerSync) }) else ({})
     }
     // A one-shot initializer; the destination's existing saveable form becomes the draft owner.
     var quickAddEditorSeed by remember(binding.boundaryEpoch) { mutableStateOf<Pair<Screen.CreateTask, TaskFormData>?>(null) }
@@ -818,8 +855,6 @@ private fun MainScreen(
     var retainedWorkspaceNote by remember { mutableStateOf<com.udnahc.opentasks.data.model.Note?>(null) }
     var showCreateNote by rememberSaveable(binding.boundaryEpoch) { mutableStateOf(false) }
     var editNoteId by rememberSaveable(binding.boundaryEpoch) { mutableStateOf<String?>(null) }
-    var pendingNoteTasksId by rememberSaveable(binding.boundaryEpoch) { mutableStateOf<String?>(null) }
-    var pendingCreatedNoteTasks by rememberSaveable(binding.boundaryEpoch) { mutableStateOf(false) }
     var noteSheetRequestToken by rememberSaveable(binding.boundaryEpoch) { mutableStateOf(0L) }
     var editNoteMissing by rememberSaveable(binding.boundaryEpoch) { mutableStateOf(false) }
     val workspaceActive = reimagined && (showCreateNote || editNoteId != null)
@@ -863,6 +898,28 @@ private fun MainScreen(
             Unit
         }
     }
+
+    @Composable
+    fun CountdownMutationEffect(
+        viewModel: CountdownFormViewModel,
+        event: CountdownMutationEvent?,
+        failureMessage: String,
+    ) {
+        LaunchedEffect(viewModel, event) {
+            if (event == null || !viewModel.onIntent(CountdownFormIntent.Consume(event))) return@LaunchedEffect
+            val warning = when (event) {
+                is CountdownMutationEvent.Saved -> event.postCommitWarning
+                is CountdownMutationEvent.Deleted -> event.postCommitWarning
+                is CountdownMutationEvent.Failed -> {
+                    snackbarScope.launch { snackbarHostState.showSnackbar(failureMessage) }
+                    return@LaunchedEffect
+                }
+            }
+            popBackStackWithWorkspaceReturn()
+            if (warning != null) snackbarScope.launch { snackbarHostState.showSnackbar(countdownSavedWarning) }
+        }
+    }
+
     var pendingGlobalPostSaveReminderCheck by remember(binding.boundaryEpoch) { mutableStateOf<String?>(null) }
     val requestGlobalNotificationPermission = rememberNotificationPermissionLauncher {
         val taskId = pendingGlobalPostSaveReminderCheck
@@ -894,8 +951,6 @@ private fun MainScreen(
     }
 
     fun closeOpenNoteSheet() {
-        pendingCreatedNoteTasks = false
-        pendingNoteTasksId = null
         showCreateNote = false
         editNoteId = null
         editNoteMissing = false
@@ -912,7 +967,7 @@ private fun MainScreen(
             -> null
         }
         if (operation != null) {
-            noteViewModel.consumeMutationState(terminalState)
+            noteViewModel.onIntent(NoteIntent.ConsumeMutation(terminalState))
         }
         closeOpenNoteSheet()
     }
@@ -949,20 +1004,18 @@ private fun MainScreen(
             -> return@LaunchedEffect
         }
         val matchesOpenSheet = operation.matchesOpenNoteSheet()
-        if (!noteViewModel.consumeMutationState(terminalState)) return@LaunchedEffect
+        if (!noteViewModel.onIntent(NoteIntent.ConsumeMutation(terminalState))) return@LaunchedEffect
         if (!matchesOpenSheet) return@LaunchedEffect
         when (terminalState) {
             is NoteMutationState.Success -> {
                 val hasWarning = terminalState.hasPostCommitWarning
                 noteEditorError = if (hasWarning) noteMutationSavedWarning else null
-                val linkedNoteId = pendingNoteTasksId ?: terminalState.committedNote?.id?.takeIf {
-                    pendingCreatedNoteTasks && operation is NoteMutationOperation.Create
-                }
+                val linkedNoteId = terminalState.linkedNoteId
                 if (reimagined && operation !is NoteMutationOperation.Delete && linkedNoteId == null) {
                     retainedWorkspaceNote = terminalState.committedNote
                     if (operation is NoteMutationOperation.Create) {
                         showCreateNote = false
-                        editNoteId = terminalState.committedNote?.id
+                        editNoteId = terminalState.committedNote.id
                         editNoteMissing = false
                     }
                     noteSavedRevision += 1L
@@ -1063,10 +1116,10 @@ private fun MainScreen(
         showImportCsv ||
         pendingTaskCreation != null ||
         taskNotificationEvent != null ||
-        accountOperation != null ||
+        authState.value.operation != null ||
         uploadPreview != null || reviewing ||
         pendingGlobalPostSaveReminderCheck != null ||
-        isSharedIcsIntakeBusy ||
+        sharedIcs.isBusy ||
         childModalBusyRoute == currentScreen
 
     LaunchedEffect(binding.accountId, binding.boundaryEpoch, isSharedIntakeUiBusy) {
@@ -1136,7 +1189,7 @@ private fun MainScreen(
                             binding.accountId,
                             binding.boundaryEpoch,
                         )
-                        if (claimed != null && !appViewModel.requestSharedIcsImport(claimed)) {
+                        if (claimed != null && !appViewModel.onIntent(AppIntent.RequestSharedIcsImport(claimed))) {
                             completeSharedTaskReview(claimed.id)
                         }
                     }
@@ -1169,20 +1222,16 @@ private fun MainScreen(
         }
     }
 
-    LaunchedEffect(appViewModel) {
-        appViewModel.sharedIcsImportResult.collect { result ->
-            if (result == null || !appViewModel.consumeSharedIcsImportResult(result)) return@collect
-            when (result) {
-                is SharedIcsImportResult.Success -> {
-                    snackbarHostState.showSnackbar(
-                        getString(Res.string.import_success, result.importedCount),
-                    )
-                }
-
-                is SharedIcsImportResult.Failed -> {
-                    snackbarHostState.showSnackbar(getString(Res.string.import_failed_generic))
-                }
+    val sharedIcsResult = sharedIcs.result
+    LaunchedEffect(appViewModel, sharedIcsResult) {
+        val result = sharedIcsResult ?: return@LaunchedEffect
+        if (!appViewModel.onIntent(AppIntent.ConsumeSharedIcsImportResult(result))) return@LaunchedEffect
+        snackbarScope.launch {
+            val message = when (result) {
+                is SharedIcsImportResult.Success -> getString(Res.string.import_success, result.importedCount)
+                is SharedIcsImportResult.Failed -> getString(Res.string.import_failed_generic)
             }
+            snackbarHostState.showSnackbar(message)
         }
     }
 
@@ -1381,22 +1430,28 @@ private fun MainScreen(
                         currentAccount = currentAccount,
                         binding = binding,
                         storageWarning = authViewModel.storageWarning,
-                        loadConfig = authViewModel::loadBackendConfig,
-                        testBackend = authViewModel::testBackend,
+                        loadConfig = {
+                            authViewModel.onIntent(AuthIntent.LoadBackendConfig()).awaitSetup()
+                        },
+                        testBackend = { origin ->
+                            authViewModel.onIntent(AuthIntent.TestBackend(origin)).awaitSetup()
+                        },
                         conflictReview = review,
                         isLocalOnly = !isRemoteSyncEnabled,
-                        accountOperation = accountOperation,
-                        accountError = authViewModel.error.collectAsState().value,
+                        accountOperation = authState.value.operation,
+                        accountError = authState.value.error,
                         onSwitchAccount = { email, password ->
-                            authViewModel.switchAccount(binding, email, password)
+                            authViewModel.onIntent(AuthIntent.SwitchAccount(binding, email, password))
                         },
-                        onClearAccountError = authViewModel::clearError,
-                        onLogout = authViewModel::logout,
-                        onClearLocalData = authViewModel::clearLocalData,
+                        onClearAccountError = { authViewModel.onIntent(AuthIntent.ClearError) },
+                        onLogout = { authViewModel.onIntent(AuthIntent.Logout) },
+                        onClearLocalData = { authViewModel.onIntent(AuthIntent.ClearLocalData) },
                         uploadPreview = uploadPreview,
-                        onPrepareLocalUpload = authViewModel::prepareLocalUpload,
-                        onConfirmLocalUpload = authViewModel::confirmLocalUpload,
-                        onCancelLocalUpload = authViewModel::cancelLocalUpload,
+                        onPrepareLocalUpload = { config, email, password ->
+                            authViewModel.onIntent(AuthIntent.PrepareLocalUpload(config, email, password))
+                        },
+                        onConfirmLocalUpload = { authViewModel.onIntent(AuthIntent.ConfirmLocalUpload) },
+                        onCancelLocalUpload = { authViewModel.onIntent(AuthIntent.CancelLocalUpload) },
                         onModalBusyChanged = { isBusy ->
                             onChildModalBusyChanged(Screen.Settings, isBusy)
                         },
@@ -1438,7 +1493,7 @@ private fun MainScreen(
                     LaunchedEffect(quickAddViewModel, screen) {
                         quickAddViewModel.saveEvent.collect { event ->
                             val saveEvent = event ?: return@collect
-                            if (!quickAddViewModel.consumeSaveEvent(saveEvent)) return@collect
+                            if (!quickAddViewModel.onIntent(QuickAddTaskIntent.ConsumeSaveEvent(saveEvent))) return@collect
                             when (saveEvent) {
                                 is QuickAddTaskSaveEvent.Saved -> {
                                     if (backStack.lastOrNull() == screen) popBackStackWithWorkspaceReturn()
@@ -1451,36 +1506,29 @@ private fun MainScreen(
                             }
                         }
                     }
+                    val failure = state.failure
                     QuickAddTaskScreen(
                         state = state,
                         creationListName = creationListName,
                         creationPriority = screen.creationContext().priority,
-                        onInputChanged = quickAddViewModel::onInputChanged,
-                        onDismissToken = quickAddViewModel::dismissToken,
+                        onInputChanged = { quickAddViewModel.onIntent(QuickAddTaskIntent.InputChanged(it)) },
+                        onDismissToken = { quickAddViewModel.onIntent(QuickAddTaskIntent.DismissToken(it)) },
                         onBack = { popBackStackWithWorkspaceReturn() },
-                        onAdd = quickAddViewModel::save,
-                        onErrorShown = quickAddViewModel::clearError,
+                        onAdd = { quickAddViewModel.onIntent(QuickAddTaskIntent.Save) },
+                        onErrorShown = {
+                            if (failure != null) quickAddViewModel.onIntent(QuickAddTaskIntent.ErrorShown(failure))
+                        },
                         onOpenFullEditor = if (reimagined) ({
-                            val current = quickAddViewModel.uiState.value
-                            if (!current.isSaving && !current.isSaved) {
-                                val parsed = current.parseResult
+                            quickAddViewModel.onIntent(QuickAddTaskIntent.OpenFullEditor)?.let { seed ->
                                 val target = Screen.CreateTask(
                                     priorityOrdinal = screen.priorityOrdinal,
                                     categoryId = screen.categoryId,
-                                    title = parsed.cleanedTitle,
-                                    day = parsed.deadline?.let(::extractDay) ?: 0,
-                                    month = parsed.deadline?.let(::extractMonth) ?: 0,
-                                    year = parsed.deadline?.let(::extractYear) ?: 0,
+                                    title = seed.title,
+                                    day = seed.deadline?.let(::extractDay) ?: 0,
+                                    month = seed.deadline?.let(::extractMonth) ?: 0,
+                                    year = seed.deadline?.let(::extractYear) ?: 0,
                                 )
-                                quickAddEditorSeed = target to TaskFormData(
-                                    title = parsed.cleanedTitle,
-                                    content = "",
-                                    priority = screen.creationContext().priority,
-                                    categoryId = screen.categoryId,
-                                    deadline = parsed.deadline,
-                                    isAllDay = parsed.isAllDay,
-                                    recurrence = parsed.recurrenceType,
-                                )
+                                quickAddEditorSeed = target to seed
                                 navController.replaceTop(target)
                             }
                         }) else null,
@@ -1496,12 +1544,11 @@ private fun MainScreen(
                         key = taskFormViewModelKey(screen),
                     )
                     val categories by taskFormViewModel.categories.collectAsState()
-                    val pendingImages by taskFormViewModel.pendingImages.collectAsState()
-                    val isSaving by taskFormViewModel.isSaving.collectAsState()
+                    val formState by taskFormViewModel.uiState.collectAsState()
                     LaunchedEffect(taskFormViewModel) {
                         taskFormViewModel.saveEvent.collect { event ->
                             val saveEvent = event ?: return@collect
-                            if (!taskFormViewModel.consumeSaveEvent(saveEvent)) return@collect
+                            if (!taskFormViewModel.onIntent(TaskFormIntent.ConsumeSaveEvent(saveEvent))) return@collect
                             when (saveEvent) {
                                 is TaskFormSaveEvent.Saved -> {
                                     popBackStackWithWorkspaceReturn()
@@ -1544,16 +1591,17 @@ private fun MainScreen(
                                     }
                                 }
 
-                                is TaskFormSaveEvent.ReviewRequired -> review?.openTask(saveEvent.taskId)
+                                is TaskFormSaveEvent.ReviewRequired ->
+                                    review?.onIntent(ConflictReviewIntent.OpenTask(saveEvent.taskId))
 
-                                TaskFormSaveEvent.DraftRetained -> {
-                                    if (taskFormViewModel.pendingImages.value.isEmpty()) popBackStackWithWorkspaceReturn()
+                                is TaskFormSaveEvent.DraftRetained -> {
+                                    if (taskFormViewModel.uiState.value.pendingImages.isEmpty()) popBackStackWithWorkspaceReturn()
                                     snackbarScope.launch {
                                         snackbarHostState.showSnackbar(getString(Res.string.conflict_draft_retained))
                                     }
                                 }
 
-                                TaskFormSaveEvent.Missing -> {
+                                is TaskFormSaveEvent.Missing -> {
                                     snackbarScope.launch {
                                         snackbarHostState.showSnackbar(taskNotFound)
                                     }
@@ -1592,15 +1640,17 @@ private fun MainScreen(
                         formModel = taskFormViewModel,
                         onImageGuardChanged = imageGuard::register,
                         onCategorySearchQueryChange = {
-                            taskFormViewModel.setCategorySearchQuery(it)
+                            taskFormViewModel.onIntent(TaskFormIntent.CategorySearchChanged(it))
                         },
-                        onAddCategory = { name -> taskFormViewModel.addCategory(name) },
-                        onSave = { formData -> taskFormViewModel.saveNewTask(formData, screen.sourceNoteId) },
-                        isSaving = isSaving,
-                        pendingImages = pendingImages,
-                        onAddPendingImage = { taskFormViewModel.addPendingImage(it) },
-                        onRemovePendingImage = { taskFormViewModel.removePendingImage(it) },
-                        onDiscardPendingImages = { taskFormViewModel.discardPendingImages() },
+                        onAddCategory = { name -> taskFormViewModel.onIntent(TaskFormIntent.AddCategory(name)) },
+                        onSave = { formData ->
+                            taskFormViewModel.onIntent(TaskFormIntent.SaveNewTask(formData, screen.sourceNoteId))
+                        },
+                        isSaving = formState.isSaving,
+                        pendingImages = formState.pendingImages,
+                        onAddPendingImage = { taskFormViewModel.onIntent(TaskFormIntent.AddPendingImage(it)) },
+                        onRemovePendingImage = { taskFormViewModel.onIntent(TaskFormIntent.RemovePendingImage(it)) },
+                        onDiscardPendingImages = { taskFormViewModel.onIntent(TaskFormIntent.DiscardPendingImages) },
                         confirmDiscardPendingImagesOnBack = true,
                         onBackRequestChanged = ::registerTaskFormBackHandler,
                         onExternalLaunchFailure = {
@@ -1618,7 +1668,7 @@ private fun MainScreen(
                     LaunchedEffect(taskFormViewModel) {
                         taskFormViewModel.saveEvent.collect { event ->
                             val saveEvent = event ?: return@collect
-                            if (!taskFormViewModel.consumeSaveEvent(saveEvent)) return@collect
+                            if (!taskFormViewModel.onIntent(TaskFormIntent.ConsumeSaveEvent(saveEvent))) return@collect
                             when (saveEvent) {
                                 is TaskFormSaveEvent.Saved -> {
                                     popBackStackWithWorkspaceReturn()
@@ -1654,16 +1704,17 @@ private fun MainScreen(
                                     }
                                 }
 
-                                is TaskFormSaveEvent.ReviewRequired -> review?.openTask(saveEvent.taskId)
+                                is TaskFormSaveEvent.ReviewRequired ->
+                                    review?.onIntent(ConflictReviewIntent.OpenTask(saveEvent.taskId))
 
-                                TaskFormSaveEvent.DraftRetained -> {
-                                    if (taskFormViewModel.pendingImages.value.isEmpty()) popBackStackWithWorkspaceReturn()
+                                is TaskFormSaveEvent.DraftRetained -> {
+                                    if (taskFormViewModel.uiState.value.pendingImages.isEmpty()) popBackStackWithWorkspaceReturn()
                                     snackbarScope.launch {
                                         snackbarHostState.showSnackbar(getString(Res.string.conflict_draft_retained))
                                     }
                                 }
 
-                                TaskFormSaveEvent.Missing -> {
+                                is TaskFormSaveEvent.Missing -> {
                                     snackbarScope.launch {
                                         snackbarHostState.showSnackbar(taskNotFound)
                                     }
@@ -1686,26 +1737,21 @@ private fun MainScreen(
                             }
                         }
                     }
-                    LaunchedEffect(screen.taskId) { taskFormViewModel.setTaskId(screen.taskId) }
+                    LaunchedEffect(screen.taskId) { taskFormViewModel.onIntent(TaskFormIntent.OpenTask(screen.taskId)) }
                     val destinationState by taskFormViewModel.destinationState.collectAsState()
                     TaskMutationFailureEffect(
                         eventFlow = taskFormViewModel.taskMutationFailureEvent,
-                        consume = taskFormViewModel::consumeTaskMutationFailureEvent,
+                        consume = { taskFormViewModel.onIntent(TaskFormIntent.ConsumeTaskMutationFailure(it)) },
                         onFailure = onTaskMutationFailure,
                     )
                     TaskEditorDestination(
                         state = destinationState,
                         missingMessage = taskNotFound,
                         onBack = { popBackStackWithWorkspaceReturn() },
-                        onRetry = taskFormViewModel::retryLoad,
+                        onRetry = { taskFormViewModel.onIntent(TaskFormIntent.RetryLoad) },
                     ) { task ->
-                        val editTaskImages by taskFormViewModel.editTaskImages.collectAsState()
-                        val pendingImages by taskFormViewModel.pendingImages.collectAsState()
+                        val formState by taskFormViewModel.uiState.collectAsState()
                         val categories by taskFormViewModel.categories.collectAsState()
-                        val isSaving by taskFormViewModel.isSaving.collectAsState()
-                        val pendingFormCompletion by taskFormViewModel.pendingFormCompletion.collectAsState()
-                        val retainedFormDraft by taskFormViewModel.retainedFormDraft.collectAsState()
-                        val isShortlistPending by taskFormViewModel.isShortlistPending.collectAsState()
                         CreateTaskScreen(
                             onBack = { popBackStackWithWorkspaceReturn() },
                             editTask = task,
@@ -1716,29 +1762,30 @@ private fun MainScreen(
                             formModel = taskFormViewModel,
                             onImageGuardChanged = imageGuard::register,
                             onCategorySearchQueryChange = {
-                                taskFormViewModel.setCategorySearchQuery(it)
+                                taskFormViewModel.onIntent(TaskFormIntent.CategorySearchChanged(it))
                             },
-                            onAddCategory = { name -> taskFormViewModel.addCategory(name) },
+                            onAddCategory = { name -> taskFormViewModel.onIntent(TaskFormIntent.AddCategory(name)) },
                             onSave = { formData ->
-                                taskFormViewModel.saveExistingTask(screen.taskId, formData)
+                                taskFormViewModel.onIntent(TaskFormIntent.SaveExistingTask(screen.taskId, formData))
                             },
-                            retainedFormData = retainedFormDraft,
-                            isSaving = isSaving,
-                            existingImages = editTaskImages,
-                            pendingImages = pendingImages,
-                            onAddPendingImage = { taskFormViewModel.addPendingImage(it) },
-                            onRemovePendingImage = { taskFormViewModel.removePendingImage(it) },
-                            onDiscardPendingImages = { taskFormViewModel.discardPendingImages() },
+                            retainedFormData = formState.retainedFormDraft,
+                            isSaving = formState.isSaving,
+                            pendingImages = formState.pendingImages,
+                            onAddPendingImage = { taskFormViewModel.onIntent(TaskFormIntent.AddPendingImage(it)) },
+                            onRemovePendingImage = { taskFormViewModel.onIntent(TaskFormIntent.RemovePendingImage(it)) },
+                            onDiscardPendingImages = { taskFormViewModel.onIntent(TaskFormIntent.DiscardPendingImages) },
                             confirmDiscardPendingImagesOnBack = true,
                             onBackRequestChanged = ::registerTaskFormBackHandler,
-                            onRemoveTaskImage = { taskFormViewModel.removeTaskImage(it) },
+                            onRemoveTaskImage = { taskFormViewModel.onIntent(TaskFormIntent.RemoveTaskImage(it)) },
                             onDelete = {
-                                taskFormViewModel.deleteTask(screen.taskId)
+                                taskFormViewModel.onIntent(TaskFormIntent.DeleteTask(screen.taskId))
                             },
                             isShortlisted = task.isShortlisted,
-                            isShortlistPending = isShortlistPending,
+                            isShortlistPending = formState.isShortlistPending,
                             onShortlistChange = if (task.status != TaskStatus.DONE) {
-                                { shortlisted -> taskFormViewModel.setShortlisted(screen.taskId, shortlisted) }
+                                { shortlisted ->
+                                    taskFormViewModel.onIntent(TaskFormIntent.SetShortlisted(screen.taskId, shortlisted))
+                                }
                             } else {
                                 null
                             },
@@ -1748,14 +1795,7 @@ private fun MainScreen(
                                 }
                             },
                         )
-                        if (pendingFormCompletion != null) {
-                            CompleteSeriesDialog(
-                                onCompleteOccurrence = taskFormViewModel::confirmPendingFormOccurrence,
-                                onCompleteSeries = taskFormViewModel::confirmPendingFormSeries,
-                                onDismiss = taskFormViewModel::dismissPendingFormCompletion,
-                                enabled = !isSaving,
-                            )
-                        }
+                        TaskFormCompletionDialog(taskFormViewModel)
                     }
                 }
 
@@ -1773,38 +1813,22 @@ private fun MainScreen(
 
                 entry<Screen.CreateCountdown> { screen ->
                     val viewModel: CountdownFormViewModel = koinViewModel()
-                    val isSaving by viewModel.isSaving.collectAsState()
+                    val mutation by viewModel.mutation.collectAsState()
+                    CountdownMutationEffect(viewModel, mutation.event, countdownSaveFailed)
+                    val isSaving = mutation.isSaving
                     val countdownBackOwner = remember { Any() }
                     DisposableEffect(isSaving, countdownBackOwner) {
                         if (isSaving) taskFormBackHandlerRegistry.register(countdownBackOwner) {}
                         onDispose { taskFormBackHandlerRegistry.register(countdownBackOwner, null) }
                     }
                     PlatformBackHandler(enabled = isSaving, onBack = {})
-                    LaunchedEffect(viewModel) {
-                        viewModel.mutationEvent.collect { event ->
-                            val mutationEvent = event ?: return@collect
-                            if (!viewModel.consumeMutationEvent(mutationEvent)) return@collect
-                            when (mutationEvent) {
-                                is CountdownMutationEvent.Saved -> {
-                                    popBackStackWithWorkspaceReturn()
-                                    if (mutationEvent.postCommitWarning != null) {
-                                        snackbarHostState.showSnackbar(countdownSavedWarning)
-                                    }
-                                }
-                                is CountdownMutationEvent.Failed -> {
-                                    snackbarHostState.showSnackbar(countdownSaveFailed)
-                                }
-                                is CountdownMutationEvent.Deleted -> Unit
-                            }
-                        }
-                    }
                     val initialType =
                         CountdownType.entries.getOrElse(screen.typeOrdinal) { CountdownType.COUNTDOWN }
                     CreateCountdownScreen(
                         editCountdown = null,
                         initialType = initialType,
                         currentDate = currentDate,
-                        onSave = { countdown -> viewModel.addCountdown(countdown) },
+                        onSave = { countdown -> viewModel.onIntent(CountdownFormIntent.Add(countdown)) },
                         onBack = { if (!isSaving) popBackStackWithWorkspaceReturn() },
                         isSaving = isSaving,
                     )
@@ -1812,35 +1836,19 @@ private fun MainScreen(
 
                 entry<Screen.CountdownDetail> { screen ->
                     val viewModel: CountdownFormViewModel = koinViewModel()
-                    LaunchedEffect(screen.countdownId) { viewModel.setCountdownId(screen.countdownId) }
-                    LaunchedEffect(viewModel) {
-                        viewModel.mutationEvent.collect { event ->
-                            val mutationEvent = event ?: return@collect
-                            if (!viewModel.consumeMutationEvent(mutationEvent)) return@collect
-                            when (mutationEvent) {
-                                is CountdownMutationEvent.Deleted -> {
-                                    popBackStackWithWorkspaceReturn()
-                                    if (mutationEvent.postCommitWarning != null) {
-                                        snackbarHostState.showSnackbar(countdownSavedWarning)
-                                    }
-                                }
-                                is CountdownMutationEvent.Failed -> {
-                                    snackbarHostState.showSnackbar(countdownDeleteFailed)
-                                }
-                                is CountdownMutationEvent.Saved -> Unit
-                            }
-                        }
-                    }
-                    val isDeletingCountdown by viewModel.isSaving.collectAsState()
+                    LaunchedEffect(screen.countdownId) { viewModel.onIntent(CountdownFormIntent.Open(screen.countdownId)) }
+                    val mutation by viewModel.mutation.collectAsState()
+                    CountdownMutationEffect(viewModel, mutation.event, countdownDeleteFailed)
+                    val isDeletingCountdown = mutation.isSaving
                     val countdownBackOwner = remember { Any() }
                     DisposableEffect(isDeletingCountdown, countdownBackOwner) {
                         if (isDeletingCountdown) taskFormBackHandlerRegistry.register(countdownBackOwner) {}
                         onDispose { taskFormBackHandlerRegistry.register(countdownBackOwner, null) }
                     }
                     PlatformBackHandler(enabled = isDeletingCountdown, onBack = {})
-                    val destinationState by viewModel.destinationState.collectAsState()
-                    val readStatus by viewModel.loadState.collectAsState()
-                    when (val state = destinationState) {
+                    val formState by viewModel.state.collectAsState()
+                    val readStatus = formState.loadState
+                    when (val state = formState.destination) {
                         CountdownDestinationState.Loading,
                         CountdownDestinationState.Missing -> if (state == CountdownDestinationState.Missing && readStatus == CountdownLoadState.READY) {
                             MissingDestinationScreen(
@@ -1855,21 +1863,23 @@ private fun MainScreen(
                                 onEdit = {},
                                 onDelete = {},
                                 readStatus = if (readStatus == CountdownLoadState.ERROR) CountdownLoadState.ERROR else CountdownLoadState.LOADING,
-                                onRetryRead = viewModel::retryLoad,
+                                onRetryRead = { viewModel.onIntent(CountdownFormIntent.Retry) },
                                 canMutate = false,
                             )
                         }
                         is CountdownDestinationState.Ready -> CountdownDetailScreen(
                             isBusy = isDeletingCountdown,
                             readStatus = readStatus,
-                            onRetryRead = viewModel::retryLoad,
+                            onRetryRead = { viewModel.onIntent(CountdownFormIntent.Retry) },
                             canMutate = readStatus == CountdownLoadState.READY,
                             countdown = state.occurrence,
                             onBack = { if (!isDeletingCountdown) popBackStackWithWorkspaceReturn() },
                             onEdit = {
-                                if (!viewModel.isSaving.value && viewModel.loadState.value == CountdownLoadState.READY) navController.navigate(Screen.EditCountdown(screen.countdownId))
+                                if (!viewModel.mutation.value.isSaving && viewModel.state.value.canMutate(screen.countdownId)) {
+                                    navController.navigate(Screen.EditCountdown(screen.countdownId))
+                                }
                             },
-                            onDelete = { if (viewModel.loadState.value == CountdownLoadState.READY) viewModel.deleteCountdown(state.countdown) },
+                            onDelete = { viewModel.onIntent(CountdownFormIntent.Delete(state.countdown)) },
                             onModalBusyChanged = { isBusy ->
                                 onChildModalBusyChanged(screen, isBusy)
                             },
@@ -1879,35 +1889,19 @@ private fun MainScreen(
 
                 entry<Screen.EditCountdown> { screen ->
                     val viewModel: CountdownFormViewModel = koinViewModel()
-                    LaunchedEffect(screen.countdownId) { viewModel.setCountdownId(screen.countdownId) }
-                    val isSaving by viewModel.isSaving.collectAsState()
+                    LaunchedEffect(screen.countdownId) { viewModel.onIntent(CountdownFormIntent.Open(screen.countdownId)) }
+                    val mutation by viewModel.mutation.collectAsState()
+                    CountdownMutationEffect(viewModel, mutation.event, countdownSaveFailed)
+                    val isSaving = mutation.isSaving
                     val countdownBackOwner = remember { Any() }
                     DisposableEffect(isSaving, countdownBackOwner) {
                         if (isSaving) taskFormBackHandlerRegistry.register(countdownBackOwner) {}
                         onDispose { taskFormBackHandlerRegistry.register(countdownBackOwner, null) }
                     }
                     PlatformBackHandler(enabled = isSaving, onBack = {})
-                    LaunchedEffect(viewModel) {
-                        viewModel.mutationEvent.collect { event ->
-                            val mutationEvent = event ?: return@collect
-                            if (!viewModel.consumeMutationEvent(mutationEvent)) return@collect
-                            when (mutationEvent) {
-                                is CountdownMutationEvent.Saved -> {
-                                    popBackStackWithWorkspaceReturn()
-                                    if (mutationEvent.postCommitWarning != null) {
-                                        snackbarHostState.showSnackbar(countdownSavedWarning)
-                                    }
-                                }
-                                is CountdownMutationEvent.Failed -> {
-                                    snackbarHostState.showSnackbar(countdownSaveFailed)
-                                }
-                                is CountdownMutationEvent.Deleted -> Unit
-                            }
-                        }
-                    }
-                    val destinationState by viewModel.destinationState.collectAsState()
-                    val readStatus by viewModel.loadState.collectAsState()
-                    when (val state = destinationState) {
+                    val formState by viewModel.state.collectAsState()
+                    val readStatus = formState.loadState
+                    when (val state = formState.destination) {
                         CountdownDestinationState.Loading,
                         CountdownDestinationState.Missing -> if (state == CountdownDestinationState.Missing && readStatus == CountdownLoadState.READY) {
                             MissingDestinationScreen(
@@ -1922,7 +1916,7 @@ private fun MainScreen(
                                 onEdit = {},
                                 onDelete = {},
                                 readStatus = if (readStatus == CountdownLoadState.ERROR) CountdownLoadState.ERROR else CountdownLoadState.LOADING,
-                                onRetryRead = viewModel::retryLoad,
+                                onRetryRead = { viewModel.onIntent(CountdownFormIntent.Retry) },
                                 canMutate = false,
                             )
                         }
@@ -1930,11 +1924,11 @@ private fun MainScreen(
                             editCountdown = state.countdown,
                             initialType = state.countdown.countdownType,
                             currentDate = currentDate,
-                            onSave = { if (viewModel.loadState.value == CountdownLoadState.READY) viewModel.updateCountdown(it) },
+                            onSave = { viewModel.onIntent(CountdownFormIntent.Update(it)) },
                             onBack = { if (!isSaving) popBackStackWithWorkspaceReturn() },
                             isSaving = isSaving,
                             readStatus = readStatus,
-                            onRetryRead = viewModel::retryLoad,
+                            onRetryRead = { viewModel.onIntent(CountdownFormIntent.Retry) },
                             canMutate = readStatus == CountdownLoadState.READY,
                         )
                     }
@@ -2065,7 +2059,7 @@ private fun MainScreen(
                 onDismiss = ::retireOpenNoteSheet,
                 onSave = { title, content, organization ->
                     noteEditorError = null
-                    noteViewModel.addNote(noteSheetRequestToken, title, content, organization = organization)
+                    noteViewModel.onIntent(NoteIntent.Create(noteSheetRequestToken, title, content, organization))
                 },
             )
         }
@@ -2074,7 +2068,7 @@ private fun MainScreen(
     // Edit note bottom sheet
     val editNoteIdVal = editNoteId
     LaunchedEffect(editNoteIdVal) {
-        noteViewModel.selectNote(editNoteIdVal)
+        noteViewModel.onIntent(NoteIntent.Select(editNoteIdVal))
     }
     val selectedEditNoteState = if (editNoteIdVal != null) {
         noteViewModel.selectedNoteState.collectAsState().value
@@ -2084,7 +2078,9 @@ private fun MainScreen(
         is NoteSelectionState.Ready -> selectedEditNoteState.readFailed
         else -> false
     }
-    val retryNoteRead = if (noteReadFailed) noteViewModel::retryLoad else null
+    val retryNoteRead: (() -> Unit)? = if (noteReadFailed) {
+        { noteViewModel.onIntent(NoteIntent.RetrySelection) }
+    } else null
     if (editNoteIdVal != null) {
         val editNote = (selectedEditNoteState as? NoteSelectionState.Ready)?.note
             ?.takeIf { it.id == editNoteIdVal }
@@ -2153,14 +2149,15 @@ private fun MainScreen(
                     isMissing = editNoteMissing,
                     onSaveAsNew = { title, content, organization ->
                         noteEditorError = null
-                        pendingNoteTasksId = null
-                        noteViewModel.addNote(noteSheetRequestToken, title, content, recoveryNoteId = note.id, organization = organization)
+                        noteViewModel.onIntent(
+                            NoteIntent.Create(noteSheetRequestToken, title, content, organization, recoveryNoteId = note.id),
+                        )
                     },
                     onSaveAndOpenTasks = { title, content, organization ->
                         if (!editNoteMissing) {
                             noteEditorError = null
-                            pendingNoteTasksId = note.id
-                            noteViewModel.updateNote(noteSheetRequestToken, note.copy(title = title, content = content).withOrganization(organization))
+                            val updated = note.copy(title = title, content = content).withOrganization(organization)
+                            noteViewModel.onIntent(NoteIntent.Update(noteSheetRequestToken, updated, openTasks = true))
                         }
                     },
                     requestToken = noteSheetRequestToken,
@@ -2168,19 +2165,15 @@ private fun MainScreen(
                     errorMessage = noteEditorError,
                     onDismiss = ::retireOpenNoteSheet,
                     onSave = { title, content, organization ->
-                        pendingNoteTasksId = null
                         if (!editNoteMissing) {
                             noteEditorError = null
-                            noteViewModel.updateNote(
-                                noteSheetRequestToken,
-                                note.copy(title = title, content = content).withOrganization(organization),
-                            )
+                            val updated = note.copy(title = title, content = content).withOrganization(organization)
+                            noteViewModel.onIntent(NoteIntent.Update(noteSheetRequestToken, updated))
                         }
                     },
                     onDelete = {
                         noteEditorError = null
-                        pendingNoteTasksId = null
-                        if (!editNoteMissing) noteViewModel.deleteNote(noteSheetRequestToken, note)
+                        if (!editNoteMissing) noteViewModel.onIntent(NoteIntent.Delete(noteSheetRequestToken, note))
                     },
                 )
             }
@@ -2194,6 +2187,18 @@ private fun MainScreen(
         retained = retainedWorkspaceNote,
         isMissing = editNoteMissing,
     )
+    fun saveWorkspaceNote(title: String, content: String, organization: NoteOrganization, openTasks: Boolean) {
+        noteEditorError = null
+        if (showCreateNote) {
+            noteViewModel.onIntent(
+                NoteIntent.Create(noteSheetRequestToken, title, content, organization, openTasks = openTasks),
+            )
+        } else if (!editNoteMissing && workspaceNote != null) {
+            val updated = workspaceNote.copy(title = title, content = content).withOrganization(organization)
+            noteViewModel.onIntent(NoteIntent.Update(noteSheetRequestToken, updated, openTasks = openTasks))
+        }
+    }
+
     NoteEditorRequestScope(noteSheetRequestToken) {
         ReimaginedNotesWorkspace(
             organizationModel = noteViewModel,
@@ -2214,33 +2219,20 @@ private fun MainScreen(
             onClose = ::retireOpenNoteSheet,
             onSaveAsNew = { title, content, organization ->
                 noteEditorError = null
-                pendingCreatedNoteTasks = false
-                pendingNoteTasksId = null
-                noteViewModel.addNote(noteSheetRequestToken, title, content, recoveryNoteId = editNoteId, organization = organization)
+                noteViewModel.onIntent(
+                    NoteIntent.Create(noteSheetRequestToken, title, content, organization, recoveryNoteId = editNoteId),
+                )
             },
             onSave = { title, content, organization ->
-                noteEditorError = null
-                pendingCreatedNoteTasks = false
-                pendingNoteTasksId = null
-                if (showCreateNote) noteViewModel.addNote(noteSheetRequestToken, title, content, organization = organization)
-                else if (!editNoteMissing) workspaceNote?.let { noteViewModel.updateNote(noteSheetRequestToken, it.copy(title = title, content = content).withOrganization(organization)) }
+                saveWorkspaceNote(title, content, organization, openTasks = false)
             },
             onSaveAndOpenTasks = { title, content, organization ->
-                noteEditorError = null
-                if (showCreateNote) {
-                    pendingCreatedNoteTasks = true
-                    pendingNoteTasksId = null
-                    noteViewModel.addNote(noteSheetRequestToken, title, content, organization = organization)
-                } else if (!editNoteMissing) workspaceNote?.let { note ->
-                    pendingCreatedNoteTasks = false
-                    pendingNoteTasksId = note.id
-                    noteViewModel.updateNote(noteSheetRequestToken, note.copy(title = title, content = content).withOrganization(organization))
-                }
+                saveWorkspaceNote(title, content, organization, openTasks = true)
             },
-            onDelete = workspaceNote?.takeUnless { editNoteMissing }?.let { note ->
-                { pendingCreatedNoteTasks = false; pendingNoteTasksId = null; noteViewModel.deleteNote(noteSheetRequestToken, note) }
-            },
-            onLinkedTaskComplete = noteViewModel::toggleLinkedTaskComplete,
+            onDelete = if (workspaceNote != null && !editNoteMissing) {
+                { noteViewModel.onIntent(NoteIntent.Delete(noteSheetRequestToken, workspaceNote)) }
+            } else null,
+            onLinkedTaskComplete = { noteViewModel.onIntent(NoteIntent.ToggleLinkedTask(it)) },
             onBackHandler = noteWorkspaceBackHandlerRegistry::register,
             navigation = { guardedLeave ->
                 val onWorkspaceTab: (Int) -> Unit = { index ->
@@ -2264,74 +2256,43 @@ private fun MainScreen(
         )
     }
     if (workspaceActive) {
-        com.udnahc.opentasks.ui.screens.TaskMutationFailureEffect(
+        TaskMutationFailureEffect(
             eventFlow = noteViewModel.taskMutationFailureEvent,
-            consume = noteViewModel::consumeTaskMutationFailureEvent,
+            consume = { noteViewModel.onIntent(NoteIntent.ConsumeTaskFailure(it)) },
             onFailure = { noteEditorError = taskUpdateFailed },
         )
         val pendingSeries by noteViewModel.taskPendingSeriesChoice.collectAsState()
-        if (pendingSeries != null) com.udnahc.opentasks.ui.screens.CompleteSeriesDialog(
-            onCompleteOccurrence = noteViewModel::completeLinkedTaskOccurrence,
-            onCompleteSeries = noteViewModel::completeLinkedTaskSeries,
-            onDismiss = noteViewModel::dismissLinkedTaskSeriesChoice,
-        )
+        pendingSeries?.let { choice ->
+            CompleteSeriesDialog(
+                onCompleteOccurrence = { noteViewModel.onIntent(NoteIntent.CompleteOccurrence(choice)) },
+                onCompleteSeries = { noteViewModel.onIntent(NoteIntent.CompleteSeries(choice)) },
+                onDismiss = { noteViewModel.onIntent(NoteIntent.DismissSeries(choice)) },
+            )
+        }
     }
 
     if (taskNotificationEvent != null) {
-        val taskNotificationUiState by taskNotificationViewModel.uiState.collectAsState()
-        LaunchedEffect(taskNotificationEvent) {
-            taskNotificationViewModel.setNotificationEvent(taskNotificationEvent)
-        }
-        val taskNotificationSheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
-        fun closeTaskNotificationSheet() {
-            taskNotificationViewModel.clearNotificationEvent()
-            onTaskNotificationDismiss()
-        }
-        TaskNotificationBottomSheet(
-            sheetState = taskNotificationSheetState,
-            uiState = taskNotificationUiState,
-            onDismiss = { closeTaskNotificationSheet() },
-            onMarkDone = {
-                taskNotificationViewModel.markDone(
-                    onTaskUpdated = onTaskNotificationWidgetsRefresh,
-                    onResult = { mutation: CommittedMutation<TaskWriteResult> ->
-                        taskNotificationViewModel.clearActionError()
-                        val decision = taskNotificationSheetDecision(mutation)
-                        if (decision.close) {
-                            closeTaskNotificationSheet()
-                        }
-                        val feedback = decision.feedback
-                        if (feedback != null) {
-                            snackbarScope.launch {
-                                snackbarHostState.showSnackbar(
-                                    when (feedback) {
-                                        TaskNotificationSheetFeedback.SAVED_WARNING -> notificationSavedWarning
-                                        TaskNotificationSheetFeedback.OBSOLETE -> notificationObsolete
-                                        TaskNotificationSheetFeedback.TASK_MISSING -> notificationTaskMissing
-                                        TaskNotificationSheetFeedback.STALE -> notificationStale
-                                    },
-                                )
-                            }
-                        }
-                    },
-                )
-            },
-            onGotIt = {
-                taskNotificationViewModel.gotIt { closeTaskNotificationSheet() }
-            },
-            onEdit = {
-                val taskId = taskNotificationUiState.event?.eventId
-                if (taskId != null) {
-                    closeTaskNotificationSheet()
-                    navController.navigate(Screen.EditTask(taskId))
+        TaskNotificationSheetHost(
+            viewModel = taskNotificationViewModel,
+            event = taskNotificationEvent,
+            onDismiss = onTaskNotificationDismiss,
+            onTaskUpdated = onTaskNotificationWidgetsRefresh,
+            onFeedback = { feedback ->
+                val message = when (feedback) {
+                    TaskNotificationSheetFeedback.SAVED_WARNING -> notificationSavedWarning
+                    TaskNotificationSheetFeedback.OBSOLETE -> notificationObsolete
+                    TaskNotificationSheetFeedback.TASK_MISSING -> notificationTaskMissing
+                    TaskNotificationSheetFeedback.STALE -> notificationStale
                 }
+                snackbarScope.launch { snackbarHostState.showSnackbar(message) }
             },
+            onEdit = { taskId -> navController.navigate(Screen.EditTask(taskId)) },
         )
     }
 
-    sharedIcsImportConfirmationId?.let { payloadId ->
+    sharedIcs.confirmationId?.let { payloadId ->
         AlertDialog(
-            onDismissRequest = { appViewModel.dismissSharedIcsImport(payloadId) },
+            onDismissRequest = { appViewModel.onIntent(AppIntent.DismissSharedIcsImport(payloadId)) },
             title = {
                 Text(stringResource(Res.string.shared_ics_import_confirmation_title))
             },
@@ -2339,12 +2300,12 @@ private fun MainScreen(
                 Text(stringResource(Res.string.shared_ics_import_confirmation_message))
             },
             confirmButton = {
-                TextButton(onClick = { appViewModel.confirmSharedIcsImport(payloadId) }) {
+                TextButton(onClick = { appViewModel.onIntent(AppIntent.ConfirmSharedIcsImport(payloadId)) }) {
                     Text(stringResource(Res.string.import_button))
                 }
             },
             dismissButton = {
-                TextButton(onClick = { appViewModel.dismissSharedIcsImport(payloadId) }) {
+                TextButton(onClick = { appViewModel.onIntent(AppIntent.DismissSharedIcsImport(payloadId)) }) {
                     Text(stringResource(Res.string.cancel))
                 }
             },
@@ -2364,17 +2325,7 @@ private fun MainScreen(
     if (showImportIcs) {
         val importIcsViewModel: ImportIcsViewModel = koinViewModel()
         val pickIcsFile = rememberFileImportLauncher { result ->
-            when (result) {
-                is FileImportResult.Selected -> importIcsViewModel.importFromIcsContent(
-                    result.file.name,
-                    result.file.content,
-                )
-                FileImportResult.Cancelled -> Unit
-                is FileImportResult.Error -> importIcsViewModel.fileSelectionFailed(
-                    reason = result.reason,
-                    detail = result.detail,
-                )
-            }
+            importIcsViewModel.onIntent(ImportIcsIntent.FileResult(result))
         }
         ImportIcsDialog(
             viewModel = importIcsViewModel,
@@ -2387,17 +2338,7 @@ private fun MainScreen(
     if (showImportCsv) {
         val importCsvViewModel: ImportCsvViewModel = koinViewModel()
         val pickCsvFile = rememberFileImportLauncher { result ->
-            when (result) {
-                is FileImportResult.Selected -> importCsvViewModel.importFromCsvContent(
-                    result.file.name,
-                    result.file.content,
-                )
-                FileImportResult.Cancelled -> Unit
-                is FileImportResult.Error -> importCsvViewModel.fileSelectionFailed(
-                    reason = result.reason,
-                    detail = result.detail,
-                )
-            }
+            importCsvViewModel.onIntent(ImportCsvIntent.FileResult(result))
         }
         ImportCsvDialog(
             viewModel = importCsvViewModel,

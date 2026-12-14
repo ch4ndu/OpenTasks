@@ -1,5 +1,6 @@
 package com.udnahc.opentasks.ui.screens
 
+import com.udnahc.opentasks.viewmodel.ConflictReviewIntent
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -92,7 +93,7 @@ class ConflictReviewSheetTest : MainDispatcherRule(UnconfinedTestDispatcher()) {
             }
         }.use { scene ->
             scene.render().close()
-            model.openTask(task.id)
+            model.onIntent(ConflictReviewIntent.OpenTask(task.id))
             scene.render().close()
             scene.render().close()
             assertTrue(scene.showsLabel("Your edit is still open. Resolve the earlier changes here. After they sync, return to the editor and save again."))
@@ -164,8 +165,8 @@ class ConflictReviewSheetTest : MainDispatcherRule(UnconfinedTestDispatcher()) {
                     currentDate = LocalDate(2026, 12, 11),
                     recovery = request.copy,
                     isSaving = state.busy,
-                    onBack = { model.cancelRecovery(request) },
-                    onSave = { model.saveRecovery(request, it) },
+                    onBack = { model.onIntent(ConflictReviewIntent.CancelRecovery(request)) },
+                    onSave = { model.onIntent(ConflictReviewIntent.SaveRecovery(request, it)) },
                 )
             }
         }.use { scene ->
@@ -221,7 +222,7 @@ class ConflictReviewSheetTest : MainDispatcherRule(UnconfinedTestDispatcher()) {
             scene.clickLabel("Save as new task")
             val recovery = assertNotNull(model.state.value.recovery)
             assertSame(draft, recovery.copy.draft)
-            model.cancelRecovery(recovery)
+            model.onIntent(ConflictReviewIntent.CancelRecovery(recovery))
             scene.render().close()
             scene.clickLabel("Close")
             scene.clickLabel("Review changes")

@@ -243,7 +243,7 @@ internal fun WeekStripPage(
         weekDays.forEachIndexed { index, day ->
             val isToday = day.millis == todayMillis
             val isSelected = day.millis == selectedDayMillis
-            val hasTasks = if (isReimagined) calendarDaysByDay[day.dayKey]?.rows?.isNotEmpty() == true else calendarDaysByDay.containsKey(day.dayKey)
+            val hasTasks = calendarDaysByDay[day.dayKey]?.rows?.isNotEmpty() == true
 
             Column(
                 horizontalAlignment = Alignment.CenterHorizontally,

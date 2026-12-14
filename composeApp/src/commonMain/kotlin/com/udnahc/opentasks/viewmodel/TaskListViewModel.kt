@@ -5,7 +5,6 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.udnahc.opentasks.data.auth.AccountBoundaryExecutor
 import com.udnahc.opentasks.data.extensions.startOfDayLocalMillis
-import com.udnahc.opentasks.data.model.AttachmentSummary
 import com.udnahc.opentasks.data.model.Task
 import com.udnahc.opentasks.data.model.TaskListFilter
 import com.udnahc.opentasks.data.model.TaskListViewMode
@@ -26,47 +25,33 @@ import com.udnahc.opentasks.domain.usecase.task.ObserveTasksForFilterUseCase
 import com.udnahc.opentasks.domain.usecase.task.PlainTaskDueTextProvider
 import com.udnahc.opentasks.domain.usecase.task.TaskDueTextProvider
 import com.udnahc.opentasks.domain.usecase.task.sortedFor
-import com.udnahc.opentasks.domain.usecase.task.taskPreviewTexts
-import com.udnahc.opentasks.domain.usecase.task.distinctDueTextInputs
+import com.udnahc.opentasks.domain.usecase.task.TaskDueStyle
+import com.udnahc.opentasks.domain.usecase.task.TaskRowProjector
 import com.udnahc.opentasks.domain.time.LocalDaySignal
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.IO
-import kotlinx.coroutines.flow.catch
-import kotlinx.coroutines.flow.onStart
-import kotlinx.coroutines.flow.transform
-import kotlinx.coroutines.flow.update
-import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.SharingStarted
-import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.flow.combine
-import kotlinx.coroutines.flow.flatMapLatest
-import kotlinx.coroutines.flow.flowOf
-import kotlinx.coroutines.flow.flowOn
-import kotlinx.coroutines.flow.map
-import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.flow.*
 import kotlinx.coroutines.launch
 import kotlinx.datetime.LocalDate
 
 private val log = logging("TaskListViewModel")
 
-enum class TaskListLoadState { LOADING, READY, ERROR }
-
 @OptIn(ExperimentalCoroutinesApi::class)
 class TaskListViewModel(
     val filter: TaskListFilter,
-    observeTasksForFilter: ObserveTasksForFilterUseCase,
-    observeAllCategories: ObserveAllCategoriesUseCase,
+    private val observeTasksForFilter: ObserveTasksForFilterUseCase,
+    private val observeAllCategories: ObserveAllCategoriesUseCase,
     toggleTaskCompleteAction: ToggleTaskCompleteAction,
     private val toggleTaskStarredAction: ToggleTaskStarredAction,
-    observeTaskSortOption: ObserveTaskSortOptionUseCase,
+    private val observeTaskSortOption: ObserveTaskSortOptionUseCase,
     private val saveTaskSortOptionAction: SaveTaskSortOptionAction,
-    observeTaskListViewMode: ObserveTaskListViewModeUseCase,
+    private val observeTaskListViewMode: ObserveTaskListViewModeUseCase,
     private val saveTaskListViewModeAction: SaveTaskListViewModeAction,
     private val updateTaskStatusAction: UpdateTaskStatusAction,
-    observeTaskImageSummaries: ObserveTaskImageSummariesUseCase,
-    localDaySignal: LocalDaySignal,
+    private val observeTaskImageSummaries: ObserveTaskImageSummariesUseCase,
+    private val localDaySignal: LocalDaySignal,
     private val taskDueTextProvider: TaskDueTextProvider = PlainTaskDueTextProvider,
     accountBoundaryExecutor: AccountBoundaryExecutor? = null,
 ) : ViewModel() {
@@ -110,145 +95,108 @@ class TaskListViewModel(
     val taskPendingSeriesChoice = completionHandler.taskPendingSeriesChoice
 
     private val readGeneration = MutableStateFlow(0L)
-    private val readStates = MutableStateFlow(mapOf(
-        "tasks" to TaskListLoadState.LOADING,
-        "sort" to TaskListLoadState.LOADING,
-        "mode" to TaskListLoadState.LOADING,
-        "category" to if (filter is TaskListFilter.Category) TaskListLoadState.LOADING else TaskListLoadState.READY,
-        "images" to TaskListLoadState.LOADING,
-    ))
-    private fun readStatus(source: String, status: TaskListLoadState) {
-        readStates.update { it + (source to status) }
-    }
-    fun retryLoad() {
-        readStates.update { states -> states.mapValues { (source, _) ->
-            if (source == "category" && filter !is TaskListFilter.Category) TaskListLoadState.READY else TaskListLoadState.LOADING
-        } }
-        readGeneration.value += 1L
-    }
-
-    val tasksForSelectedCategory: StateFlow<List<Task>> = readGeneration.flatMapLatest {
-        observeTasksForFilter(filter)
-            .onStart { readStatus("tasks", TaskListLoadState.LOADING) }
-            .transform { value -> emit(value); readStatus("tasks", TaskListLoadState.READY) }
-            .catch { error ->
-                if (error is CancellationException) throw error
-                readStatus("tasks", TaskListLoadState.ERROR)
-            }
-    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
-
-    val categoryName: StateFlow<String> = if (filter is TaskListFilter.Category) {
-        readGeneration.flatMapLatest {
-            observeAllCategories()
-                .map { categories -> categories.find { it.id == filter.id }?.name.orEmpty() }
-                .onStart { readStatus("category", TaskListLoadState.LOADING) }
-                .transform { value -> emit(value); readStatus("category", TaskListLoadState.READY) }
-                .catch { error ->
-                    if (error is CancellationException) throw error
-                    readStatus("category", TaskListLoadState.ERROR)
-                }
-        }.flowOn(Dispatchers.Default).stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), "")
-    } else MutableStateFlow("")
-
-    val sortOption: StateFlow<TaskSortOption> = readGeneration.flatMapLatest {
-        observeTaskSortOption()
-            .onStart { readStatus("sort", TaskListLoadState.LOADING) }
-            .transform { value -> emit(value); readStatus("sort", TaskListLoadState.READY) }
-            .catch { error ->
-                if (error is CancellationException) throw error
-                readStatus("sort", TaskListLoadState.ERROR)
-            }
-    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), TaskSortOption.RECENTLY_UPDATED)
-
-    val viewMode: StateFlow<TaskListViewMode> = readGeneration.flatMapLatest {
-        observeTaskListViewMode()
-            .onStart { readStatus("mode", TaskListLoadState.LOADING) }
-            .transform { value -> emit(value); readStatus("mode", TaskListLoadState.READY) }
-            .catch { error ->
-                if (error is CancellationException) throw error
-                readStatus("mode", TaskListLoadState.ERROR)
-            }
-    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), TaskListViewMode.LIST)
-
-    val taskImageSummaries: StateFlow<Map<String, AttachmentSummary>> = combine(viewMode, readGeneration) { mode, _ -> mode }
-        .flatMapLatest { mode ->
-            if (mode == TaskListViewMode.LIST) {
-                observeTaskImageSummaries()
-                    .onStart { readStatus("images", TaskListLoadState.LOADING) }
-                    .transform { value -> emit(value); readStatus("images", TaskListLoadState.READY) }
-                    .catch { error ->
-                        if (error is CancellationException) throw error
-                        readStatus("images", TaskListLoadState.ERROR)
-                    }
-            } else flowOf(emptyMap())
-        }.flowOn(Dispatchers.Default)
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyMap())
-
-    private val requiredReads = combine(tasksForSelectedCategory, categoryName, sortOption, viewMode, taskImageSummaries) { _, _, _, mode, _ -> mode }
-    val loadState: StateFlow<TaskListLoadState> = combine(requiredReads, readStates) { mode, states ->
-        val active = states.filterKeys { it != "images" || mode == TaskListViewMode.LIST }.values
-        when {
-            TaskListLoadState.ERROR in active -> TaskListLoadState.ERROR
-            TaskListLoadState.LOADING in active -> TaskListLoadState.LOADING
-            else -> TaskListLoadState.READY
-        }
-    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), TaskListLoadState.LOADING)
-
-    val taskContentPreviews: StateFlow<Map<String, String>> = tasksForSelectedCategory
-        .taskPreviewTexts()
-        .flowOn(Dispatchers.Default)
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyMap())
-
     private val formattingContexts = localDaySignal.formattingContexts { taskDueTextProvider.formattingContextKey }
 
-    val taskDueTextById: StateFlow<Map<String, String>> = combine(
-        tasksForSelectedCategory.distinctDueTextInputs(), formattingContexts,
-    ) { tasks, _ -> tasks.associate { task -> task.id to taskDueTextProvider.listDueText(task) } }
-        .flowOn(Dispatchers.Default)
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyMap())
-
-    val boardTaskDueTextById: StateFlow<Map<String, String>> = combine(
-        tasksForSelectedCategory.distinctDueTextInputs(), formattingContexts,
-    ) { tasks, _ -> tasks.associate { task -> task.id to taskDueTextProvider.matrixDueText(task) } }
-        .flowOn(Dispatchers.Default)
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyMap())
-
-    @OptIn(ExperimentalCoroutinesApi::class)
-    val listProjection: StateFlow<ListProjection> = viewMode
-        .flatMapLatest { mode ->
-            if (mode == TaskListViewMode.LIST) {
-                combine(tasksForSelectedCategory, sortOption, localDaySignal.dates) { tasks, sort, today ->
-                    val active = tasks.filter { it.status != TaskStatus.DONE }
-                    ListProjection(
-                        completedTasks = tasks.filter { it.status == TaskStatus.DONE },
-                        groupedActiveTasks = groupActiveTasks(active.sortedFor(sort), today),
-                    )
-                }
-            } else {
-                flowOf(ListProjection())
-            }
-        }
-        .flowOn(Dispatchers.Default)
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), ListProjection())
-
-    fun toggleComplete(task: Task) {
-        if (loadState.value != TaskListLoadState.READY) return
-        completionHandler.toggleComplete(
-            task.id,
-            task.status,
-            task.recurrenceType,
-            task.deadline,
+    private data class Read(
+        val generation: Long,
+        val mode: TaskListViewMode?,
+        val status: TaskListLoadState,
+        val content: TaskListState? = null,
+    ) {
+        fun render(previous: TaskListState): TaskListState = content ?: TaskListState(
+            loadState = status,
+            viewMode = mode ?: previous.viewMode,
+            categoryName = previous.categoryName,
+            sortOption = previous.sortOption,
         )
     }
-    fun completeOccurrence() { if (loadState.value == TaskListLoadState.READY) completionHandler.completeOccurrence() }
-    fun completeSeries() { if (loadState.value == TaskListLoadState.READY) completionHandler.completeSeries() }
-    fun dismissSeriesChoice() = completionHandler.dismissSeriesChoice()
 
-    fun consumeTaskMutationFailureEvent(event: TaskMutationFailureEvent): Boolean =
-        taskMutationFailureEvents.consume(event)
+    val state: StateFlow<TaskListState> = readGeneration.flatMapLatest { generation ->
+        flow {
+            emit(Read(generation, null, TaskListLoadState.LOADING))
+            emitAll(observeTaskListViewMode().distinctUntilChanged().flatMapLatest { mode ->
+                // A list-only failure must leave the mode preference subscribed.
+                flow {
+                    emit(Read(generation, mode, TaskListLoadState.LOADING))
+                    projectMode(mode).collect { emit(Read(generation, mode, TaskListLoadState.READY, it)) }
+                }.catch { error ->
+                    if (error is CancellationException) throw error
+                    emit(Read(generation, mode, TaskListLoadState.ERROR))
+                }
+            }.buffer(0))
+        }.catch { error ->
+            if (error is CancellationException) throw error
+            emit(Read(generation, null, TaskListLoadState.ERROR))
+        }
+    }.buffer(0)
+        .flowOn(Dispatchers.Default)
+        .filter { it.generation == readGeneration.value }
+        .runningFold(TaskListState()) { previous, read -> read.render(previous) }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000, 0), TaskListState())
 
-    fun toggleStar(task: Task) {
-        if (loadState.value != TaskListLoadState.READY) return
+    private fun projectMode(mode: TaskListViewMode): Flow<TaskListState> {
+        val list = mode == TaskListViewMode.LIST
+        val categoryName = if (filter is TaskListFilter.Category) {
+            observeAllCategories().map { categories -> categories.find { it.id == filter.id }?.name.orEmpty() }
+                .distinctUntilChanged()
+        } else flowOf("")
+        val projector = TaskRowProjector(taskDueTextProvider)
+        val tasks = observeTasksForFilter.displayRows(filter, includeContent = list)
+        val rows = combine(tasks, formattingContexts) { items, context ->
+            val style = if (list) TaskDueStyle.LIST else TaskDueStyle.MATRIX
+            items to projector.project(items, style, context, includePreviews = list)
+        }
+        val content = if (list) {
+            combine(rows, observeTaskSortOption(), localDaySignal.dates) { (items, texts), sort, today ->
+                val (completed, active) = items.partition { it.status == TaskStatus.DONE }
+                TaskListState(
+                    loadState = TaskListLoadState.READY,
+                    viewMode = mode,
+                    sortOption = sort,
+                    listProjection = ListProjection(completed, groupActiveTasks(active.sortedFor(sort), today)),
+                    previews = texts.previews,
+                    dueText = texts.dueTexts,
+                )
+            }.withTaskImages(observeTaskImageSummaries, { it.dueText.keys }) { state, summaries ->
+                state.copy(images = summaries)
+            }
+        } else {
+            combine(rows, observeTaskSortOption()) { (items, texts), sort ->
+                TaskListState(
+                    loadState = TaskListLoadState.READY,
+                    viewMode = mode,
+                    sortOption = sort,
+                    tasksByStatus = boardColumns(items, sort),
+                    dueText = texts.dueTexts,
+                )
+            }
+        }
+        return combine(content, categoryName) { state, name -> state.copy(categoryName = name) }
+    }
+
+    fun onIntent(intent: TaskListIntent): Boolean {
+        when (intent) {
+            TaskListIntent.Retry -> readGeneration.update { it + 1 }
+            is TaskListIntent.SetSortOption -> setSortOption(intent.option)
+            is TaskListIntent.SetViewMode -> setViewMode(intent.mode)
+            is TaskListIntent.ToggleComplete -> toggleComplete(intent.task)
+            is TaskListIntent.ToggleStar -> toggleStar(intent.task)
+            is TaskListIntent.MoveToStatus -> moveTaskToStatus(intent.task, intent.status)
+            is TaskListIntent.ResolveSeries -> if (state.value.loadState == TaskListLoadState.READY) {
+                completionHandler.resolve(intent.response)
+            }
+            is TaskListIntent.ConsumeFailure -> return taskMutationFailureEvents.consume(intent.event)
+        }
+        return true
+    }
+
+    private fun toggleComplete(task: Task) {
+        if (state.value.loadState != TaskListLoadState.READY) return
+        completionHandler.toggleComplete(task.id, task.status, task.recurrenceType, task.deadline)
+    }
+
+    private fun toggleStar(task: Task) {
+        if (state.value.loadState != TaskListLoadState.READY) return
         val starred = !task.isStarred
         mutationLauncher.launch(
             onBoundaryRejected = {
@@ -269,7 +217,7 @@ class TaskListViewModel(
         }
     }
 
-    fun setSortOption(option: TaskSortOption) {
+    private fun setSortOption(option: TaskSortOption) {
         viewModelScope.launch(Dispatchers.IO) {
             try {
                 saveTaskSortOptionAction(option)
@@ -281,16 +229,7 @@ class TaskListViewModel(
         }
     }
 
-    val tasksByStatus: StateFlow<Map<TaskStatus, List<Task>>> =
-        combine(tasksForSelectedCategory, sortOption) { tasks, sort ->
-            TaskStatus.entries.associateWith { status ->
-                tasks.filter { it.status == status }.sortedFor(sort)
-            }
-        }
-            .flowOn(Dispatchers.Default)
-            .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyMap())
-
-    fun setViewMode(mode: TaskListViewMode) {
+    private fun setViewMode(mode: TaskListViewMode) {
         viewModelScope.launch(Dispatchers.IO) {
             try {
                 saveTaskListViewModeAction(mode)
@@ -302,11 +241,11 @@ class TaskListViewModel(
         }
     }
 
-    fun moveTaskToStatus(
+    private fun moveTaskToStatus(
         task: Task,
         targetStatus: TaskStatus
     ) {
-        if (loadState.value != TaskListLoadState.READY || targetStatus == task.status) return
+        if (state.value.loadState != TaskListLoadState.READY || targetStatus == task.status) return
         if (targetStatus == TaskStatus.DONE && task.status != TaskStatus.DONE) {
             toggleComplete(task)
         } else {
@@ -336,8 +275,7 @@ class TaskListViewModel(
     ): List<SectionGroup> {
         val startOfToday =
             startOfDayLocalMillis(today.year, today.monthNumber, today.dayOfMonth)
-        val overdueTasks = tasks.filter { it.deadline != null && it.deadline < startOfToday }
-        val upcomingTasks = tasks.filterNot { it.deadline != null && it.deadline < startOfToday }
+        val (overdueTasks, upcomingTasks) = tasks.partition { it.deadline != null && it.deadline < startOfToday }
 
         return buildList {
             if (overdueTasks.isNotEmpty()) {

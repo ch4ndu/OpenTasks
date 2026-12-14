@@ -1,5 +1,6 @@
 package com.udnahc.opentasks.viewmodel
 
+import androidx.lifecycle.viewModelScope
 import app.cash.turbine.ReceiveTurbine
 import app.cash.turbine.test
 import com.udnahc.opentasks.data.extensions.dayKey
@@ -33,10 +34,13 @@ import com.udnahc.opentasks.testutil.testCountdown
 import com.udnahc.opentasks.testutil.testTask
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.UnconfinedTestDispatcher
 import kotlinx.coroutines.test.advanceTimeBy
@@ -58,9 +62,10 @@ class CalendarViewModelProjectionTest : MainDispatcherRule() {
             val taskSubscriptions = AtomicInteger()
             val categorySubscriptions = AtomicInteger()
             val repository = object : TaskRepository by FakeTaskRepository() {
-                override fun getAllTasks() = flow {
+                override fun observeCalendarTasks() = flow {
                     val subscription = taskSubscriptions.incrementAndGet()
-                    emit(listOf(testTask(id = "task", deadline = startOfDayLocalMillis(2026, 5, 4))))
+                    val task = testTask(id = "task", deadline = startOfDayLocalMillis(2026, 5, 4))
+                    emit(FakeTaskRepository(listOf(task)).observeCalendarTasks().first())
                     if (subscription == 1) {
                         failure.await()
                         error("Injected read failure")
@@ -79,20 +84,20 @@ class CalendarViewModelProjectionTest : MainDispatcherRule() {
                 settingsRepository = FakeAppSettingsRepository(mapOf("calendar_view_preference" to mode.name)),
                 localDaySignal = LocalDaySignal(currentDate = { LocalDate(2026, 5, 4) }),
             )
-            val renders = backgroundScope.launch(UnconfinedTestDispatcher(testScheduler)) { viewModel.calendarRenderState.collect() }
-            viewModel.loadState.test {
+            val renders = backgroundScope.launch(UnconfinedTestDispatcher(testScheduler)) { viewModel.state.collect() }
+            viewModel.state.map { it.loadState }.test {
                 while (awaitItem() != CalendarLoadState.READY) Unit
                 advanceTimeBy(6_000)
                 runCurrent()
                 failure.complete(Unit)
                 while (awaitItem() != CalendarLoadState.ERROR) Unit
                 val readsBeforeRetry = taskSubscriptions.get()
-                viewModel.retryLoad()
+                viewModel.onIntent(CalendarIntent.Retry)
                 while (awaitItem() != CalendarLoadState.READY) Unit
                 assertEquals(CalendarLoadState.READY, calendarLoadStateForView(
-                    viewModel.loadState.value, viewModel.categoryLoadState.value, mode, reimagined = false,
+                    viewModel.state.value.loadState, viewModel.categories.value.loadState, mode, reimagined = false,
                 ))
-                assertEquals(CalendarLoadState.LOADING, viewModel.categoryLoadState.value)
+                assertEquals(CalendarLoadState.LOADING, viewModel.categories.value.loadState)
                 assertEquals(0, categorySubscriptions.get())
                 // Retry must restart the read. WhileSubscribed may also restart it while
                 // real Default-dispatcher cancellation overlaps virtual sharing timeouts.
@@ -101,6 +106,34 @@ class CalendarViewModelProjectionTest : MainDispatcherRule() {
             }
             renders.cancel()
         }
+    }
+
+    @Test
+    fun reopenedRecurrenceIgnoresResponsesFromThePreviousDialogForTheSameOccurrence() = runTest(dispatcher) {
+        val task = testTask(deadline = startOfDayLocalMillis(2026, 5, 4), recurrenceType = RecurrenceType.DAILY)
+        val tasks = FakeTaskRepository(listOf(task))
+        val model = calendarViewModel(
+            taskRepository = tasks,
+            settingsRepository = FakeAppSettingsRepository(),
+            localDaySignal = LocalDaySignal(currentDate = { LocalDate(2026, 5, 4) }),
+        )
+        model.onIntent(CalendarIntent.ToggleComplete(task))
+        val old = requireNotNull(model.taskPendingSeriesChoice.value)
+        model.onIntent(CalendarIntent.DismissChoice(old))
+        model.onIntent(CalendarIntent.ToggleComplete(task))
+        val current = requireNotNull(model.taskPendingSeriesChoice.value)
+        assertEquals(old, current)
+        assertTrue(old !== current)
+        model.onIntent(CalendarIntent.DismissChoice(old))
+        model.onIntent(CalendarIntent.CompleteOccurrence(old))
+        model.onIntent(CalendarIntent.CompleteSeries(old))
+        runCurrent()
+        assertTrue(current === model.taskPendingSeriesChoice.value)
+        assertEquals(0, tasks.mutateExistingCalls)
+        model.onIntent(CalendarIntent.CompleteOccurrence(current))
+        runCurrent()
+        assertEquals(startOfDayLocalMillis(2026, 5, 5), tasks.tasks.single().deadline)
+        assertEquals(null, model.taskPendingSeriesChoice.value)
     }
 
     @Test
@@ -134,12 +167,12 @@ class CalendarViewModelProjectionTest : MainDispatcherRule() {
             settingsRepository = FakeAppSettingsRepository(),
             localDaySignal = LocalDaySignal(currentDate = { LocalDate(2026, 5, 4) }),
         )
-        backgroundScope.launch(UnconfinedTestDispatcher(testScheduler)) { viewModel.categoryNames.collect() }
-        combine(viewModel.loadState, viewModel.categoryLoadState, viewModel.calendarRenderState) { content, categoryState, render ->
-            calendarLoadStateForView(content, categoryState, render.viewPreference, reimagined = false)
+        backgroundScope.launch(UnconfinedTestDispatcher(testScheduler)) { viewModel.categories.collect() }
+        combine(viewModel.state, viewModel.categories) { state, categories ->
+            calendarLoadStateForView(state.loadState, categories.loadState, state.render.viewPreference, reimagined = false)
         }.test {
             while (awaitItem() != CalendarLoadState.ERROR) Unit
-            viewModel.retryLoad()
+            viewModel.onIntent(CalendarIntent.Retry)
             while (awaitItem() != CalendarLoadState.READY) Unit
             assertEquals(2, subscriptions)
             cancelAndIgnoreRemainingEvents()
@@ -163,7 +196,7 @@ class CalendarViewModelProjectionTest : MainDispatcherRule() {
             localDaySignal = signal,
             formatter = formatter,
         )
-        viewModel.calendarRenderState.test {
+        viewModel.state.map { it.render }.test {
             awaitMatching { it.timelineHourLabels.firstOrNull() == "first-hour-0" }
             context = "changed"
             signal.refresh()
@@ -185,9 +218,9 @@ class CalendarViewModelProjectionTest : MainDispatcherRule() {
         val failure = CompletableDeferred<Unit>()
         var subscriptions = 0
         val repository = object : TaskRepository by FakeTaskRepository() {
-            override fun getAllTasks() = flow {
+            override fun observeCalendarTasks() = flow {
                 subscriptions += 1
-                emit(listOf(task))
+                emit(FakeTaskRepository(listOf(task)).observeCalendarTasks().first())
                 if (subscriptions == 1) {
                     failure.await()
                     error("Injected read failure")
@@ -199,20 +232,129 @@ class CalendarViewModelProjectionTest : MainDispatcherRule() {
             settingsRepository = FakeAppSettingsRepository(),
             localDaySignal = LocalDaySignal(currentDate = { LocalDate(2026, 5, 4) }),
         )
-        backgroundScope.launch(UnconfinedTestDispatcher(testScheduler)) { viewModel.calendarRenderState.collect() }
-        backgroundScope.launch(UnconfinedTestDispatcher(testScheduler)) { viewModel.categoryNames.collect() }
+        backgroundScope.launch(UnconfinedTestDispatcher(testScheduler)) { viewModel.state.collect() }
+        backgroundScope.launch(UnconfinedTestDispatcher(testScheduler)) { viewModel.categories.collect() }
 
-        viewModel.loadState.test {
+        viewModel.state.map { it.loadState }.test {
             while (awaitItem() != CalendarLoadState.READY) Unit
-            viewModel.calendarRenderState.first { it.calendarDaysByDay[key]?.rows?.isNotEmpty() == true }
-            assertEquals("retained", viewModel.calendarRenderState.value.calendarDaysByDay.getValue(key).rows.single().task.id)
+            viewModel.state.map { it.render }.first { it.calendarDaysByDay[key]?.rows?.isNotEmpty() == true }
+            assertEquals("retained", viewModel.state.value.render.calendarDaysByDay.getValue(key).rows.single().task.id)
             failure.complete(Unit)
             while (awaitItem() != CalendarLoadState.ERROR) Unit
-            assertEquals("retained", viewModel.calendarRenderState.value.calendarDaysByDay.getValue(key).rows.single().task.id)
-            viewModel.retryLoad()
+            assertEquals("retained", viewModel.state.value.render.calendarDaysByDay.getValue(key).rows.single().task.id)
+            viewModel.onIntent(CalendarIntent.Retry)
             while (awaitItem() != CalendarLoadState.READY) Unit
             assertEquals(2, subscriptions)
             cancelAndIgnoreRemainingEvents()
+        }
+    }
+
+    @Test
+    fun movingViewportReusesTheReadAndKeepsClassicStartsSeparateFromReimaginedSpans() = runTest(dispatcher) {
+        val today = startOfDayLocalMillis(2026, 5, 4)
+        val start = today + 22 * MILLIS_PER_HOUR
+        val end = startOfDayLocalMillis(2026, 5, 7)
+        val tasks = FakeTaskRepository(listOf(testTask(id = "span", deadline = start, endDeadline = end)))
+        val model = calendarViewModel(
+            taskRepository = tasks,
+            settingsRepository = FakeAppSettingsRepository(mapOf("calendar_view_preference" to CalendarViewPreference.DAY.name)),
+            localDaySignal = LocalDaySignal(currentDate = { LocalDate(2026, 5, 4) }),
+        )
+        val pages = CalendarPages(day = DAY_PAGER_CENTRE + 2)
+        model.state.map { it.render }.test {
+            val initial = awaitMatching { it.taskDayKeys == setOf(dayKey(today)) }
+            assertEquals(start, initial.calendarDaysByDay.getValue(dayKey(today)).rows.single().task.deadline)
+            model.onIntent(CalendarIntent.Viewport(pages))
+            assertTrue(awaitItem().taskDayKeys.isEmpty())
+            model.onIntent(CalendarIntent.Viewport(pages.copy(reimagined = true)))
+            val continued = awaitItem()
+            assertEquals(setOf(dayKey(today) + 1, dayKey(today) + 2), continued.taskDayKeys)
+            assertEquals(start, continued.calendarDaysByDay.getValue(dayKey(today) + 2).rows.single().task.deadline)
+            assertEquals(1, tasks.allTasksSubscriptionCount)
+            cancelAndIgnoreRemainingEvents()
+        }
+    }
+
+    @Test
+    fun yearRetryObservesOnlyOccupancyAndPagingClipsOvernightSpansWithoutResubscribing() = runTest(dispatcher) {
+        val start = startOfDayLocalMillis(2024, 12, 31) + 23 * MILLIS_PER_HOUR
+        val end = startOfDayLocalMillis(2025, 1, 2)
+        val tasks = FakeTaskRepository(listOf(testTask(deadline = start, endDeadline = end)))
+        var subscriptions = 0
+        val repository = object : TaskRepository by tasks {
+            override fun observeCalendarTasks() = error("Year must not read rows")
+            override fun observeCalendarSpans() = flow {
+                if (++subscriptions == 1) error("Injected occupancy failure")
+                emit(tasks.observeCalendarSpans().first())
+            }
+        }
+        val model = calendarViewModel(
+            taskRepository = repository,
+            settingsRepository = FakeAppSettingsRepository(mapOf("calendar_view_preference" to CalendarViewPreference.YEAR.name)),
+            localDaySignal = LocalDaySignal(currentDate = { LocalDate(2026, 5, 4) }),
+        )
+        model.state.test {
+            val failed = awaitMatching { it.loadState != CalendarLoadState.LOADING }
+            assertEquals(CalendarLoadState.ERROR, failed.loadState)
+            assertEquals(CalendarViewPreference.YEAR, failed.render.viewPreference)
+            assertTrue(failed.render.calendarDaysByDay.isEmpty())
+            assertTrue(failed.render.taskDayKeys.isEmpty())
+            model.onIntent(CalendarIntent.Retry)
+            val recovered = awaitMatching { it.loadState != CalendarLoadState.LOADING }
+            assertEquals(CalendarLoadState.READY, recovered.loadState)
+            assertEquals(CalendarViewPreference.YEAR, recovered.render.viewPreference)
+            assertTrue(recovered.render.taskDayKeys.isEmpty())
+            model.onIntent(CalendarIntent.Viewport(CalendarPages(reimagined = true)))
+            assertEquals(setOf(dayKey(start) + 1), awaitItem().render.taskDayKeys)
+            model.onIntent(CalendarIntent.Viewport(CalendarPages(year = YEAR_PAGER_CENTRE - 1)))
+            assertEquals(setOf(dayKey(start)), awaitItem().render.taskDayKeys)
+            assertEquals(2, subscriptions)
+            cancelAndIgnoreRemainingEvents()
+        }
+    }
+
+    @Test
+    fun failedYearSwitchDropsMonthRowsAndRetryRestoresOnlyOccupancy() = runTest(dispatcher) {
+        val start = startOfDayLocalMillis(2026, 5, 4)
+        val tasks = FakeTaskRepository(listOf(testTask(id = "month-row", deadline = start)))
+        var reads = 0
+        val repository = object : TaskRepository by tasks {
+            override fun observeCalendarSpans() = flow {
+                if (++reads == 1) error("Injected occupancy failure")
+                emit(tasks.observeCalendarSpans().first())
+            }
+        }
+        val model = calendarViewModel(
+            taskRepository = repository,
+            settingsRepository = FakeAppSettingsRepository(mapOf("calendar_view_preference" to CalendarViewPreference.MONTH.name)),
+            localDaySignal = LocalDaySignal(currentDate = { LocalDate(2026, 5, 4) }),
+        )
+        try {
+            model.state.test {
+                val month = awaitMatching { it.loadState == CalendarLoadState.READY }.render
+                assertEquals(CalendarViewPreference.MONTH, month.viewPreference)
+                assertEquals(setOf(dayKey(start)), month.taskDayKeys)
+                assertEquals("month-row", month.selectedDayProjection.rows.single().task.id)
+
+                assertTrue(model.onIntent(CalendarIntent.SaveView(CalendarViewPreference.YEAR)).await())
+                val failed = awaitMatching { it.loadState != CalendarLoadState.LOADING }
+                assertEquals(CalendarLoadState.ERROR, failed.loadState)
+                assertEquals(CalendarViewPreference.YEAR, failed.render.viewPreference)
+                assertTrue(failed.render.calendarDaysByDay.isEmpty())
+                assertTrue(failed.render.selectedDayProjection.rows.isEmpty())
+                assertTrue(failed.render.taskDayKeys.isEmpty())
+
+                model.onIntent(CalendarIntent.Retry)
+                val recovered = awaitMatching { it.loadState != CalendarLoadState.LOADING }
+                assertEquals(CalendarLoadState.READY, recovered.loadState)
+                assertEquals(CalendarViewPreference.YEAR, recovered.render.viewPreference)
+                assertEquals(setOf(dayKey(start)), recovered.render.taskDayKeys)
+                assertTrue(recovered.render.calendarDaysByDay.isEmpty())
+                assertEquals(2, reads)
+                cancelAndIgnoreRemainingEvents()
+            }
+        } finally {
+            model.viewModelScope.coroutineContext.job.cancelAndJoin()
         }
     }
 
@@ -224,17 +366,27 @@ class CalendarViewModelProjectionTest : MainDispatcherRule() {
         val settings = FakeAppSettingsRepository(
             mapOf("calendar_view_preference" to CalendarViewPreference.YEAR.name),
         )
+        val releaseRows = CompletableDeferred<Unit>()
+        val tasks = FakeTaskRepository(listOf(testTask(id = "task", deadline = dayStart)))
+        val repository = object : TaskRepository by tasks {
+            override fun observeCalendarTasks() = flow {
+                releaseRows.await()
+                emit(tasks.observeCalendarTasks().first())
+            }
+        }
         val viewModel = calendarViewModel(
-            taskRepository = FakeTaskRepository(listOf(testTask(id = "task", deadline = dayStart))),
+            taskRepository = repository,
             settingsRepository = settings,
             localDaySignal = LocalDaySignal(currentDate = { LocalDate(2026, 5, 4) }),
             formatter = formatter,
         )
 
-        viewModel.calendarRenderState.test {
-            val year = awaitMatching {
-                it.viewPreference == CalendarViewPreference.YEAR && it.taskDayKeys == setOf(dayKey)
-            }
+        viewModel.state.test {
+            val initial = awaitMatching { it.loadState != CalendarLoadState.LOADING }
+            assertEquals(CalendarLoadState.READY, initial.loadState)
+            val year = initial.render
+            assertEquals(CalendarViewPreference.YEAR, year.viewPreference)
+            assertEquals(setOf(dayKey), year.taskDayKeys)
             assertTrue(year.calendarDaysByDay.isEmpty())
             assertTrue(year.timelineHourLabels.isEmpty())
             assertEquals(0, formatter.nonHourFormatCalls)
@@ -243,7 +395,15 @@ class CalendarViewModelProjectionTest : MainDispatcherRule() {
             settings.setValue("calendar_view_preference", CalendarViewPreference.DAY.name)
             runCurrent()
 
-            val day = awaitItem()
+            val loading = awaitItem()
+            assertEquals(CalendarLoadState.LOADING, loading.loadState)
+            assertEquals(CalendarViewPreference.DAY, loading.render.viewPreference)
+            assertTrue(loading.render.taskDayKeys.isEmpty())
+            assertTrue(loading.render.calendarDaysByDay.isEmpty())
+            releaseRows.complete(Unit)
+            val ready = awaitItem()
+            assertEquals(CalendarLoadState.READY, ready.loadState)
+            val day = ready.render
             assertEquals(CalendarViewPreference.DAY, day.viewPreference)
             assertEquals(LocalDate(2026, 5, 4), day.today)
             assertEquals(setOf(dayKey), day.taskDayKeys)
@@ -272,7 +432,7 @@ class CalendarViewModelProjectionTest : MainDispatcherRule() {
             localDaySignal = localDaySignal,
         )
 
-        viewModel.calendarRenderState.test {
+        viewModel.state.map { it.render }.test {
             val initial = awaitMatching { render ->
                 render.today == currentDay && render.hasOnlyCountdownOn(currentDay)
             }
@@ -313,7 +473,7 @@ class CalendarViewModelProjectionTest : MainDispatcherRule() {
             localDaySignal = localDaySignal,
         )
 
-        viewModel.calendarRenderState.test {
+        viewModel.state.map { it.render }.test {
             val initial = awaitMatching { render -> render.hasOnlyCountdownOn(currentDay) }
             assertCoherentDailyCountdown(initial, currentDay)
             cancelAndIgnoreRemainingEvents()
@@ -324,7 +484,7 @@ class CalendarViewModelProjectionTest : MainDispatcherRule() {
         currentDay = LocalDate(2026, 5, 5)
         localDaySignal.refresh()
 
-        viewModel.calendarRenderState.test {
+        viewModel.state.map { it.render }.test {
             val retained = awaitItem()
             assertCoherentDailyCountdown(retained, LocalDate(2026, 5, 4))
             runCurrent()
@@ -379,9 +539,7 @@ class CalendarViewModelProjectionTest : MainDispatcherRule() {
         assertFalse(render.timelineHourLabels.isEmpty())
     }
 
-    private suspend fun ReceiveTurbine<CalendarRenderState>.awaitMatching(
-        predicate: (CalendarRenderState) -> Boolean,
-    ): CalendarRenderState {
+    private suspend fun <T> ReceiveTurbine<T>.awaitMatching(predicate: (T) -> Boolean): T {
         repeat(10) {
             val item = awaitItem()
             if (predicate(item)) return item

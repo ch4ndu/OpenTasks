@@ -19,7 +19,8 @@ Load this for Room, DAOs, repositories, migrations, sync, import/export, reminde
 - Deletes are soft deletes: update the entity with `isDeleted = true` and `isSynced = false`.
 - Countdown updates reread raw persisted truth under the account mutation gate, reject missing or deleted rows, and overlay editor fields while preserving identity, sync identity, completion state, and raw UTC creation time. Enforce strictly increasing stored UTC update time after converting the submitted timestamp; a pseudo-local round trip cannot preserve every instant in a repeated daylight-saving hour.
 - A retained soft-delete path must stamp `updatedAt` with `localNow()` before storage conversion. Remove repository delete methods with no callers rather than retaining stale write paths.
-- Read `Flow`s apply `distinctUntilChanged()` after timestamp conversion so Room re-emissions with identical content (for example sync-only `isSynced`/`updatedAt` churn) do not propagate to ViewModels or trigger recomposition.
+- Treat task display projections as partial records. Reload authoritative data before editing or writing. Keep timestamp conversion in repositories and use the dedicated link counts and active IDs for consumers that need only membership.
+- Read `Flow`s apply `distinctUntilChanged()` after timestamp conversion so Room re-emissions with identical content do not propagate to ViewModels or trigger recomposition.
 
 ## Date/Time
 
@@ -96,7 +97,7 @@ Load this for Room, DAOs, repositories, migrations, sync, import/export, reminde
 - Repositories trigger sync automatically on inserts, updates, and deletes.
 - Local-only Clear Local Data runs under `AccountMutationGate`, first persists and publishes `LOCAL_CLEAR/PRE_RESET`, then rejects sync, atomically replaces Room with a pristine unbound cache, and persists `FILES_PENDING`. Attachment cleanup is retried from `FILES_PENDING`; only success clears credentials/transition and publishes `SignedOut`. Never cancel this transition as though it were an uncommitted account switch.
 - ViewModels and ordinary Actions should not call `TriggerSyncAction`.
-- Approved direct sync triggers in either remote mode are Settings “Sync Now”, app resume sync, widget refresh callbacks, and `AppViewModel.triggerSync()` for pull-to-refresh. Local-only UI must not install the network pull-to-refresh wrapper or report sync progress/success.
+- Approved direct sync triggers in either remote mode are Settings “Sync Now”, app resume sync, widget refresh callbacks, and `AppIntent.TriggerSync` for pull-to-refresh. Local-only UI must not install the network pull-to-refresh wrapper or report sync progress/success.
 - `SyncService` uses DAOs directly to avoid sync loops during pull.
 - Sync runs collection-by-collection in dependency order: categories, tags, tasks, attachments, task_tags, notes, countdowns, task_completions.
 - Each collection pulls before pushing.

@@ -37,6 +37,7 @@ import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.key
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.MutableState
@@ -81,8 +82,11 @@ import com.udnahc.opentasks.data.model.checklistText
 import com.udnahc.opentasks.data.model.reconcileChecklist
 import com.udnahc.opentasks.data.model.toSubtaskItems
 import com.udnahc.opentasks.data.model.toSubtasksJson
+import com.udnahc.opentasks.domain.action.task.FormCompletionScope
 import com.udnahc.opentasks.domain.action.task.RecoveredTask
+import com.udnahc.opentasks.viewmodel.ConflictReviewIntent
 import com.udnahc.opentasks.viewmodel.ConflictReviewViewModel
+import com.udnahc.opentasks.viewmodel.TaskFormIntent
 import com.udnahc.opentasks.viewmodel.TaskFormViewModel
 import com.udnahc.opentasks.ui.theme.OpenTasksTheme
 import kotlinx.serialization.json.Json
@@ -184,6 +188,22 @@ private val openingTaskSaver = Saver<Task, String>(
 )
 
 @Composable
+internal fun TaskFormCompletionDialog(form: TaskFormViewModel) {
+    val dialog by form.completionDialog.collectAsState(initial = null)
+    val current = dialog ?: return
+    CompleteSeriesDialog(
+        onCompleteOccurrence = {
+            form.onIntent(TaskFormIntent.ConfirmCompletion(current.choice, FormCompletionScope.OCCURRENCE))
+        },
+        onCompleteSeries = {
+            form.onIntent(TaskFormIntent.ConfirmCompletion(current.choice, FormCompletionScope.SERIES))
+        },
+        onDismiss = { form.onIntent(TaskFormIntent.DismissCompletion(current.choice)) },
+        enabled = current.enabled,
+    )
+}
+
+@Composable
 internal fun RecoveryTaskEditor(
     review: ConflictReviewViewModel,
     form: TaskFormViewModel,
@@ -194,8 +214,8 @@ internal fun RecoveryTaskEditor(
     val request = state.recovery ?: return
     key(request.copy.task.id) {
         val categories by form.categories.collectAsState()
-        val cancel = { review.cancelRecovery(request) }
-        DisposableEffect(form) { onDispose { form.setCategorySearchQuery("") } }
+        val cancel = { review.onIntent(ConflictReviewIntent.CancelRecovery(request)) }
+        DisposableEffect(form) { onDispose { form.onIntent(TaskFormIntent.CategorySearchChanged("")) } }
         Dialog(
             onDismissRequest = cancel,
             properties = DialogProperties(
@@ -210,10 +230,10 @@ internal fun RecoveryTaskEditor(
                 recoveryFailed = state.actionFailed,
                 categories = categories,
                 formModel = form,
-                onCategorySearchQueryChange = form::setCategorySearchQuery,
-                onAddCategory = form::addCategory,
+                onCategorySearchQueryChange = { form.onIntent(TaskFormIntent.CategorySearchChanged(it)) },
+                onAddCategory = { form.onIntent(TaskFormIntent.AddCategory(it)) },
                 onBack = cancel,
-                onSave = { review.saveRecovery(request, it) },
+                onSave = { review.onIntent(ConflictReviewIntent.SaveRecovery(request, it)) },
                 isSaving = state.busy,
                 onExternalLaunchFailure = onExternalLaunchFailure,
             )
@@ -444,9 +464,9 @@ internal fun CreateTaskContent(
             if (!code.endsWith("_unavailable")) imageError = true
         },
     )
-    fun saving() = isSaving || formModel?.isSaving?.value == true
+    fun saving() = isSaving || formModel?.uiState?.value?.canSubmit == false
     fun busy() = saving() || imagePickerActions?.isBusy == true
-    fun currentImages() = formModel?.pendingImages?.value ?: pendingImages
+    fun currentImages() = formModel?.uiState?.value?.pendingImages ?: pendingImages
     val picking = imagePickerActions?.isBusy == true
     var showDateSheet by remember { mutableStateOf(false) }
     val dismissDateSheet = { showDateSheet = false }
@@ -663,7 +683,7 @@ internal fun CreateTaskContent(
                 .padding(horizontal = dimens.paddingXLarge)
         ) {
             if (formModel != null) {
-                EditorReadStatus(categoryLoad, formModel::retryCategories)
+                EditorReadStatus(categoryLoad) { formModel.onIntent(TaskFormIntent.RetryCategories) }
             }
             if (picking) Text(stringResource(Res.string.image_processing))
             if (deletedWhileOpen) {
@@ -729,14 +749,11 @@ internal fun CreateTaskContent(
             Spacer(Modifier.height(dimens.spacerXLarge))
 
             if (imagePickerActions != null && !deletedWhileOpen) {
-                val imageLoad = if (editTask != null && formModel != null) {
-                    formModel.imageLoadState.collectAsState().value
-                } else EditorLoadState.READY
                 if (isReimagined) ReimaginedSectionLabel(stringResource(Res.string.attach))
-                EditorReadStatus(imageLoad) { formModel?.retryImages() }
-                TaskImageEditorStrip(
+                TaskEditorImages(
+                    taskId = editTask?.id,
+                    formModel = formModel,
                     enabled = !isSaving && !picking,
-                    existingEnabled = imageLoad == EditorLoadState.READY,
                     existingImages = existingImages,
                     pendingImages = pendingImages,
                     onAddFromGallery = { if (!busy()) imagePickerActions.pickFromGallery() },
@@ -886,11 +903,11 @@ internal fun CreateTaskContent(
         )
     }
 
-    val overLimit = formModel?.pendingImageLimitReached?.collectAsState()?.value == true
+    val overLimit = formModel?.pendingImageLimitReached?.collectAsState(initial = false)?.value == true
     if (imageError || overLimit) {
         fun dismissError() {
             imageError = false
-            formModel?.dismissPendingImageLimit()
+            formModel?.onIntent(TaskFormIntent.DismissPendingImageLimit)
         }
         AlertDialog(
             onDismissRequest = ::dismissError,
@@ -946,6 +963,37 @@ internal fun CreateTaskContent(
             },
         )
     }
+}
+
+@Composable
+private fun TaskEditorImages(
+    taskId: String?,
+    formModel: TaskFormViewModel?,
+    enabled: Boolean,
+    existingImages: List<Attachment>,
+    pendingImages: List<PickedImage>,
+    onAddFromGallery: () -> Unit,
+    onAddFromCamera: () -> Unit,
+    onRemoveExisting: (Attachment) -> Unit,
+    onRemovePending: (PickedImage) -> Unit,
+) {
+    val images = if (taskId != null && formModel != null) {
+        formModel.images.collectAsState().value.takeIf { it.taskId == taskId }
+    } else null
+    val load = if (taskId == null || formModel == null) {
+        EditorLoadState.READY
+    } else images?.loadState ?: EditorLoadState.LOADING
+    EditorReadStatus(load) { formModel?.onIntent(TaskFormIntent.RetryImages) }
+    TaskImageEditorStrip(
+        enabled = enabled,
+        existingEnabled = load == EditorLoadState.READY,
+        existingImages = images?.rows ?: existingImages,
+        pendingImages = pendingImages,
+        onAddFromGallery = onAddFromGallery,
+        onAddFromCamera = onAddFromCamera,
+        onRemoveExisting = onRemoveExisting,
+        onRemovePending = onRemovePending,
+    )
 }
 
 internal fun plainTaskHtml(text: String): String = text.lineSequence().joinToString("") { line ->
@@ -1040,7 +1088,10 @@ private fun TaskRichDescriptionField(
             )
             .padding(dimens.paddingLarge),
     ) {
-        if (richTextState.annotatedString.text.isEmpty()) {
+        val isEmpty by remember(richTextState) {
+            derivedStateOf { richTextState.annotatedString.text.isEmpty() }
+        }
+        if (isEmpty) {
             Text(
                 text = stringResource(Res.string.description_hint),
                 color = MaterialTheme.colorScheme.onSurfaceVariant,

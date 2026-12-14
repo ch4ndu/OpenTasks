@@ -10,7 +10,14 @@ import kotlinx.coroutines.flow.map
 
 class ObserveTasksByPriorityUseCase(private val repository: TaskRepository) {
     operator fun invoke(): Flow<Map<TaskPriority, List<Task>>> =
-        repository.getAllTasks().map { list ->
+        grouped(repository.getAllTasks())
+
+    /** Only quadrant list previews require HTML. */
+    fun displayRows(includeContent: Boolean): Flow<Map<TaskPriority, List<Task>>> =
+        grouped(repository.displayRows(includeContent, includeSyncState = true))
+
+    private fun grouped(source: Flow<List<Task>>): Flow<Map<TaskPriority, List<Task>>> =
+        source.map { list ->
             list.groupBy { it.priority }
                 .mapValues { (_, tasks) -> tasks.sortedByStatusAndDeadline() }
         }.flowOn(Dispatchers.Default)

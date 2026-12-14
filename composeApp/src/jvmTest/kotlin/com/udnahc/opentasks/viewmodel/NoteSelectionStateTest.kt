@@ -1,5 +1,8 @@
 package com.udnahc.opentasks.viewmodel
 
+import androidx.lifecycle.viewModelScope
+import com.udnahc.opentasks.domain.usecase.task.ObserveNoteTaskLinksUseCase
+import com.udnahc.opentasks.domain.usecase.task.ObserveLinkedTasksUseCase
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.flow.receiveAsFlow
@@ -24,13 +27,14 @@ import com.udnahc.opentasks.domain.action.note.DeleteNoteAction
 import com.udnahc.opentasks.domain.action.note.UpdateNoteAction
 import com.udnahc.opentasks.domain.usecase.note.ObserveAllNotesUseCase
 import com.udnahc.opentasks.domain.usecase.note.ObserveNoteByIdUseCase
-import com.udnahc.opentasks.domain.usecase.task.ObserveAllTasksUseCase
 import com.udnahc.opentasks.testutil.FakeNoteRepository
 import com.udnahc.opentasks.testutil.testNote
 import com.udnahc.opentasks.ui.screens.noteForOpenEditor
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.runTest
 import kotlin.test.Test
@@ -55,7 +59,7 @@ class NoteSelectionStateTest : MainDispatcherRule() {
 
         viewModel.selectedNoteState.test {
             assertEquals(NoteSelectionState.Unselected, awaitItem())
-            viewModel.selectNote("restored")
+            viewModel.onIntent(NoteIntent.Select("restored"))
             assertEquals(NoteSelectionState.Loading("restored"), awaitItem())
             assertNull(noteForOpenEditor("restored", null, null, isMissing = false))
 
@@ -80,7 +84,7 @@ class NoteSelectionStateTest : MainDispatcherRule() {
 
         viewModel.selectedNoteState.test {
             assertEquals(NoteSelectionState.Unselected, awaitItem())
-            viewModel.selectNote(note.id)
+            viewModel.onIntent(NoteIntent.Select(note.id))
             assertEquals(NoteSelectionState.Loading(note.id), awaitItem())
             expectNoEvents()
             read.emit(note)
@@ -104,17 +108,17 @@ class NoteSelectionStateTest : MainDispatcherRule() {
         val model = viewModel(repository)
         model.selectedNoteState.test {
             assertEquals(NoteSelectionState.Unselected, awaitItem())
-            model.selectNote(note.id)
+            model.onIntent(NoteIntent.Select(note.id))
             assertEquals(NoteSelectionState.Loading(note.id), awaitItem())
             reads.send(Result.failure(IllegalStateException("first read")))
             assertEquals(NoteSelectionState.ReadError(note.id), awaitItem())
-            model.retryLoad()
+            model.onIntent(NoteIntent.RetrySelection)
             assertEquals(NoteSelectionState.Loading(note.id), awaitItem())
             reads.send(Result.success(note))
             assertEquals(NoteSelectionState.Ready(note), awaitItem())
             reads.send(Result.failure(IllegalStateException("refresh")))
             assertEquals(NoteSelectionState.Ready(note, readFailed = true), awaitItem())
-            model.retryLoad()
+            model.onIntent(NoteIntent.RetrySelection)
             assertEquals(NoteSelectionState.Ready(note), awaitItem())
             val refreshed = note.copy(title = "New persisted title")
             reads.send(Result.success(refreshed))
@@ -123,7 +127,7 @@ class NoteSelectionStateTest : MainDispatcherRule() {
             assertEquals(NoteSelectionState.Missing(note.id), awaitItem())
             reads.send(Result.failure(CancellationException("cancelled read")))
             reads.close()
-            model.selectNote(null)
+            model.onIntent(NoteIntent.Select(null))
             assertEquals(NoteSelectionState.Unselected, awaitItem())
             cancelAndIgnoreRemainingEvents()
         }
@@ -142,17 +146,17 @@ class NoteSelectionStateTest : MainDispatcherRule() {
 
         viewModel.selectedNoteState.test {
             assertEquals(NoteSelectionState.Unselected, awaitItem())
-            viewModel.selectNote(first.id)
+            viewModel.onIntent(NoteIntent.Select(first.id))
             assertEquals(NoteSelectionState.Loading(first.id), awaitItem())
             firstRead.emit(first)
             assertEquals(NoteSelectionState.Ready(first), awaitItem())
-            viewModel.selectNote(second.id)
+            viewModel.onIntent(NoteIntent.Select(second.id))
             assertEquals(NoteSelectionState.Loading(second.id), awaitItem())
             assertNull(noteForOpenEditor(second.id, first, first, isMissing = false))
             firstRead.emit(null)
             secondRead.emit(second)
             assertEquals(NoteSelectionState.Ready(second), awaitItem())
-            viewModel.selectNote(null)
+            viewModel.onIntent(NoteIntent.Select(null))
             assertEquals(NoteSelectionState.Unselected, awaitItem())
             cancelAndIgnoreRemainingEvents()
         }
@@ -173,25 +177,31 @@ class NoteSelectionStateTest : MainDispatcherRule() {
 
         viewModel.mutationState.test {
             assertEquals(NoteMutationState.Idle, awaitItem())
-            viewModel.addNote(requestToken, "Draft title", "<p>Draft body</p>", recoveryNoteId = "deleted")
+            viewModel.onIntent(NoteIntent.Create(requestToken, "Draft title", "<p>Draft body</p>", recoveryNoteId = "deleted", openTasks = true))
             assertIs<NoteMutationState.Busy>(awaitItem())
             insertOutcomes.send(false)
             val error = assertIs<NoteMutationState.Error>(awaitItem())
             assertTrue(error.operation.matchesEditor(requestToken, "deleted"))
-            assertTrue(viewModel.consumeMutationState(error))
+            assertTrue(viewModel.onIntent(NoteIntent.ConsumeMutation(error)))
             assertEquals(NoteMutationState.Idle, awaitItem())
-            assertFalse(viewModel.consumeMutationState(error))
+            assertFalse(viewModel.onIntent(NoteIntent.ConsumeMutation(error)))
 
-            viewModel.addNote(requestToken, "Draft title", "<p>Draft body</p>", recoveryNoteId = "deleted")
+            viewModel.onIntent(NoteIntent.Create(requestToken, "Draft title", "<p>Draft body</p>", recoveryNoteId = "deleted", openTasks = true))
             assertIs<NoteMutationState.Busy>(awaitItem())
             insertOutcomes.send(true)
             val success = assertIs<NoteMutationState.Success>(awaitItem())
             assertTrue(success.operation.matchesEditor(requestToken, "deleted"))
-            val recovered = assertNotNull(success.committedNote)
+            val recovered = success.committedNote
+            assertEquals(recovered.id, success.linkedNoteId)
+            assertFalse(viewModel.onIntent(NoteIntent.ConsumeMutation(error)))
+            val duplicate = NoteMutationState.Success(success.operation, success.hasPostCommitWarning, recovered)
+            assertFalse(viewModel.onIntent(NoteIntent.ConsumeMutation(duplicate)))
+            assertTrue(viewModel.onIntent(NoteIntent.ConsumeMutation(success)))
             assertNotEquals("deleted", recovered.id)
             assertEquals("Draft title", recovered.title)
             assertEquals("<p>Draft body</p>", recovered.content)
             assertEquals(listOf(recovered), storage.inserted)
+            assertEquals(NoteMutationState.Idle, awaitItem())
             cancelAndIgnoreRemainingEvents()
         }
     }
@@ -204,36 +214,48 @@ class NoteSelectionStateTest : MainDispatcherRule() {
         val repository = object : NoteRepository by FakeNoteRepository(listOf(note)) {
             override fun getAllNotes() = reads.receiveAsFlow().map { it.getOrThrow() }
         }
-        val model = viewModel(repository)
-        model.selectNote(note.id)
-        model.setEditorContext(note.id, NoteOrganization(linkedNoteIds = listOf(target.id)))
-        model.selectedNoteState.test {
-            while (awaitItem() != NoteSelectionState.Ready(note)) Unit
-            model.relationRead.test {
-                assertEquals(NoteLoadState.LOADING, awaitItem().state)
-                reads.send(Result.failure(IllegalStateException("relations")))
-                val failed = awaitItem()
-                assertEquals(NoteLoadState.ERROR, failed.state)
-                assertNull(failed.value)
-                assertEquals(NoteLoadState.ERROR, model.libraryRead.first { it.state != NoteLoadState.LOADING }.state)
-                model.retryRelations()
-                assertEquals(NoteLoadState.LOADING, awaitItem().state)
-                reads.send(Result.success(listOf(note, target)))
-                val ready = awaitItem()
-                assertEquals(NoteLoadState.READY, ready.state)
-                assertEquals(target, ready.value?.linked?.single()?.note)
-                reads.send(Result.failure(IllegalStateException("refresh")))
-                assertEquals(ready.copy(state = NoteLoadState.ERROR), awaitItem())
-                model.retryRelations()
-                assertEquals(ready.copy(state = NoteLoadState.LOADING), awaitItem())
-                reads.send(Result.success(emptyList()))
-                val absent = awaitItem()
-                assertEquals(NoteLoadState.READY, absent.state)
-                assertNull(assertNotNull(absent.value).linked.single().note)
+        val linkedTask = testTask().copy(sourceNoteId = note.id)
+        val model = viewModel(repository, FakeTaskRepository(listOf(linkedTask)))
+        try {
+            model.onIntent(NoteIntent.Select(note.id))
+            model.onIntent(NoteIntent.EditorContextChanged(NoteEditorContext(note.id, NoteOrganization(linkedNoteIds = listOf(target.id)))))
+            model.selectedNoteState.test {
+                var selected = awaitItem()
+                while (selected == NoteSelectionState.Unselected || selected == NoteSelectionState.Loading(note.id)) {
+                    selected = awaitItem()
+                }
+                assertEquals(NoteSelectionState.Ready(note), selected)
+                model.relationRead.test {
+                    assertEquals(NoteLoadState.LOADING, awaitItem().state)
+                    reads.send(Result.failure(IllegalStateException("relations")))
+                    val failed = awaitItem()
+                    assertEquals(NoteLoadState.ERROR, failed.state)
+                    assertNull(failed.value)
+                    assertEquals(NoteLoadState.ERROR, model.libraryRead.first { it.state != NoteLoadState.LOADING }.state)
+                    val linked = model.linkedTaskRead.first { it.state != NoteLoadState.LOADING }
+                    assertEquals(NoteLoadState.READY, linked.state)
+                    assertEquals(linkedTask.id, linked.value?.tasks?.single()?.id)
+                    model.onIntent(NoteIntent.RetryRelations)
+                    assertEquals(NoteLoadState.LOADING, awaitItem().state)
+                    reads.send(Result.success(listOf(note, target)))
+                    val ready = awaitItem()
+                    assertEquals(NoteLoadState.READY, ready.state)
+                    assertEquals(target, ready.value?.linked?.single()?.note)
+                    reads.send(Result.failure(IllegalStateException("refresh")))
+                    assertEquals(ready.copy(state = NoteLoadState.ERROR), awaitItem())
+                    model.onIntent(NoteIntent.RetryRelations)
+                    assertEquals(ready.copy(state = NoteLoadState.LOADING), awaitItem())
+                    reads.send(Result.success(emptyList()))
+                    val absent = awaitItem()
+                    assertEquals(NoteLoadState.READY, absent.state)
+                    assertNull(assertNotNull(absent.value).linked.single().note)
+                    cancelAndIgnoreRemainingEvents()
+                }
+                expectNoEvents()
                 cancelAndIgnoreRemainingEvents()
             }
-            expectNoEvents()
-            cancelAndIgnoreRemainingEvents()
+        } finally {
+            model.viewModelScope.coroutineContext.job.cancelAndJoin()
         }
     }
 
@@ -241,29 +263,33 @@ class NoteSelectionStateTest : MainDispatcherRule() {
     fun linkedPreviewKeepsCurrentTasksAndRetryCannotShowAnotherNotesRows() = runTest(dispatcher) {
         val reads = Channel<Result<List<Task>>>()
         val tasks = object : TaskRepository by FakeTaskRepository() {
-            override fun getAllTasks() = reads.receiveAsFlow().map { it.getOrThrow() }
+            override fun observeLinkedTasks(noteId: String) = reads.receiveAsFlow().map {
+                FakeTaskRepository(it.getOrThrow()).observeLinkedTasks(noteId).first()
+            }
         }
         val model = viewModel(FakeNoteRepository(), tasks)
         val first = testTask().copy(sourceNoteId = "a")
         val edited = first.copy(title = "Edited")
-        model.selectNote("a")
+        model.onIntent(NoteIntent.Select("a"))
         model.linkedTaskRead.test {
             assertEquals(NoteLoadState.LOADING, awaitItem().state)
             reads.send(Result.success(listOf(first)))
-            assertEquals(first, awaitItem().value?.preview?.single())
+            assertEquals(first.copy(content = "", createdAt = 0L), awaitItem().value?.preview?.single())
             reads.send(Result.success(listOf(edited)))
             val ready = awaitItem()
-            assertEquals(edited, ready.value?.preview?.single())
+            assertEquals(edited.copy(content = "", createdAt = 0L), ready.value?.preview?.single())
             reads.send(Result.failure(IllegalStateException("tasks")))
             assertEquals(ready.copy(state = NoteLoadState.ERROR), awaitItem())
-            assertEquals(NoteLoadState.ERROR, model.libraryRead.first { it.state != NoteLoadState.LOADING }.state)
-            model.selectNote("b")
+            assertEquals(NoteLoadState.READY, model.libraryRead.first { it.state != NoteLoadState.LOADING }.state)
+            model.onIntent(NoteIntent.Select("b"))
+            assertEquals(NoteLoadState.LOADING, awaitItem().state)
+            reads.send(Result.failure(IllegalStateException("second note")))
             val switched = awaitItem()
             assertEquals(NoteLoadState.ERROR, switched.state)
             assertEquals("b", switched.value?.noteId)
             assertTrue(assertNotNull(switched.value).preview.isEmpty())
-            model.retryLinkedTasks()
-            assertEquals(switched.copy(state = NoteLoadState.LOADING), awaitItem())
+            model.onIntent(NoteIntent.RetryLinkedTasks)
+            assertEquals(NoteRead<LinkedNoteTasks>(), awaitItem())
             reads.send(Result.success(emptyList()))
             assertEquals(switched.copy(state = NoteLoadState.READY), awaitItem())
             cancelAndIgnoreRemainingEvents()
@@ -276,41 +302,44 @@ class NoteSelectionStateTest : MainDispatcherRule() {
         val storage = FakeTaskRepository(listOf(recurring))
         val reads = Channel<Result<List<Task>>>()
         val tasks = object : TaskRepository by storage {
-            override fun getAllTasks() = reads.receiveAsFlow().map { it.getOrThrow() }
+            override fun observeLinkedTasks(noteId: String) = reads.receiveAsFlow().map {
+                FakeTaskRepository(it.getOrThrow()).observeLinkedTasks(noteId).first()
+            }
         }
         val model = viewModel(FakeNoteRepository(), tasks)
-        model.selectNote("a")
+        model.onIntent(NoteIntent.Select("a"))
         model.linkedTaskRead.test {
             assertEquals(NoteLoadState.LOADING, awaitItem().state)
             reads.send(Result.success(listOf(recurring)))
             assertEquals(NoteLoadState.READY, awaitItem().state)
-            model.toggleLinkedTaskComplete(recurring)
-            assertEquals(recurring.id, model.taskPendingSeriesChoice.value?.taskId)
+            model.onIntent(NoteIntent.ToggleLinkedTask(recurring))
+            val stale = assertNotNull(model.taskPendingSeriesChoice.value)
+            assertEquals(recurring.id, stale.taskId)
 
             reads.send(Result.failure(IllegalStateException("tasks")))
             assertEquals(NoteLoadState.ERROR, awaitItem().state)
             assertNull(model.taskPendingSeriesChoice.value)
-            model.completeLinkedTaskOccurrence()
-            model.toggleLinkedTaskComplete(recurring)
+            model.onIntent(NoteIntent.CompleteOccurrence(stale))
+            model.onIntent(NoteIntent.ToggleLinkedTask(recurring))
             assertNull(model.taskPendingSeriesChoice.value)
-            model.completeLinkedTaskSeries()
+            model.onIntent(NoteIntent.CompleteSeries(stale))
 
-            model.retryLinkedTasks()
+            model.onIntent(NoteIntent.RetryLinkedTasks)
             assertEquals(NoteLoadState.LOADING, awaitItem().state)
             reads.send(Result.success(listOf(recurring)))
             assertEquals(NoteLoadState.READY, awaitItem().state)
-            model.toggleLinkedTaskComplete(recurring)
+            model.onIntent(NoteIntent.ToggleLinkedTask(recurring))
             assertNotNull(model.taskPendingSeriesChoice.value)
             val moved = recurring.copy(deadline = 200L)
             reads.send(Result.success(listOf(moved)))
-            assertEquals(moved, awaitItem().value?.preview?.single())
+            assertEquals(moved.copy(content = "", createdAt = 0L), awaitItem().value?.preview?.single())
             assertNull(model.taskPendingSeriesChoice.value)
 
-            model.toggleLinkedTaskComplete(moved)
+            model.onIntent(NoteIntent.ToggleLinkedTask(moved))
             assertNotNull(model.taskPendingSeriesChoice.value)
-            model.selectNote("b")
+            model.onIntent(NoteIntent.Select("b"))
             assertNull(model.taskPendingSeriesChoice.value)
-            model.completeLinkedTaskSeries()
+            model.onIntent(NoteIntent.CompleteSeries(stale))
             assertEquals(0, storage.mutateExistingCalls)
             cancelAndIgnoreRemainingEvents()
         }
@@ -322,29 +351,33 @@ class NoteSelectionStateTest : MainDispatcherRule() {
         val recurring = single.copy(id = "recurring", recurrenceType = RecurrenceType.DAILY, deadline = 100L)
         val tasks = FakeTaskRepository(listOf(single, recurring))
         val notes = viewModel(FakeNoteRepository(), tasks)
-        notes.selectNote("note")
+        notes.onIntent(NoteIntent.Select("note"))
         backgroundScope.launch { notes.linkedTaskRead.collect() }
         notes.linkedTaskRead.first { it.state == NoteLoadState.READY }
 
-        notes.toggleLinkedTaskComplete(single)
+        notes.onIntent(NoteIntent.ToggleLinkedTask(single))
         tasks.getAllTasks().first { rows -> rows.any { it.id == single.id && it.status == TaskStatus.DONE } }
 
-        notes.toggleLinkedTaskComplete(recurring)
+        notes.onIntent(NoteIntent.ToggleLinkedTask(recurring))
         assertEquals(recurring.id, notes.taskPendingSeriesChoice.value?.taskId)
-        notes.dismissLinkedTaskSeriesChoice()
+        val discarded = assertNotNull(notes.taskPendingSeriesChoice.value)
+        notes.onIntent(NoteIntent.DismissSeries(discarded))
         assertNull(notes.taskPendingSeriesChoice.value)
-        notes.toggleLinkedTaskComplete(recurring)
-        notes.completeLinkedTaskOccurrence()
+        notes.onIntent(NoteIntent.ToggleLinkedTask(recurring))
+        val current = assertNotNull(notes.taskPendingSeriesChoice.value)
+        notes.onIntent(NoteIntent.CompleteSeries(discarded))
+        assertTrue(current === notes.taskPendingSeriesChoice.value)
+        notes.onIntent(NoteIntent.CompleteOccurrence(current))
         val advanced = tasks.getAllTasks().first { rows ->
             rows.any { it.id == recurring.id && it.deadline != recurring.deadline }
         }.single { it.id == recurring.id }
         assertEquals(TaskStatus.TODO, advanced.status)
         notes.taskPendingSeriesChoice.first { it == null }
 
-        notes.toggleLinkedTaskComplete(single.copy(id = "missing"))
+        notes.onIntent(NoteIntent.ToggleLinkedTask(single.copy(id = "missing")))
         val failure = assertNotNull(notes.taskMutationFailureEvent.first { it != null })
         assertEquals(TaskMutationFailureReason.OPERATION_FAILED, failure.reason)
-        assertTrue(notes.consumeTaskMutationFailureEvent(failure))
+        assertTrue(notes.onIntent(NoteIntent.ConsumeTaskFailure(failure)))
         assertNull(notes.taskMutationFailureEvent.value)
     }
 
@@ -354,11 +387,11 @@ class NoteSelectionStateTest : MainDispatcherRule() {
             .copy(sourceNoteId = "note")
         val tasks = FakeTaskRepository(listOf(recurring))
         val notes = viewModel(FakeNoteRepository(), tasks)
-        notes.selectNote("note")
+        notes.onIntent(NoteIntent.Select("note"))
         backgroundScope.launch { notes.linkedTaskRead.collect() }
         notes.linkedTaskRead.first { it.state == NoteLoadState.READY }
-        notes.toggleLinkedTaskComplete(recurring)
-        notes.completeLinkedTaskSeries()
+        notes.onIntent(NoteIntent.ToggleLinkedTask(recurring))
+        notes.onIntent(NoteIntent.CompleteSeries(assertNotNull(notes.taskPendingSeriesChoice.value)))
         val finished = tasks.getAllTasks().first { it.single().status == TaskStatus.DONE }.single()
         assertEquals(RecurrenceType.NONE, finished.recurrenceType)
         notes.taskPendingSeriesChoice.first { it == null }
@@ -370,12 +403,13 @@ class NoteSelectionStateTest : MainDispatcherRule() {
     ): NoteViewModel {
         return NoteViewModel(
             toggleTaskCompleteAction = ToggleTaskCompleteAction(tasks, ScheduleTaskRemindersAction(NotificationScheduler(), tasks)),
+            observeNoteTaskLinks = ObserveNoteTaskLinksUseCase(tasks),
+            observeLinkedTasks = ObserveLinkedTasksUseCase(tasks),
             observeAllNotes = ObserveAllNotesUseCase(repository),
             observeNoteById = ObserveNoteByIdUseCase(repository),
             addNoteAction = AddNoteAction(repository),
             updateNoteAction = UpdateNoteAction(repository),
             deleteNoteAction = DeleteNoteAction(repository),
-            observeAllTasks = ObserveAllTasksUseCase(tasks),
         )
     }
 }

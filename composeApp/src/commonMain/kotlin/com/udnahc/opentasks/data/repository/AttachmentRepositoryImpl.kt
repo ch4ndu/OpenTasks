@@ -9,6 +9,7 @@ import com.udnahc.opentasks.data.model.ATTACHMENT_OWNER_TASK
 import com.udnahc.opentasks.data.model.Attachment
 import com.udnahc.opentasks.data.model.AttachmentSummary
 import com.udnahc.opentasks.data.model.AttachmentSyncState
+import com.udnahc.opentasks.data.model.TaskImageSummaryRow
 import com.udnahc.opentasks.data.model.withSyncState
 import com.udnahc.opentasks.data.auth.AccountMutationGate
 import com.udnahc.opentasks.data.sync.SyncTrigger
@@ -35,14 +36,15 @@ class AttachmentRepositoryImpl(
             .flowOn(Dispatchers.Default)
 
     override fun observeTaskImageSummaries(): Flow<List<AttachmentSummary>> =
-        dao.observeActiveTaskImagesOrdered()
+        dao.observeTaskImageSummaryRows()
+            .distinctUntilChanged()
             .map { attachments ->
                 attachments
-                    .groupBy { it.ownerType to it.ownerId }
+                    .groupBy { it.ownerId }
                     .map { (owner, ownerAttachments) ->
                         AttachmentSummary(
-                            ownerType = owner.first,
-                            ownerId = owner.second,
+                            ownerType = ATTACHMENT_OWNER_TASK,
+                            ownerId = owner,
                             imageCount = ownerAttachments.size,
                             firstThumbnailPath = ownerAttachments.firstOrNull()?.thumbnailPath,
                             worstSyncState = ownerAttachments.worstSyncState(),
@@ -113,7 +115,7 @@ class AttachmentRepositoryImpl(
     private fun Attachment.enforceSyncInvariant(): Attachment =
         if (syncState == AttachmentSyncState.SYNCED) copy(isSynced = true) else copy(isSynced = false)
 
-    private fun List<Attachment>.worstSyncState(): AttachmentSyncState? {
+    private fun List<TaskImageSummaryRow>.worstSyncState(): AttachmentSyncState? {
         val states = map { it.syncState }.toSet()
         return when {
             AttachmentSyncState.BLOCKED in states -> AttachmentSyncState.BLOCKED

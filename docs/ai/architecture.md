@@ -15,6 +15,8 @@ Load this when working on architecture, source layout, dependency flow, or cross
 - Data layer owns models, DAOs, repositories, database setup, sync adapters, and date/time boundary conversion.
 - Domain layer owns read UseCases and write Actions.
 - ViewModels are per screen and inject UseCases/Actions, never repositories.
+- Use feature-scoped MVI. Screen adapters dispatch sealed intents through synchronous exhaustive handlers. Keep interacting choices in explicit state transitions and expose read-only projections. A passive observer such as Appearance needs no artificial intent.
+- Preserve admission-time ownership of account-bound operations. Keep critical results in state until their designated consumer claims the matching instance, request or revision.
 - UI renders state and sends events. Filtering, sorting, grouping, and mapping belong in UseCases or ViewModels, not composables.
 - Expensive screen projections and mode-specific UI state belong in the screen ViewModel. Keep transient view mode and selected-date state in memory unless there is an explicit persistence requirement. Calendar row/day projections are immutable, equality-reused values built on `Dispatchers.Default`; measured-height prefix selection is the only layout-boundary exception.
 

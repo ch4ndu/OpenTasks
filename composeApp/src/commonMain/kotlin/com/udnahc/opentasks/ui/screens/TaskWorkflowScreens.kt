@@ -50,15 +50,25 @@ internal fun WorkflowTaskItem(row: WorkflowTaskRow, onClick: () -> Unit, trailin
 @Composable
 fun WeeklyReviewScreen(viewModel: WeeklyReviewViewModel, onBack: () -> Unit, onTaskClick: (Task) -> Unit, onFailure: () -> Unit) {
     val state by viewModel.state.collectAsState()
-    val pending by viewModel.pendingIds.collectAsState()
-    val choice by viewModel.completion.taskPendingSeriesChoice.collectAsState()
-    WeeklyReviewContent(state, pending, onBack, onTaskClick, viewModel::selectStep, viewModel::complete, viewModel::setShortlisted, viewModel::retryLoad)
-    if (choice != null && !state.loading && !state.error) CompleteSeriesDialog(viewModel.completion::completeOccurrence, viewModel.completion::completeSeries, viewModel.completion::dismissSeriesChoice)
-    TaskMutationFailureEffect(viewModel.failure, viewModel::consumeFailure, onFailure)
+    WeeklyReviewContent(
+        state = state,
+        pending = viewModel.pendingIds.collectAsState(),
+        onBack = onBack,
+        onTaskClick = onTaskClick,
+        onStep = { viewModel.onIntent(WeeklyReviewIntent.SelectStep(it)) },
+        onComplete = { viewModel.onIntent(WeeklyReviewIntent.Complete(it)) },
+        onShortlist = { viewModel.onIntent(WeeklyReviewIntent.ToggleShortlist(it)) },
+        onRetry = { viewModel.onIntent(WeeklyReviewIntent.Retry) },
+    )
+    val choice by viewModel.taskPendingSeriesChoice.collectAsState()
+    choice?.takeIf { !state.loading && !state.error }?.let { pending ->
+        TaskSeriesDialog(pending) { viewModel.onIntent(WeeklyReviewIntent.ResolveSeries(it)) }
+    }
+    TaskMutationFailureEffect(viewModel.failure, { viewModel.onIntent(WeeklyReviewIntent.ConsumeFailure(it)) }, onFailure)
 }
 
 @Composable
-private fun WeeklyReviewContent(state: WeeklyReviewState, pending: Set<String>, onBack: () -> Unit, onTaskClick: (Task) -> Unit, onStep: (ReviewStep) -> Unit, onComplete: (Task) -> Unit, onShortlist: (Task) -> Unit, onRetry: () -> Unit) {
+private fun WeeklyReviewContent(state: WeeklyReviewState, pending: State<Set<String>>, onBack: () -> Unit, onTaskClick: (Task) -> Unit, onStep: (ReviewStep) -> Unit, onComplete: (Task) -> Unit, onShortlist: (Task) -> Unit, onRetry: () -> Unit) {
     WorkflowLayout(stringResource(Res.string.weekly_review), onBack) {
         if (state.loading || state.error) {
             ReimaginedReadStatus(state.loading, onRetry, Modifier.weight(1f))
@@ -88,11 +98,12 @@ private fun WeeklyReviewContent(state: WeeklyReviewState, pending: Set<String>, 
         LazyColumn(Modifier.weight(1f)) {
             if (state.rows.isEmpty()) item { WorkflowMessage(stringResource(Res.string.workflow_empty)) }
             items(state.rows, key = { it.task.id }) { row ->
+                val isPending by remember(pending, row.task.id) { derivedStateOf { row.task.id in pending.value } }
                 Column {
                     WorkflowTaskItem(row, { onTaskClick(row.task) })
                     FlowRow(Modifier.padding(horizontal = OpenTasksTheme.dimens.paddingMedium)) {
-                        TextButton(onClick = { onComplete(row.task) }, enabled = row.task.id !in pending) { Text(stringResource(Res.string.workflow_done)) }
-                        TextButton(onClick = { onShortlist(row.task) }, enabled = row.task.id !in pending) {
+                        TextButton(onClick = { onComplete(row.task) }, enabled = !isPending) { Text(stringResource(Res.string.workflow_done)) }
+                        TextButton(onClick = { onShortlist(row.task) }, enabled = !isPending) {
                             Text(stringResource(if (row.task.isShortlisted) Res.string.shortlist_remove_from else Res.string.shortlist_add_to))
                         }
                     }
@@ -112,7 +123,12 @@ private fun WeeklyReviewContent(state: WeeklyReviewState, pending: Set<String>, 
 @Composable
 fun LogbookScreen(viewModel: LogbookViewModel, onBack: () -> Unit, onTaskClick: (String) -> Unit) {
     val state by viewModel.state.collectAsState()
-    LogbookContent(state, onBack, onTaskClick, viewModel::setPeriod, viewModel::setCategory, viewModel::retryLoad)
+    LogbookContent(
+        state, onBack, onTaskClick,
+        onPeriod = { viewModel.onIntent(LogbookIntent.SetPeriod(it)) },
+        onCategory = { viewModel.onIntent(LogbookIntent.SetCategory(it)) },
+        onRetry = { viewModel.onIntent(LogbookIntent.Retry) },
+    )
 }
 
 @Composable
@@ -141,13 +157,14 @@ private fun LogbookContent(state: LogbookState, onBack: () -> Unit, onTaskClick:
             }
             if (state.rows.isEmpty()) item { WorkflowMessage(stringResource(Res.string.workflow_empty)) }
             items(state.rows, key = { it.entry.id }) { row ->
+                val taskAvailable = row.entry.taskId in state.activeTaskIds
                 ListItem(headlineContent = { Text(row.entry.title) }, supportingContent = {
                     Column {
                         Text(row.dateText)
                         Text(row.entry.categoryName)
-                        if (!row.taskAvailable) Text(stringResource(Res.string.logbook_missing_task))
+                        if (!taskAvailable) Text(stringResource(Res.string.logbook_missing_task))
                     }
-                }, modifier = if (row.taskAvailable) Modifier.clickable { onTaskClick(row.entry.taskId) } else Modifier)
+                }, modifier = if (taskAvailable) Modifier.clickable { onTaskClick(row.entry.taskId) } else Modifier)
             }
         }
     }
@@ -166,11 +183,33 @@ fun BulkTasksScreen(viewModel: BulkTasksViewModel, onBack: () -> Unit) {
     val state by viewModel.state.collectAsState()
     val busy by viewModel.busy.collectAsState()
     val result by viewModel.result.collectAsState()
-    BulkTasksContent(state, busy, result, { if (!viewModel.busy.value) onBack() }, viewModel::toggle, viewModel::selectAll, viewModel::clear, viewModel::apply, viewModel::retryLoad)
+    BulkTasksContent(
+        state = state,
+        selected = viewModel.selectedIds.collectAsState(),
+        busy = busy,
+        result = result,
+        onBack = { if (!viewModel.busy.value) onBack() },
+        onToggle = { viewModel.onIntent(BulkTasksIntent.Toggle(it)) },
+        onAll = { viewModel.onIntent(BulkTasksIntent.SelectAll) },
+        onClear = { viewModel.onIntent(BulkTasksIntent.Clear) },
+        onApply = { viewModel.onIntent(BulkTasksIntent.Apply(it)) },
+        onRetry = { viewModel.onIntent(BulkTasksIntent.Retry) },
+    )
 }
 
 @Composable
-private fun BulkTasksContent(state: BulkTasksState, busy: Boolean, result: BulkTaskResult?, onBack: () -> Unit, onToggle: (String) -> Unit, onAll: () -> Unit, onClear: () -> Unit, onApply: (BulkTaskChange) -> Unit, onRetry: () -> Unit) {
+private fun BulkTasksContent(
+    state: BulkTasksState,
+    selected: State<Set<String>>,
+    busy: Boolean,
+    result: BulkTaskResult?,
+    onBack: () -> Unit,
+    onToggle: (String) -> Unit,
+    onAll: () -> Unit,
+    onClear: () -> Unit,
+    onApply: (BulkTaskChange) -> Unit,
+    onRetry: () -> Unit,
+) {
     var showMove by remember { mutableStateOf(false) }
     var showPriority by remember { mutableStateOf(false) }
     WorkflowLayout(stringResource(Res.string.bulk_tasks), onBack) {
@@ -185,19 +224,21 @@ private fun BulkTasksContent(state: BulkTasksState, busy: Boolean, result: BulkT
                     TextButton(onClick = onAll, enabled = !busy) { Text(stringResource(Res.string.bulk_select_all)) }
                     TextButton(onClick = onClear, enabled = !busy) { Text(stringResource(Res.string.bulk_clear)) }
                 }
-                WorkflowMessage(stringResource(Res.string.bulk_selected, state.selected.size))
+                WorkflowMessage(stringResource(Res.string.bulk_selected, selected.value.size))
                 if (result != null) WorkflowMessage(stringResource(Res.string.bulk_result, result.succeeded.size, result.failed.size))
                 if (busy) WorkflowMessage(stringResource(Res.string.bulk_busy))
             }
             if (state.rows.isEmpty()) item { WorkflowMessage(stringResource(Res.string.workflow_empty)) }
             items(state.rows, key = { it.task.id }) { row ->
+                val checked by remember(selected, row.task.id) { derivedStateOf { row.task.id in selected.value } }
                 ListItem(headlineContent = { Text(row.task.title) }, supportingContent = { Text(row.detail) },
-                    leadingContent = { Checkbox(checked = row.task.id in state.selected, onCheckedChange = null, enabled = !busy) },
-                    modifier = Modifier.toggleable(value = row.task.id in state.selected, enabled = !busy, role = Role.Checkbox, onValueChange = { onToggle(row.task.id) }))
+                    leadingContent = { Checkbox(checked = checked, onCheckedChange = null, enabled = !busy) },
+                    modifier = Modifier.toggleable(value = checked, enabled = !busy, role = Role.Checkbox, onValueChange = { onToggle(row.task.id) }))
             }
         }
         FlowRow(Modifier.padding(OpenTasksTheme.dimens.paddingMedium)) {
-            val enabled = state.selected.isNotEmpty() && !busy
+            val anySelected by remember(selected) { derivedStateOf { selected.value.isNotEmpty() } }
+            val enabled = anySelected && !busy
             TextButton(onClick = { showMove = true }, enabled = enabled) { Text(stringResource(Res.string.bulk_move)) }
             TextButton(onClick = { showPriority = true }, enabled = enabled) { Text(stringResource(Res.string.bulk_priority)) }
             TextButton(onClick = { onApply(BulkTaskChange.Shortlist(true)) }, enabled = enabled) { Text(stringResource(Res.string.shortlist_add_to)) }
@@ -219,7 +260,7 @@ private fun BulkTasksContent(state: BulkTasksState, busy: Boolean, result: BulkT
 @Composable
 fun NoteTasksScreen(viewModel: NoteTasksViewModel, onBack: () -> Unit, onTaskClick: (Task) -> Unit, onCreate: (Note) -> Unit, onOpenNote: (Note) -> Unit) {
     val state by viewModel.state.collectAsState()
-    NoteTasksContent(state, onBack, onTaskClick, onCreate, onOpenNote, viewModel::retryLoad)
+    NoteTasksContent(state, onBack, onTaskClick, onCreate, onOpenNote) { viewModel.onIntent(NoteTasksIntent.Retry) }
 }
 
 @Composable

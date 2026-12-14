@@ -15,6 +15,7 @@ import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.flatMapLatest
@@ -23,6 +24,12 @@ import kotlinx.coroutines.flow.runningFold
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.withContext
+
+sealed interface TaskOverviewIntent {
+    data object Retry : TaskOverviewIntent
+    data class AddCategory(val name: String) : TaskOverviewIntent
+    data class AcknowledgeCreation(val revision: Long) : TaskOverviewIntent
+}
 
 data class SmartViewCount(val filter: TaskListFilter, val count: Int)
 
@@ -50,7 +57,8 @@ class TaskOverviewViewModel(
     )
 
     val creationState = categoryPicker.creationState
-    fun acknowledgeCreation() = categoryPicker.acknowledgeCreation()
+    private val revision = MutableStateFlow(0L)
+    val creationRevision = revision.asStateFlow()
 
     private data class Counts(
         val state: EditorLoadState,
@@ -98,12 +106,24 @@ class TaskOverviewViewModel(
         if (next.loadState == EditorLoadState.READY) next else previous.copy(loadState = next.loadState)
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000, 0), initialState)
 
-    fun retryLoad() {
-        if (categoryPicker.loadState.value == EditorLoadState.ERROR) categoryPicker.retryLoad()
-        if (counts.value.state == EditorLoadState.ERROR) generation.update { it + 1 }
-    }
-
-    fun addCategory(name: String) {
-        categoryPicker.addCategory(name)
+    fun onIntent(intent: TaskOverviewIntent) {
+        when (intent) {
+            TaskOverviewIntent.Retry -> {
+                if (categoryPicker.loadState.value == EditorLoadState.ERROR) categoryPicker.retryLoad()
+                if (counts.value.state == EditorLoadState.ERROR) generation.update { it + 1 }
+            }
+            is TaskOverviewIntent.AddCategory -> {
+                when (creationState.value) {
+                    CategoryCreationState.IDLE, CategoryCreationState.FAILED -> {
+                        revision.update { it + 1 }
+                        categoryPicker.addCategory(intent.name)
+                    }
+                    CategoryCreationState.SAVING, CategoryCreationState.CREATED -> Unit
+                }
+            }
+            is TaskOverviewIntent.AcknowledgeCreation -> {
+                if (revision.value == intent.revision) categoryPicker.acknowledgeCreation()
+            }
+        }
     }
 }

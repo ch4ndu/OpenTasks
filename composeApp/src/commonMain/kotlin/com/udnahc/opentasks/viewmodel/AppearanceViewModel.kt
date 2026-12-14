@@ -10,10 +10,18 @@ import com.udnahc.opentasks.domain.usecase.settings.ObserveTextSizePreferenceUse
 import com.udnahc.opentasks.domain.usecase.settings.ObserveThemePreferenceUseCase
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.catch
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.onEach
+import kotlinx.coroutines.flow.onStart
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.stateIn
+
+data class AppearanceUiState(
+    val uiExperience: UiExperience? = null,
+    val themePreference: ThemeMode = ThemeMode.SYSTEM,
+    val textSizePreference: TextSizePreference = TextSizePreference.SMALL,
+)
 
 class AppearanceViewModel(
     observeUiExperience: ObserveUiExperienceUseCase,
@@ -21,19 +29,20 @@ class AppearanceViewModel(
     observeTextSizePreference: ObserveTextSizePreferenceUseCase,
 ) : ViewModel() {
 
-    private var hasLoadedUiExperience = false
+    private var lastExperience: UiExperience? = null
 
-    val uiExperience: StateFlow<UiExperience?> = observeUiExperience()
-        .onEach { hasLoadedUiExperience = true }
-        .catch { error ->
-            if (error is CancellationException) throw error
-            if (!hasLoadedUiExperience) emit(UiExperience.CLASSIC)
-        }
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), null)
+    // Theme and size never delay the experience gate or reset when collection restarts.
+    val uiState: StateFlow<AppearanceUiState> = combine(
+        observeUiExperience()
+            .onEach { lastExperience = it }
+            .catch { error ->
+                if (error is CancellationException) throw error
+                emit(lastExperience ?: UiExperience.CLASSIC)
+            },
+        observeThemePreference().onStart { emit(currentAppearance().themePreference) },
+        observeTextSizePreference().onStart { emit(currentAppearance().textSizePreference) },
+        ::AppearanceUiState,
+    ).stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), AppearanceUiState())
 
-    val themePreference: StateFlow<ThemeMode> = observeThemePreference()
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), ThemeMode.SYSTEM)
-
-    val textSizePreference: StateFlow<TextSizePreference> = observeTextSizePreference()
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), TextSizePreference.SMALL)
+    private fun currentAppearance() = uiState.value
 }

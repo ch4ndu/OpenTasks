@@ -1,5 +1,6 @@
 package com.udnahc.opentasks.domain.usecase.task
 
+import com.udnahc.opentasks.data.model.TaskStatus
 import app.cash.turbine.test
 import com.udnahc.opentasks.data.calendar.CalendarProviderException
 import com.udnahc.opentasks.data.calendar.CalendarProviderFailure
@@ -30,6 +31,7 @@ import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 
 class CalendarTransformsTest {
+    private val may = CalendarVisibleRange(LocalDate(2026, 5, 1), LocalDate(2026, 6, 1))
     private val dayStart = startOfDayLocalMillis(2026, 5, 4)
 
     private fun occurrence(start: Long, end: Long = start + 1) = CalendarEvent(
@@ -266,6 +268,7 @@ class CalendarTransformsTest {
             listDisplayModePreference = CalendarListDisplayModePreference.TIMELINE,
             listSelectedDayKey = null,
             monthSelectedDayKey = null,
+            visibleRange = may,
         )
         val second = cache.render(
             today = LocalDate(2026, 5, 4),
@@ -275,6 +278,7 @@ class CalendarTransformsTest {
             listDisplayModePreference = CalendarListDisplayModePreference.TIMELINE,
             listSelectedDayKey = null,
             monthSelectedDayKey = null,
+            visibleRange = may,
         )
 
         assertEquals(24, first.timelineHourLabels.size)
@@ -291,6 +295,7 @@ class CalendarTransformsTest {
             listDisplayModePreference = CalendarListDisplayModePreference.TIMELINE,
             listSelectedDayKey = null,
             monthSelectedDayKey = null,
+            visibleRange = may,
         ).calendarDaysByDay.getValue(dayKey)
         formatter.clearRecordedWork()
         formatter.contextKey = "second-context"
@@ -302,6 +307,7 @@ class CalendarTransformsTest {
             listDisplayModePreference = CalendarListDisplayModePreference.TIMELINE,
             listSelectedDayKey = null,
             monthSelectedDayKey = null,
+            visibleRange = may,
         )
 
         assertFalse(first.timelineHourLabels === changedContext.timelineHourLabels)
@@ -327,6 +333,7 @@ class CalendarTransformsTest {
             listDisplayModePreference = CalendarListDisplayModePreference.TIMELINE,
             listSelectedDayKey = null,
             monthSelectedDayKey = null,
+            visibleRange = may,
         )
 
         assertEquals(setOf(key), year.taskDayKeys)
@@ -369,7 +376,7 @@ class CalendarTransformsTest {
         val week = cache.render(
             today = LocalDate(2026, 5, 5), dayInputs = inputs, formattingContextKey = formatter.formattingContextKey,
             viewPreference = CalendarViewPreference.WEEK, listDisplayModePreference = CalendarListDisplayModePreference.TIMELINE,
-            listSelectedDayKey = null, monthSelectedDayKey = null, visibleRange = window,
+            listSelectedDayKey = null, monthSelectedDayKey = null, visibleRange = window, expandSpans = true,
         )
         val continuation = week.calendarDaysByDay.getValue(firstKey).timedRows.single()
         assertTrue(continuation.task === overnight)
@@ -382,7 +389,7 @@ class CalendarTransformsTest {
         val day = cache.render(
             today = LocalDate(2026, 5, 5), dayInputs = inputs, formattingContextKey = formatter.formattingContextKey,
             viewPreference = CalendarViewPreference.DAY, listDisplayModePreference = CalendarListDisplayModePreference.TIMELINE,
-            listSelectedDayKey = null, monthSelectedDayKey = null, visibleRange = window,
+            listSelectedDayKey = null, monthSelectedDayKey = null, visibleRange = window, expandSpans = true,
         )
         assertTrue(week.calendarDaysByDay.getValue(firstKey) === day.calendarDaysByDay.getValue(firstKey))
         assertEquals(24, day.timelineHourLabels.size)
@@ -391,16 +398,55 @@ class CalendarTransformsTest {
         val year = cache.render(
             today = LocalDate(2026, 5, 5), dayInputs = inputs, formattingContextKey = formatter.formattingContextKey,
             viewPreference = CalendarViewPreference.YEAR, listDisplayModePreference = CalendarListDisplayModePreference.TIMELINE,
-            listSelectedDayKey = null, monthSelectedDayKey = null, visibleRange = window,
+            listSelectedDayKey = null, monthSelectedDayKey = null, visibleRange = window, expandSpans = true,
         )
         assertEquals(setOf(firstKey, secondKey), year.taskDayKeys)
         assertTrue(year.calendarDaysByDay.isEmpty())
         assertTrue(year.timelineHourLabels.isEmpty())
         assertEquals(0, formatter.nonHourFormatCalls)
         val classic = cache.renderMonth(LocalDate(2026, 5, 5), inputs)
-        assertEquals(inputs.keys, classic.taskDayKeys)
+        assertEquals(inputs.keys.filterTo(mutableSetOf()) { it in may.keys }, classic.taskDayKeys)
+        assertFalse(dayKey(ancient) in classic.calendarDaysByDay)
+        val selectedStart = cache.renderMonth(LocalDate(2026, 5, 5), inputs, selected = dayKey(ancient))
+        assertEquals(inputs.keys, selectedStart.taskDayKeys)
+        assertEquals(longSpan, selectedStart.selectedDayProjection.rows.single().task)
+        assertTrue(selectedStart.calendarDaysByDay.keys.all { it == dayKey(ancient) || it in may.keys })
         assertTrue(classic.calendarDaysByDay.getValue(firstKey).rows.isEmpty())
         assertEquals("10:00 PM", classic.calendarDaysByDay.getValue(dayKey(dayStart)).timedRows.first().timelineTimeText)
+    }
+
+    @Test
+    fun onlyTheWindowAndSelectedDayAreFormattedAndClassicNeverAddsContinuations() {
+        val formatter = CountingCalendarFormatter()
+        val cache = CalendarProjectionCache(formatter)
+        val window = CalendarVisibleRange(LocalDate(2026, 5, 4), LocalDate(2026, 5, 6))
+        val inputs = (-20..100).associate { offset ->
+            val start = dayStart + offset * MILLIS_PER_DAY + 9 * MILLIS_PER_HOUR
+            dayKey(start) to listOf(testTask(
+                id = "day-$offset", deadline = start, endDeadline = start + MILLIS_PER_DAY,
+                status = TaskStatus.DONE,
+            ))
+        }
+        val selected = dayKey(dayStart) + 90
+        val first = dayKey(dayStart)
+        val expected = setOf(first, first + 1, selected)
+        for (expand in listOf(false, true)) {
+            formatter.clearRecordedWork()
+            val render = cache.render(
+                today = LocalDate(2026, 5, 4), dayInputs = inputs, formattingContextKey = formatter.formattingContextKey,
+                viewPreference = CalendarViewPreference.LIST, listDisplayModePreference = CalendarListDisplayModePreference.TIMELINE,
+                listSelectedDayKey = selected, monthSelectedDayKey = null, visibleRange = window, expandSpans = expand,
+            )
+            assertEquals(expected, render.calendarDaysByDay.keys)
+            assertEquals(expected, render.taskDayKeys)
+            assertEquals(if (expand) listOf("day--1", "day-0") else listOf("day-0"),
+                render.calendarDaysByDay.getValue(first).rows.map { it.task.id })
+            assertEquals(if (expand) listOf("day-89", "day-90") else listOf("day-90"),
+                render.selectedDayProjection.rows.map { it.task.id })
+            assertTrue(render.selectedDayProjection.rows.all { it.task.status == TaskStatus.DONE })
+            assertTrue(formatter.nonHourFormatCalls > 0)
+            assertTrue(formatter.formattedMillis.none { dayKey(it) in (first + 3)..(selected - 2) })
+        }
     }
 
     @Test
@@ -497,6 +543,7 @@ class CalendarTransformsTest {
     private fun CalendarProjectionCache.renderMonth(
         today: LocalDate,
         dayInputs: Map<Long, List<com.udnahc.opentasks.data.model.Task>>,
+        selected: Long? = null,
     ) = render(
         today = today,
         dayInputs = dayInputs,
@@ -504,7 +551,8 @@ class CalendarTransformsTest {
         viewPreference = CalendarViewPreference.MONTH,
         listDisplayModePreference = CalendarListDisplayModePreference.TIMELINE,
         listSelectedDayKey = null,
-        monthSelectedDayKey = null,
+        monthSelectedDayKey = selected,
+        visibleRange = may,
     )
 }
 

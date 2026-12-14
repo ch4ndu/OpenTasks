@@ -1,17 +1,23 @@
 package com.udnahc.opentasks.viewmodel
 
+import androidx.lifecycle.viewModelScope
 import app.cash.turbine.ReceiveTurbine
 import app.cash.turbine.test
 import com.udnahc.opentasks.data.auth.*
+import com.udnahc.opentasks.data.extensions.computeLocalMillis
+import com.udnahc.opentasks.data.model.ATTACHMENT_OWNER_TASK
 import com.udnahc.opentasks.data.model.AppConstants
 import com.udnahc.opentasks.data.model.AttachmentSummary
 import com.udnahc.opentasks.data.model.Category
+import com.udnahc.opentasks.data.model.LinkedTaskRow
 import com.udnahc.opentasks.data.model.Note
 import com.udnahc.opentasks.data.model.RecurrenceType
 import com.udnahc.opentasks.data.model.Task
 import com.udnahc.opentasks.data.model.TaskCompletion
 import com.udnahc.opentasks.data.model.TaskListFilter
 import com.udnahc.opentasks.data.model.TaskListViewMode
+import com.udnahc.opentasks.data.model.TaskOverviewRow
+import com.udnahc.opentasks.data.model.TaskStatus
 import com.udnahc.opentasks.data.repository.AppSettingsRepository
 import com.udnahc.opentasks.data.repository.AttachmentRepository
 import com.udnahc.opentasks.data.repository.CategoryRepository
@@ -27,6 +33,8 @@ import com.udnahc.opentasks.domain.usecase.task.*
 import com.udnahc.opentasks.testutil.*
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.job
 import java.util.concurrent.atomic.AtomicInteger
 import com.udnahc.opentasks.data.model.TaskPriority
 import com.udnahc.opentasks.data.notification.NotificationScheduler
@@ -48,14 +56,13 @@ import com.udnahc.opentasks.testutil.FakeTaskRepository
 import com.udnahc.opentasks.testutil.testCountdown
 import com.udnahc.opentasks.testutil.testTask
 import kotlinx.coroutines.ExperimentalCoroutinesApi
-import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.first
-import kotlinx.coroutines.launch
-import kotlinx.coroutines.test.UnconfinedTestDispatcher
+import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.test.runTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 
 @OptIn(ExperimentalCoroutinesApi::class)
@@ -98,7 +105,7 @@ class ReadStateRetryTest : MainDispatcherRule() {
             assertEquals(listOf(ListCount(category, 1)), first.lists)
             fail.complete(Unit)
             assertEquals(first.copy(loadState = EditorLoadState.ERROR), awaitItem())
-            vm.retryLoad()
+            vm.onIntent(TaskOverviewIntent.Retry)
             assertEquals(first.copy(loadState = EditorLoadState.LOADING), awaitItem())
             retry.complete(Unit)
             val recovered = awaitItem()
@@ -115,7 +122,7 @@ class ReadStateRetryTest : MainDispatcherRule() {
         val release = CompletableDeferred<Unit>()
         val attempts = AtomicInteger()
         val tasks = object : TaskRepository by FakeTaskRepository() {
-            override fun getAllTasks() = flow<List<Task>> {
+            override fun observeTaskOverviewRows() = flow<List<TaskOverviewRow>> {
                 if (attempts.incrementAndGet() == 1) error("Count read failed")
                 release.await()
                 emit(emptyList())
@@ -128,7 +135,7 @@ class ReadStateRetryTest : MainDispatcherRule() {
         )
         vm.state.test {
             assertTrue(awaitMatching { it.loadState == EditorLoadState.ERROR }.smartViews.isEmpty())
-            vm.retryLoad()
+            vm.onIntent(TaskOverviewIntent.Retry)
             assertEquals(EditorLoadState.LOADING, awaitItem().loadState)
             release.complete(Unit)
             val empty = awaitItem()
@@ -197,15 +204,15 @@ class ReadStateRetryTest : MainDispatcherRule() {
                     val row = if (showAll) choices.allTasks.single() else choices.suggestions.single().rows.single()
                     assertEquals(candidate, row.task)
                     assertEquals(category.name, row.metaText)
-                    vm.toggleComplete(selected)
+                    vm.onIntent(ShortlistIntent.ToggleComplete(selected))
                     assertEquals(selected.id, vm.taskPendingSeriesChoice.value?.taskId)
                     fail.complete(Unit)
                     assertEquals(rows.copy(loadState = EditorLoadState.ERROR), main.awaitItem())
                     assertEquals(choices.copy(loadState = EditorLoadState.ERROR), awaitItem())
                     assertEquals(null, vm.taskPendingSeriesChoice.value)
-                    vm.toggleComplete(selected)
+                    vm.onIntent(ShortlistIntent.ToggleComplete(selected))
                     assertEquals(null, vm.taskPendingSeriesChoice.value)
-                    vm.retryLoad()
+                    vm.onIntent(ShortlistIntent.Retry)
                     assertEquals(rows.copy(loadState = EditorLoadState.LOADING), main.awaitItem())
                     assertEquals(choices.copy(loadState = EditorLoadState.LOADING), awaitItem())
                     retry.complete(Unit)
@@ -221,7 +228,7 @@ class ReadStateRetryTest : MainDispatcherRule() {
 
     @Test
     fun countdownInitialReadFailureRecoversWithExplicitRetry() = runTest(dispatcher) {
-        val countdown = testCountdown(id = "recovered")
+        val countdown = testCountdown(id = "recovered").copy(smartListVisibility = com.udnahc.opentasks.data.model.SmartListVisibility.ALWAYS)
         var subscriptions = 0
         val repository = object : CountdownRepository by FakeCountdownRepository() {
             override fun getAllCountdowns() = flow {
@@ -231,14 +238,12 @@ class ReadStateRetryTest : MainDispatcherRule() {
             }
         }
         val viewModel = CountdownViewModel(ObserveAllCountdownsUseCase(repository), LocalDaySignal())
-        backgroundScope.launch(UnconfinedTestDispatcher(testScheduler)) { viewModel.allCountdowns.collect() }
-
-        viewModel.loadState.test {
-            while (awaitItem() != CountdownLoadState.ERROR) Unit
-            assertTrue(viewModel.allCountdowns.value.isEmpty())
-            viewModel.retryLoad()
-            while (awaitItem() != CountdownLoadState.READY) Unit
-            assertEquals(listOf(countdown), viewModel.allCountdowns.first { it.isNotEmpty() })
+        viewModel.state.test {
+            val failed = awaitMatching { it.loadState == CountdownLoadState.ERROR }
+            assertTrue(failed.items.isEmpty())
+            viewModel.onIntent(CountdownIntent.Retry)
+            val ready = awaitMatching { it.loadState == CountdownLoadState.READY }
+            assertEquals(listOf(countdown), ready.items.map { it.countdown })
             assertEquals(2, subscriptions)
             cancelAndIgnoreRemainingEvents()
         }
@@ -249,10 +254,10 @@ class ReadStateRetryTest : MainDispatcherRule() {
         val task = testTask(id = "recovered", priority = TaskPriority.HIGH)
         var subscriptions = 0
         val repository = object : TaskRepository by FakeTaskRepository() {
-            override fun getAllTasks() = flow {
+            override fun observeTaskListRows(includeContent: Boolean, includeSyncState: Boolean) = flow {
                 subscriptions += 1
                 if (subscriptions == 1) error("Injected read failure")
-                emit(listOf(task))
+                emit(FakeTaskRepository(listOf(task)).observeTaskListRows(includeContent, includeSyncState).first())
             }
         }
         val scheduler = ScheduleTaskRemindersAction(NotificationScheduler(), repository)
@@ -265,20 +270,13 @@ class ReadStateRetryTest : MainDispatcherRule() {
             observeTaskImageSummaries = ObserveTaskImageSummariesUseCase(FakeAttachmentRepository()),
             localDaySignal = LocalDaySignal(),
         )
-        backgroundScope.launch(UnconfinedTestDispatcher(testScheduler)) { viewModel.priorityProjections.collect() }
-
-        viewModel.loadState.test {
-            while (awaitItem() != MatrixLoadState.ERROR) Unit
-            assertTrue(viewModel.priorityProjections.value.values.all { it.visibleTasks.isEmpty() })
-            viewModel.retryLoad()
-            while (awaitItem() != MatrixLoadState.READY) Unit
+        viewModel.classicState.test {
+            val failed = awaitMatching { it.loadState == MatrixLoadState.ERROR }
+            assertTrue(failed.projections.values.all { it.visibleTasks.isEmpty() })
+            viewModel.onIntent(MatrixIntent.Retry)
+            val ready = awaitMatching { it.loadState == MatrixLoadState.READY }
             assertEquals(2, subscriptions)
-            cancelAndIgnoreRemainingEvents()
-        }
-        viewModel.priorityProjections.test {
-            var projection = awaitItem()
-            while (projection[TaskPriority.HIGH]?.visibleTasks?.isEmpty() != false) projection = awaitItem()
-            assertEquals(listOf(task), projection.getValue(TaskPriority.HIGH).visibleTasks)
+            assertEquals(listOf(task.copy(content = "")), ready.projections.getValue(TaskPriority.HIGH).visibleTasks)
             cancelAndIgnoreRemainingEvents()
         }
     }
@@ -288,9 +286,9 @@ class ReadStateRetryTest : MainDispatcherRule() {
         val subscriptions = AtomicInteger()
         val task = testTask(id = "weekly", categoryId = AppConstants.DEFAULT_INBOX_ID, priority = TaskPriority.HIGH)
         val repository = object : TaskRepository by FakeTaskRepository(listOf(task)) {
-            override fun getAllTasks() = flow {
+            override fun observeTaskListRows(includeContent: Boolean, includeSyncState: Boolean) = flow {
                 val attempt = subscriptions.incrementAndGet()
-                emit(listOf(task))
+                emit(FakeTaskRepository(listOf(task)).observeTaskListRows(includeContent, includeSyncState).first())
                 if (attempt == 1) { fail.await(); error("Injected task failure") }
                 awaitCancellation()
             }
@@ -299,16 +297,16 @@ class ReadStateRetryTest : MainDispatcherRule() {
         val vm = WeeklyReviewViewModel(ObserveAllTasksUseCase(repository), ObserveAllCategoriesUseCase(FakeCategoryRepository()), LocalDaySignal(), PlainTaskDueTextProvider, ToggleTaskCompleteAction(repository, reminders), SetTaskShortlistedAction(repository), boundary(), UpdateTaskStatusAction(repository, reminders))
         vm.state.test {
             awaitMatching { !it.loading && it.rows.isNotEmpty() }
-            vm.selectStep(ReviewStep.IMPORTANT)
+            vm.onIntent(WeeklyReviewIntent.SelectStep(ReviewStep.IMPORTANT))
             awaitMatching { it.step == ReviewStep.IMPORTANT }
             fail.complete(Unit)
             awaitMatching { it.error }
-            vm.complete(task)
+            vm.onIntent(WeeklyReviewIntent.Complete(task))
             assertTrue(vm.pendingIds.value.isEmpty())
-            vm.retryLoad()
+            vm.onIntent(WeeklyReviewIntent.Retry)
             val recovered = awaitMatching { !it.loading && !it.error }
             assertEquals(ReviewStep.IMPORTANT, recovered.step)
-            assertEquals(task, recovered.rows.single().task)
+            assertEquals(task.copy(content = ""), recovered.rows.single().task)
             assertEquals(2, subscriptions.get())
             cancelAndIgnoreRemainingEvents()
         }
@@ -331,17 +329,51 @@ class ReadStateRetryTest : MainDispatcherRule() {
         val vm = BulkTasksViewModel(null, ObserveAllTasksUseCase(repository), ObserveAllCategoriesUseCase(categories), LocalDaySignal(), PlainTaskDueTextProvider, BulkUpdateTasksAction(repository, categories), boundary())
         vm.state.test {
             awaitMatching { !it.loading && it.rows.isNotEmpty() }
-            vm.toggle(task.id)
-            awaitMatching { task.id in it.selected }
+            vm.onIntent(BulkTasksIntent.Toggle(task.id))
+            vm.selectedIds.first { task.id in it }
             fail.complete(Unit)
             awaitMatching { it.error }
-            vm.apply(BulkTaskChange.Shortlist(true))
+            vm.onIntent(BulkTasksIntent.Apply(BulkTaskChange.Shortlist(true)))
             assertTrue(!vm.busy.value)
-            vm.retryLoad()
+            vm.onIntent(BulkTasksIntent.Retry)
             val recovered = awaitMatching { !it.loading && !it.error }
-            assertEquals(setOf(task.id), recovered.selected)
+            assertEquals(listOf(task.id), recovered.rows.map { it.task.id })
+            assertEquals(setOf(task.id), vm.selectedIds.first { it.isNotEmpty() })
             assertEquals(2, subscriptions.get())
             cancelAndIgnoreRemainingEvents()
+        }
+    }
+
+    @Test
+    fun noteTasksSortByDescendingLocalUpdateTimeAcrossClockRollback() = runTest(dispatcher) {
+        val note = testNote()
+        val afterRollback = LinkedTaskRow(
+            id = "after", sourceNoteId = note.id, title = "After rollback",
+            categoryId = AppConstants.DEFAULT_INBOX_ID, status = TaskStatus.TODO,
+            recurrenceType = RecurrenceType.NONE, deadline = null,
+            updatedAt = computeLocalMillis(2026, 11, 1, 1, 5),
+        )
+        val beforeRollback = afterRollback.copy(
+            id = "before", title = "Before rollback", updatedAt = computeLocalMillis(2026, 11, 1, 1, 55),
+        )
+        val tasks = object : TaskRepository by FakeTaskRepository() {
+            // Timestamp conversion preserves the DAO's descending UTC order.
+            override fun observeLinkedTasks(noteId: String) = flowOf(listOf(afterRollback, beforeRollback))
+        }
+        val vm = NoteTasksViewModel(
+            note.id, ObserveNoteByIdUseCase(FakeNoteRepository(listOf(note))), ObserveLinkedTasksUseCase(tasks),
+            ObserveAllCategoriesUseCase(FakeCategoryRepository()), PlainTaskDueTextProvider, LocalDaySignal(),
+        )
+        try {
+            vm.state.test {
+                val ready = awaitMatching { !it.loading }
+                assertFalse(ready.error)
+                assertEquals(listOf("before", "after"), ready.rows.map { it.task.id })
+                assertEquals(listOf(beforeRollback.updatedAt, afterRollback.updatedAt), ready.rows.map { it.task.updatedAt })
+                cancelAndIgnoreRemainingEvents()
+            }
+        } finally {
+            vm.viewModelScope.coroutineContext.job.cancelAndJoin()
         }
     }
 
@@ -356,10 +388,10 @@ class ReadStateRetryTest : MainDispatcherRule() {
                 emit(null)
             }
         }
-        val vm = NoteTasksViewModel("missing", ObserveNoteByIdUseCase(notes), ObserveAllTasksUseCase(FakeTaskRepository()), ObserveAllCategoriesUseCase(FakeCategoryRepository()), PlainTaskDueTextProvider, LocalDaySignal())
+        val vm = NoteTasksViewModel("missing", ObserveNoteByIdUseCase(notes), ObserveLinkedTasksUseCase(FakeTaskRepository()), ObserveAllCategoriesUseCase(FakeCategoryRepository()), PlainTaskDueTextProvider, LocalDaySignal())
         vm.state.test {
             awaitMatching { it.error }
-            vm.retryLoad()
+            vm.onIntent(NoteTasksIntent.Retry)
             awaitMatching { it.loading && !it.error }
             release.complete(Unit)
             val ready = awaitMatching { !it.loading && !it.error }
@@ -374,9 +406,9 @@ class ReadStateRetryTest : MainDispatcherRule() {
         for (historyFails in listOf(true, false)) {
             val subscriptions = AtomicInteger()
             val taskReads = object : TaskRepository by FakeTaskRepository() {
-                override fun getAllTasks() = flow<List<Task>> {
+                override fun observeActiveTaskIds() = flow<Set<String>> {
                     if (!historyFails && subscriptions.incrementAndGet() == 1) error("Injected task failure")
-                    emit(emptyList())
+                    emit(emptySet())
                 }
             }
             val history = object : CompletionRepository {
@@ -385,12 +417,12 @@ class ReadStateRetryTest : MainDispatcherRule() {
                     emit(emptyList())
                 }
             }
-            val vm = LogbookViewModel(ObserveCompletionsUseCase(history), ObserveAllTasksUseCase(taskReads), LocalDaySignal(), EnglishDateTimeFormatter)
-            vm.setPeriod(LogbookPeriod.ALL)
-            vm.setCategory("retained")
+            val vm = LogbookViewModel(ObserveCompletionsUseCase(history), ObserveActiveTaskIdsUseCase(taskReads), LocalDaySignal(), EnglishDateTimeFormatter)
+            vm.onIntent(LogbookIntent.SetPeriod(LogbookPeriod.ALL))
+            vm.onIntent(LogbookIntent.SetCategory("retained"))
             vm.state.test {
                 awaitMatching { it.error }
-                vm.retryLoad()
+                vm.onIntent(LogbookIntent.Retry)
                 val ready = awaitMatching { !it.loading && !it.error }
                 assertEquals(LogbookPeriod.ALL, ready.period)
                 assertEquals("retained", ready.categoryId)
@@ -411,10 +443,10 @@ class ReadStateRetryTest : MainDispatcherRule() {
             val subscriptions = AtomicInteger()
             val task = testTask(id = "list", categoryId = "category")
             val repository = object : TaskRepository by FakeTaskRepository(listOf(task)) {
-                override fun getAllTasks() = flow {
+                override fun observeTaskListRows(includeContent: Boolean, includeSyncState: Boolean) = flow {
                     val attempt = if (source == "tasks") subscriptions.incrementAndGet() else 0
                     if (attempt == 1) { started.complete(Unit); release.await() } else if (attempt > 1) retryRelease.await()
-                    emit(listOf(task))
+                    emit(FakeTaskRepository(listOf(task)).observeTaskListRows(includeContent, includeSyncState).first())
                     if (attempt == 1) { fail.await(); error("Injected task failure") }
                     awaitCancellation()
                 }
@@ -449,22 +481,84 @@ class ReadStateRetryTest : MainDispatcherRule() {
                 }
             }
             val vm = taskList(repository, categories, settings, attachments)
-            vm.loadState.test {
-                awaitMatching { it == TaskListLoadState.LOADING }
+            vm.state.test {
+                awaitMatching { it.loadState == TaskListLoadState.LOADING }
                 started.await()
-                assertEquals(TaskListLoadState.LOADING, vm.loadState.value, source)
+                assertEquals(TaskListLoadState.LOADING, vm.state.value.loadState, source)
                 release.complete(Unit)
-                awaitMatching { it == TaskListLoadState.READY }
+                val ready = awaitMatching { it.loadState == TaskListLoadState.READY }
+                assertEquals(listOf(task), ready.listProjection.groupedActiveTasks.flatMap { it.tasks })
+                assertEquals(setOf(task.id), ready.previews.keys)
+                assertEquals(setOf(task.id), ready.dueText.keys)
                 fail.complete(Unit)
-                awaitMatching { it == TaskListLoadState.ERROR }
-                assertEquals("Retained title", vm.categoryName.value)
-                vm.retryLoad()
-                awaitMatching { it == TaskListLoadState.LOADING }
+                awaitMatching { it.loadState == TaskListLoadState.ERROR }
+                assertEquals("Retained title", vm.state.value.categoryName)
+                vm.onIntent(TaskListIntent.Retry)
+                awaitMatching { it.loadState == TaskListLoadState.LOADING }
                 retryRelease.complete(Unit)
-                awaitMatching { it == TaskListLoadState.READY }
+                assertEquals(ready, awaitMatching { it.loadState == TaskListLoadState.READY })
                 assertEquals(2, subscriptions.get(), source)
                 cancelAndIgnoreRemainingEvents()
             }
+        }
+    }
+
+    @Test
+    fun listReplacesAndClearsRowsWithoutWaitingForAnotherImageRead() = runTest(dispatcher) {
+        val first = testTask(id = "first", categoryId = "category")
+        val next = testTask(id = "next", categoryId = "category")
+        val tasks = FakeTaskRepository(listOf(first))
+        val firstImage = AttachmentSummary(ATTACHMENT_OWNER_TASK, first.id, 1, "first.jpg", null)
+        val nextImage = firstImage.copy(ownerId = next.id, firstThumbnailPath = "next.jpg")
+        val subscriptions = AtomicInteger()
+        val updateImages = CompletableDeferred<Unit>()
+        val cancelled = CompletableDeferred<Unit>()
+        val attachments = object : AttachmentRepository by FakeAttachmentRepository() {
+            override fun observeTaskImageSummaries() = flow {
+                if (subscriptions.incrementAndGet() > 1) awaitCancellation()
+                try {
+                    emit(listOf(firstImage, nextImage))
+                    updateImages.await()
+                    emit(listOf(firstImage.copy(imageCount = 2), nextImage))
+                    emit(listOf(firstImage.copy(imageCount = 2), nextImage.copy(imageCount = 2)))
+                    awaitCancellation()
+                } finally {
+                    cancelled.complete(Unit)
+                }
+            }
+        }
+        val vm = taskList(tasks, FakeCategoryRepository(), FakeAppSettingsRepository(), attachments)
+        try {
+            vm.state.test {
+                val initial = awaitMatching { it.loadState == TaskListLoadState.READY }
+                assertEquals(listOf(first), initial.listProjection.groupedActiveTasks.flatMap { it.tasks })
+                assertEquals(mapOf(first.id to firstImage), initial.images)
+                tasks.replaceTasks(listOf(next))
+                val replaced = awaitItem()
+                assertEquals(TaskListLoadState.READY, replaced.loadState)
+                assertEquals(listOf(next), replaced.listProjection.groupedActiveTasks.flatMap { it.tasks })
+                assertEquals(mapOf(next.id to nextImage), replaced.images)
+                updateImages.complete(Unit)
+                assertEquals(replaced.copy(images = mapOf(next.id to nextImage.copy(imageCount = 2))), awaitItem())
+
+                tasks.replaceTasks(emptyList())
+                val empty = awaitItem()
+                assertEquals(TaskListLoadState.READY, empty.loadState)
+                assertEquals(TaskListViewModel.ListProjection(), empty.listProjection)
+                assertTrue(empty.images.isEmpty())
+                assertTrue(empty.dueText.isEmpty())
+                assertTrue(empty.previews.isEmpty())
+                assertFalse(cancelled.isCompleted)
+
+                vm.onIntent(TaskListIntent.SetViewMode(TaskListViewMode.BOARD))
+                val board = awaitMatching { it.loadState == TaskListLoadState.READY }
+                assertEquals(TaskListViewMode.BOARD, board.viewMode)
+                assertTrue(cancelled.isCompleted)
+                assertEquals(1, subscriptions.get())
+                cancelAndIgnoreRemainingEvents()
+            }
+        } finally {
+            vm.viewModelScope.coroutineContext.job.cancelAndJoin()
         }
     }
 
@@ -484,26 +578,63 @@ class ReadStateRetryTest : MainDispatcherRule() {
             override fun getAllCategories() = error("Non-category filter must not read category titles")
         }
         val vm = taskList(FakeTaskRepository(), categories, FakeAppSettingsRepository(), attachments, TaskListFilter.Shortlist)
-        vm.loadState.test {
-            awaitMatching { it == TaskListLoadState.ERROR }
-            vm.setViewMode(TaskListViewMode.BOARD)
-            awaitMatching { it == TaskListLoadState.READY }
+        vm.state.test {
+            awaitMatching { it.loadState == TaskListLoadState.ERROR }
+            vm.onIntent(TaskListIntent.SetViewMode(TaskListViewMode.BOARD))
+            val board = awaitMatching { it.loadState == TaskListLoadState.READY }
+            assertEquals(TaskListViewMode.BOARD, board.viewMode)
+            assertEquals(com.udnahc.opentasks.data.model.TaskStatus.entries.toSet(), board.tasksByStatus.keys)
+            assertTrue(board.previews.isEmpty())
             assertEquals(1, subscriptions.get())
-            vm.setViewMode(TaskListViewMode.LIST)
+            vm.onIntent(TaskListIntent.SetViewMode(TaskListViewMode.LIST))
             retryStarted.await()
-            awaitMatching { it == TaskListLoadState.LOADING }
-            vm.setViewMode(TaskListViewMode.BOARD)
-            awaitMatching { it == TaskListLoadState.READY }
+            awaitMatching { it.loadState == TaskListLoadState.LOADING }
+            vm.onIntent(TaskListIntent.SetViewMode(TaskListViewMode.BOARD))
+            awaitMatching { it.loadState == TaskListLoadState.READY }
             retryCancelled.await()
             assertEquals(2, subscriptions.get())
             cancelAndIgnoreRemainingEvents()
         }
     }
 
-    private fun taskList(repository: TaskRepository, categories: CategoryRepository, settings: AppSettingsRepository, attachments: AttachmentRepository, filter: TaskListFilter = TaskListFilter.Category("category")): TaskListViewModel {
+    @Test
+    fun listWaitsForProjectedTextAndCancelsItWhenSwitchingToBoard() = runTest(dispatcher) {
+        val started = CompletableDeferred<Unit>()
+        val cancelled = CompletableDeferred<Unit>()
+        val task = testTask(id = "delayed", categoryId = "category", deadline = 100L)
+        val formatter = object : TaskDueTextProvider {
+            override suspend fun listDueText(task: Task): String {
+                started.complete(Unit)
+                try {
+                    awaitCancellation()
+                } finally {
+                    cancelled.complete(Unit)
+                }
+            }
+
+            override suspend fun matrixDueText(task: Task) = "board"
+        }
+        val vm = taskList(
+            FakeTaskRepository(listOf(task)), FakeCategoryRepository(), FakeAppSettingsRepository(),
+            FakeAttachmentRepository(), provider = formatter,
+        )
+        vm.state.test {
+            started.await()
+            assertEquals(TaskListLoadState.LOADING, vm.state.value.loadState)
+            vm.onIntent(TaskListIntent.SetViewMode(TaskListViewMode.BOARD))
+            val ready = awaitMatching { it.loadState == TaskListLoadState.READY }
+            assertEquals(TaskListViewMode.BOARD, ready.viewMode)
+            assertEquals(listOf(task.copy(content = "")), ready.tasksByStatus.values.flatten())
+            assertEquals(mapOf(task.id to "board"), ready.dueText)
+            assertTrue(cancelled.isCompleted)
+            cancelAndIgnoreRemainingEvents()
+        }
+    }
+
+    private fun taskList(repository: TaskRepository, categories: CategoryRepository, settings: AppSettingsRepository, attachments: AttachmentRepository, filter: TaskListFilter = TaskListFilter.Category("category"), provider: TaskDueTextProvider = PlainTaskDueTextProvider): TaskListViewModel {
         val day = LocalDaySignal()
         val reminders = ScheduleTaskRemindersAction(NotificationScheduler(), repository)
-        return TaskListViewModel(filter, ObserveTasksForFilterUseCase(repository, day), ObserveAllCategoriesUseCase(categories), ToggleTaskCompleteAction(repository, reminders), ToggleTaskStarredAction(repository), ObserveTaskSortOptionUseCase(settings), SaveTaskSortOptionAction(settings), ObserveTaskListViewModeUseCase(settings), SaveTaskListViewModeAction(settings), UpdateTaskStatusAction(repository, reminders), ObserveTaskImageSummariesUseCase(attachments), day)
+        return TaskListViewModel(filter, ObserveTasksForFilterUseCase(repository, day), ObserveAllCategoriesUseCase(categories), ToggleTaskCompleteAction(repository, reminders), ToggleTaskStarredAction(repository), ObserveTaskSortOptionUseCase(settings), SaveTaskSortOptionAction(settings), ObserveTaskListViewModeUseCase(settings), SaveTaskListViewModeAction(settings), UpdateTaskStatusAction(repository, reminders), ObserveTaskImageSummariesUseCase(attachments), day, provider)
     }
 
     private fun boundary(): AccountBoundaryExecutor {

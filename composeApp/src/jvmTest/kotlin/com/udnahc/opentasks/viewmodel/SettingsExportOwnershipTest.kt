@@ -76,44 +76,44 @@ class SettingsExportOwnershipTest : MainDispatcherRule() {
             }
         }
         val original = viewModel(tasks)
-        val native = RetainedExportLauncher(original::onExportResult)
-        original.prepareCsvExport(native)
+        val native = RetainedExportLauncher({ original.onIntent(SettingsIntent.ExportFinished(it)) })
+        original.onIntent(SettingsIntent.PrepareCsvExport(native))
         runCurrent()
-        assertTrue(original.exportInProgress.value)
+        assertTrue(original.exportState.value.inProgress)
         assertTrue(native.isBusy)
         assertEquals(1, reads)
 
         // A new Settings ViewModel replaces the caller; the pending picker/write owner survives.
         val recreated = viewModel(tasks)
-        native.onResult = recreated::onExportResult
-        assertFalse(recreated.exportInProgress.value)
-        recreated.prepareIcsExport(native)
-        recreated.prepareCsvExport(native)
+        native.onResult = { recreated.onIntent(SettingsIntent.ExportFinished(it)) }
+        assertFalse(recreated.exportState.value.inProgress)
+        recreated.onIntent(SettingsIntent.PrepareIcsExport(native))
+        recreated.onIntent(SettingsIntent.PrepareCsvExport(native))
         runCurrent()
         assertEquals(1, reads)
         assertEquals(listOf("text/csv"), native.accepted.map { it.mimeType })
-        assertTrue(native.isBusy || recreated.exportInProgress.value)
+        assertTrue(native.isBusy || recreated.exportState.value.inProgress)
 
         // A completed write remains busy until the started caller consumes its terminal result.
         native.complete(native.accepted.single().completed())
-        recreated.prepareIcsExport(native)
+        recreated.onIntent(SettingsIntent.PrepareIcsExport(native))
         runCurrent()
         assertEquals(1, reads)
         assertTrue(native.deliver())
-        assertEquals(ExportResult.Success(2, setOf(CsvReminderOmission.END_RELATIVE)), recreated.exportResult.value)
-        assertFalse(native.isBusy || recreated.exportInProgress.value)
+        assertEquals(ExportResult.Success(2, setOf(CsvReminderOmission.END_RELATIVE)), recreated.exportState.value.result)
+        assertFalse(native.isBusy || recreated.exportState.value.inProgress)
 
-        recreated.prepareIcsExport(native)
+        recreated.onIntent(SettingsIntent.PrepareIcsExport(native))
         runCurrent()
         assertEquals(2, reads)
         assertEquals(listOf("text/csv", "text/calendar"), native.accepted.map { it.mimeType })
-        assertTrue(recreated.exportInProgress.value)
+        assertTrue(recreated.exportState.value.inProgress)
         assertFalse(native.deliver()) // The prior completion cannot clear this new preparation.
-        assertTrue(recreated.exportInProgress.value)
+        assertTrue(recreated.exportState.value.inProgress)
         native.complete(native.accepted.last().completed())
         assertTrue(native.deliver())
-        assertFalse(recreated.exportInProgress.value)
-        assertEquals(ExportResult.Success(2), recreated.exportResult.value)
+        assertFalse(recreated.exportState.value.inProgress)
+        assertEquals(ExportResult.Success(2), recreated.exportState.value.result)
     }
 
     @Test
@@ -123,16 +123,16 @@ class SettingsExportOwnershipTest : MainDispatcherRule() {
         val lossy = clean.copy(omissions = setOf(CsvReminderOmission.END_RELATIVE))
         val success = getString(Res.string.export_success, 1)
         val warning = getString(Res.string.export_omitted_end_reminders)
-        vm.onExportResult(lossy)
+        vm.onIntent(SettingsIntent.ExportFinished(lossy))
         mountSettings(vm).use { scene ->
             val messages = scene.visibleTextsAfterRecomposition()
-            assertTrue(vm.pendingExportNotifications.value.isEmpty())
+            assertTrue(vm.exportState.value.pendingNotifications.isEmpty())
             assertTrue("$success\n$warning" in messages)
         }
 
         mountSettings(vm).use { scene ->
             assertTrue(scene.visibleTextsAfterRecomposition().none { warning in it || success in it })
-            vm.onExportResult(clean)
+            vm.onIntent(SettingsIntent.ExportFinished(clean))
             val messages = scene.visibleTextsAfterRecomposition(startMillis = 500)
             assertTrue(success in messages)
             assertTrue(messages.none { warning in it })
@@ -150,19 +150,19 @@ class SettingsExportOwnershipTest : MainDispatcherRule() {
             openSettings = { ExternalLaunchResult.FAILURE },
         )
         val vm = viewModel(tasks, checker)
-        val native = RetainedExportLauncher(vm::onExportResult)
+        val native = RetainedExportLauncher({ vm.onIntent(SettingsIntent.ExportFinished(it)) })
         val success = getString(Res.string.export_success, 1)
         val warning = getString(Res.string.export_omitted_end_reminders)
         val retry = getString(Res.string.retry)
         val failed = getString(Res.string.external_launch_failed)
-        vm.recheckPermissions()
+        vm.onIntent(SettingsIntent.RecheckPermissions)
         runCurrent()
-        vm.openNotificationSettings()
+        vm.onIntent(SettingsIntent.OpenSettings(SettingsLaunchTarget.NOTIFICATION_SETTINGS))
         runCurrent()
 
         mountSettings(vm).use { scene ->
             assertTrue(retry in scene.visibleTextsAfterRecomposition())
-            vm.prepareCsvExport(native)
+            vm.onIntent(SettingsIntent.PrepareCsvExport(native))
             runCurrent()
             native.complete(native.accepted.last().completed())
             assertTrue(native.deliver())
@@ -170,25 +170,25 @@ class SettingsExportOwnershipTest : MainDispatcherRule() {
             assertTrue(retry in waiting && failed in waiting)
             assertTrue(waiting.none { warning in it || success in it })
 
-            vm.prepareIcsExport(native)
+            vm.onIntent(SettingsIntent.PrepareIcsExport(native))
             runCurrent()
             native.complete(native.accepted.last().completed())
             assertTrue(native.deliver())
             assertTrue(retry in scene.visibleTextsAfterRecomposition(startMillis = 1000))
         }
-        assertEquals(2, vm.pendingExportNotifications.value.size)
+        assertEquals(2, vm.exportState.value.pendingNotifications.size)
 
         mountSettings(vm).use { scene ->
             val messages = scene.visibleTextsAfterRecomposition()
             assertTrue("$success\n$warning" in messages)
             assertTrue(retry !in messages)
-            assertEquals(1, vm.pendingExportNotifications.value.size)
+            assertEquals(1, vm.exportState.value.pendingNotifications.size)
         }
         mountSettings(vm).use { scene ->
             val messages = scene.visibleTextsAfterRecomposition()
             assertTrue(success in messages)
             assertTrue(messages.none { warning in it })
-            assertTrue(vm.pendingExportNotifications.value.isEmpty())
+            assertTrue(vm.exportState.value.pendingNotifications.isEmpty())
         }
         mountSettings(vm).use { scene ->
             assertTrue(scene.visibleTextsAfterRecomposition().none { success in it || warning in it })
@@ -199,17 +199,17 @@ class SettingsExportOwnershipTest : MainDispatcherRule() {
     fun staleConsumptionCannotClaimANewerIdenticalExport() {
         val vm = viewModel(FakeTaskRepository())
         val result = FileExportResult.Completed(itemCount = 1)
-        vm.onExportResult(result)
-        val first = vm.pendingExportNotifications.value.single()
-        vm.onExportResult(result)
-        val second = vm.pendingExportNotifications.value.last()
+        vm.onIntent(SettingsIntent.ExportFinished(result))
+        val first = vm.exportState.value.pendingNotifications.single()
+        vm.onIntent(SettingsIntent.ExportFinished(result))
+        val second = vm.exportState.value.pendingNotifications.last()
 
-        assertFalse(vm.consumeExportNotification(second))
-        assertTrue(vm.consumeExportNotification(first))
+        assertFalse(vm.onIntent(SettingsIntent.ConsumeExportNotification(second)))
+        assertTrue(vm.onIntent(SettingsIntent.ConsumeExportNotification(first)))
 
-        assertFalse(vm.consumeExportNotification(first))
-        assertTrue(vm.consumeExportNotification(second))
-        assertFalse(vm.consumeExportNotification(second))
+        assertFalse(vm.onIntent(SettingsIntent.ConsumeExportNotification(first)))
+        assertTrue(vm.onIntent(SettingsIntent.ConsumeExportNotification(second)))
+        assertFalse(vm.onIntent(SettingsIntent.ConsumeExportNotification(second)))
     }
 
     private fun mountSettings(vm: SettingsViewModel) = ImageComposeScene(width = 480, height = 850) {
@@ -218,9 +218,9 @@ class SettingsExportOwnershipTest : MainDispatcherRule() {
                 currentEndpoint = null,
                 syncStatus = SyncStatus.IDLE,
                 settingsLaunchFailure = vm.settingsLaunchFailure.collectAsState().value,
-                onSettingsLaunchFailureConsumed = vm::consumeSettingsLaunchFailure,
-                exportNotification = vm.pendingExportNotifications.collectAsState().value.firstOrNull(),
-                onExportNotificationConsumed = vm::consumeExportNotification,
+                onSettingsLaunchFailureConsumed = { vm.onIntent(SettingsIntent.ConsumeSettingsLaunchFailure(it)) },
+                exportNotification = vm.exportState.collectAsState().value.pendingNotifications.firstOrNull(),
+                onExportNotificationConsumed = { vm.onIntent(SettingsIntent.ConsumeExportNotification(it)) },
                 onBack = {},
             )
         }
@@ -275,22 +275,22 @@ class SettingsExportOwnershipTest : MainDispatcherRule() {
             override suspend fun getAllTasksOnceUtc() = listOf(testTask(durationReminders = if (lossy) "-1" else "0"))
         }
         val vm = viewModel(tasks)
-        val native = RetainedExportLauncher(vm::onExportResult)
+        val native = RetainedExportLauncher({ vm.onIntent(SettingsIntent.ExportFinished(it)) })
         for (terminal in listOf(FileExportResult.Cancelled, FileExportResult.Error())) {
-            vm.prepareCsvExport(native)
+            vm.onIntent(SettingsIntent.PrepareCsvExport(native))
             runCurrent()
             assertEquals(setOf(CsvReminderOmission.END_RELATIVE), native.accepted.last().omissions)
             native.complete(terminal)
             assertTrue(native.deliver())
             val expected = if (terminal == FileExportResult.Cancelled) ExportResult.Idle else ExportResult.Error
-            assertEquals(expected, vm.exportResult.value)
+            assertEquals(expected, vm.exportState.value.result)
         }
         lossy = false
-        vm.prepareCsvExport(native)
+        vm.onIntent(SettingsIntent.PrepareCsvExport(native))
         runCurrent()
         native.complete(native.accepted.last().completed())
         assertTrue(native.deliver())
-        assertEquals(ExportResult.Success(1), vm.exportResult.value)
+        assertEquals(ExportResult.Success(1), vm.exportState.value.result)
     }
 
     @Test
@@ -300,25 +300,25 @@ class SettingsExportOwnershipTest : MainDispatcherRule() {
             override val isBusy = false
             override fun launch(request: FileExportRequest): Boolean = false
         }
-        viewModel.prepareCsvExport(rejected)
+        viewModel.onIntent(SettingsIntent.PrepareCsvExport(rejected))
         runCurrent()
-        assertFalse(viewModel.exportInProgress.value)
-        assertEquals(ExportResult.Error, viewModel.exportResult.value)
+        assertFalse(viewModel.exportState.value.inProgress)
+        assertEquals(ExportResult.Error, viewModel.exportState.value.result)
 
-        viewModel.clearExportResult()
-        viewModel.prepareIcsExport(rejected)
+        viewModel.onIntent(SettingsIntent.ClearExportResult)
+        viewModel.onIntent(SettingsIntent.PrepareIcsExport(rejected))
         runCurrent()
-        assertFalse(viewModel.exportInProgress.value)
-        assertEquals(ExportResult.Error, viewModel.exportResult.value)
+        assertFalse(viewModel.exportState.value.inProgress)
+        assertEquals(ExportResult.Error, viewModel.exportState.value.result)
 
-        val accepted = RetainedExportLauncher(viewModel::onExportResult)
-        viewModel.prepareCsvExport(accepted)
+        val accepted = RetainedExportLauncher({ viewModel.onIntent(SettingsIntent.ExportFinished(it)) })
+        viewModel.onIntent(SettingsIntent.PrepareCsvExport(accepted))
         runCurrent()
         assertEquals(1, accepted.accepted.size)
-        assertTrue(viewModel.exportInProgress.value)
+        assertTrue(viewModel.exportState.value.inProgress)
         accepted.complete(FileExportResult.Error())
         accepted.deliver()
-        assertFalse(viewModel.exportInProgress.value)
+        assertFalse(viewModel.exportState.value.inProgress)
     }
 
     @Test
@@ -339,60 +339,60 @@ class SettingsExportOwnershipTest : MainDispatcherRule() {
             }
         }
         val viewModel = viewModel(tasks)
-        val oldNative = RetainedExportLauncher(viewModel::onExportResult, viewModel::abandonExport)
-        viewModel.prepareCsvExport(oldNative)
+        val oldNative = RetainedExportLauncher({ viewModel.onIntent(SettingsIntent.ExportFinished(it)) }, { viewModel.onIntent(SettingsIntent.AbandonExport) })
+        viewModel.onIntent(SettingsIntent.PrepareCsvExport(oldNative))
         runCurrent()
         assertTrue(oldReadStarted.isCompleted)
-        assertTrue(viewModel.exportInProgress.value)
+        assertTrue(viewModel.exportState.value.inProgress)
         assertFalse(oldNative.isBusy)
 
         oldNative.abandon()
-        assertFalse(viewModel.exportInProgress.value)
-        assertEquals(ExportResult.Idle, viewModel.exportResult.value)
-        val replacement = RetainedExportLauncher(viewModel::onExportResult, viewModel::abandonExport)
-        viewModel.prepareIcsExport(replacement)
+        assertFalse(viewModel.exportState.value.inProgress)
+        assertEquals(ExportResult.Idle, viewModel.exportState.value.result)
+        val replacement = RetainedExportLauncher({ viewModel.onIntent(SettingsIntent.ExportFinished(it)) }, { viewModel.onIntent(SettingsIntent.AbandonExport) })
+        viewModel.onIntent(SettingsIntent.PrepareIcsExport(replacement))
         runCurrent()
         assertEquals(listOf("text/calendar"), replacement.accepted.map { it.mimeType })
-        assertTrue(viewModel.exportInProgress.value)
+        assertTrue(viewModel.exportState.value.inProgress)
 
         releaseOldRead.complete(Unit)
         runCurrent()
         assertTrue(oldNative.accepted.isEmpty())
-        assertTrue(viewModel.exportInProgress.value)
+        assertTrue(viewModel.exportState.value.inProgress)
         assertTrue(replacement.isBusy)
-        assertEquals(ExportResult.Idle, viewModel.exportResult.value)
+        assertEquals(ExportResult.Idle, viewModel.exportState.value.result)
         replacement.complete(FileExportResult.Completed(replacement.accepted.single().itemCount))
         assertTrue(replacement.deliver())
-        assertEquals(ExportResult.Success(2), viewModel.exportResult.value)
-        assertFalse(viewModel.exportInProgress.value)
+        assertEquals(ExportResult.Success(2), viewModel.exportState.value.result)
+        assertFalse(viewModel.exportState.value.inProgress)
     }
 
     @Test
     fun acceptedNativeAbandonmentReleasesCallerAndRetiredResultsCannotFinishItsNextExport() = runTest(dispatcher) {
         val viewModel = viewModel(FakeTaskRepository(listOf(testTask(id = "one", durationReminders = "-1"))))
-        val oldNative = RetainedExportLauncher(viewModel::onExportResult, viewModel::abandonExport)
-        viewModel.prepareCsvExport(oldNative)
+        val oldNative = RetainedExportLauncher({ viewModel.onIntent(SettingsIntent.ExportFinished(it)) }, { viewModel.onIntent(SettingsIntent.AbandonExport) })
+        viewModel.onIntent(SettingsIntent.PrepareCsvExport(oldNative))
         runCurrent()
         assertTrue(oldNative.isBusy)
-        assertTrue(viewModel.exportInProgress.value)
+        assertTrue(viewModel.exportState.value.inProgress)
 
         // The native owner is retired before its abandonment callback resets the same retained VM.
         oldNative.abandon()
-        assertFalse(viewModel.exportInProgress.value)
-        assertEquals(ExportResult.Idle, viewModel.exportResult.value)
-        val replacement = RetainedExportLauncher(viewModel::onExportResult, viewModel::abandonExport)
-        viewModel.prepareIcsExport(replacement)
+        assertFalse(viewModel.exportState.value.inProgress)
+        assertEquals(ExportResult.Idle, viewModel.exportState.value.result)
+        val replacement = RetainedExportLauncher({ viewModel.onIntent(SettingsIntent.ExportFinished(it)) }, { viewModel.onIntent(SettingsIntent.AbandonExport) })
+        viewModel.onIntent(SettingsIntent.PrepareIcsExport(replacement))
         runCurrent()
         oldNative.complete(oldNative.accepted.single().completed())
         assertFalse(oldNative.deliver())
-        assertTrue(viewModel.exportInProgress.value)
+        assertTrue(viewModel.exportState.value.inProgress)
         assertTrue(replacement.isBusy)
-        assertEquals(ExportResult.Idle, viewModel.exportResult.value)
+        assertEquals(ExportResult.Idle, viewModel.exportState.value.result)
 
         replacement.complete(replacement.accepted.single().completed())
         assertTrue(replacement.deliver())
-        assertFalse(viewModel.exportInProgress.value)
-        assertEquals(ExportResult.Success(1), viewModel.exportResult.value)
+        assertFalse(viewModel.exportState.value.inProgress)
+        assertEquals(ExportResult.Success(1), viewModel.exportState.value.result)
     }
 
     @Test
@@ -409,10 +409,10 @@ class SettingsExportOwnershipTest : MainDispatcherRule() {
             },
         )
         val viewModel = viewModel(FakeTaskRepository(), checker)
-        viewModel.recheckPermissions()
+        viewModel.onIntent(SettingsIntent.RecheckPermissions)
         runCurrent()
-        assertFalse(viewModel.notificationGranted.value)
-        viewModel.openNotificationSettings()
+        assertFalse(viewModel.permissions.value.notificationGranted)
+        viewModel.onIntent(SettingsIntent.OpenSettings(SettingsLaunchTarget.NOTIFICATION_SETTINGS))
         runCurrent()
         assertTrue(entered.isCompleted)
         assertEquals(null, viewModel.settingsLaunchFailure.value)

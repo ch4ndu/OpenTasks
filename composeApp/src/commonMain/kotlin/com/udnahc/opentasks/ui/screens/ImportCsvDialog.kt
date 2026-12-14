@@ -2,7 +2,7 @@ package com.udnahc.opentasks.ui.screens
 
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
-import androidx.compose.runtime.getValue
+import com.udnahc.opentasks.viewmodel.ImportCsvIntent
 import com.udnahc.opentasks.viewmodel.ImportCsvUiState
 import com.udnahc.opentasks.viewmodel.ImportCsvViewModel
 import com.udnahc.opentasks.viewmodel.ImportErrorState
@@ -28,13 +28,15 @@ fun ImportCsvDialog(
     onPickFile: () -> Unit,
     onDismiss: () -> Unit,
 ) {
-    val uiState by viewModel.uiState.collectAsState()
+    val uiState = viewModel.uiState.collectAsState().value
     ImportCsvDialogContent(
         uiState = uiState,
         onPickFile = onPickFile,
         onDismiss = {
-            viewModel.resetState()
-            onDismiss()
+            if (!uiState.isLoading && viewModel.uiState.value === uiState) {
+                viewModel.onIntent(ImportCsvIntent.Dismiss(uiState))
+                onDismiss()
+            }
         },
     )
 }

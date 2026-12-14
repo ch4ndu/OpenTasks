@@ -58,6 +58,8 @@ import com.udnahc.opentasks.ui.theme.PriorityHigh
 import com.udnahc.opentasks.ui.theme.PriorityLow
 import com.udnahc.opentasks.ui.theme.PriorityMedium
 import com.udnahc.opentasks.ui.theme.PriorityNone
+import com.udnahc.opentasks.viewmodel.MatrixIntent
+import com.udnahc.opentasks.viewmodel.MatrixState
 import com.udnahc.opentasks.viewmodel.MatrixViewModel
 import opentasks.composeapp.generated.resources.Res
 import opentasks.composeapp.generated.resources.eisenhower_matrix
@@ -102,50 +104,42 @@ fun EisenhowerMatrixScreen(
     val taskPendingSeriesChoice by viewModel.taskPendingSeriesChoice.collectAsState()
     ModalBusyEffect(taskPendingSeriesChoice != null, onModalBusyChanged)
 
+    val onComplete: (Task) -> Unit = { viewModel.onIntent(MatrixIntent.ToggleComplete(it)) }
+    val onRetry: () -> Unit = { viewModel.onIntent(MatrixIntent.Retry) }
     if (isReimagined) {
-        val loadState by viewModel.loadState.collectAsState()
         val state by viewModel.reimaginedState.collectAsState()
-        val images by viewModel.taskImageSummaries.collectAsState()
         ReimaginedMatrixContent(
-            state = state, images = images,
-            onTaskClick = onTaskClick, onToggleComplete = viewModel::toggleComplete,
+            state = state, images = state.images,
+            onTaskClick = onTaskClick, onToggleComplete = onComplete,
             onQuadrantClick = onQuadrantClick, onAdd = onCreateTask, onSettings = onSettingsClick,
-            loadState = loadState, onRetry = viewModel::retryLoad,
+            loadState = state.loadState, onRetry = onRetry,
             isRefreshing = isRefreshing, syncEnabled = syncEnabled, onRefresh = onRefresh,
         )
     } else {
-    val loadState by viewModel.loadState.collectAsState()
-    val taskImageSummaries by viewModel.taskImageSummaries.collectAsState()
-    val priorityProjections by viewModel.priorityProjections.collectAsState()
-    val taskDueTextById by viewModel.taskDueTextById.collectAsState()
-    EisenhowerMatrixContent(
-        priorityProjections = priorityProjections,
-        taskImageSummaries = taskImageSummaries,
-        taskDueTextById = taskDueTextById,
-        onTaskClick = onTaskClick,
-        onToggleComplete = { viewModel.toggleComplete(it) },
-        onQuadrantClick = onQuadrantClick,
-        onSettingsClick = onSettingsClick,
-        isRefreshing = isRefreshing,
-        syncEnabled = syncEnabled,
-        onRefresh = onRefresh,
-        loadState = loadState,
-        onRetry = viewModel::retryLoad,
-    )
-
+        val state by viewModel.classicState.collectAsState()
+        EisenhowerMatrixContent(
+            priorityProjections = state.projections,
+            taskImageSummaries = state.images,
+            taskDueTextById = state.dueText,
+            onTaskClick = onTaskClick,
+            onToggleComplete = onComplete,
+            onQuadrantClick = onQuadrantClick,
+            onSettingsClick = onSettingsClick,
+            isRefreshing = isRefreshing,
+            syncEnabled = syncEnabled,
+            onRefresh = onRefresh,
+            loadState = state.loadState,
+            onRetry = onRetry,
+        )
     }
 
-    if (taskPendingSeriesChoice != null) {
-        CompleteSeriesDialog(
-            onCompleteOccurrence = { viewModel.completeOccurrence() },
-            onCompleteSeries = { viewModel.completeSeries() },
-            onDismiss = { viewModel.dismissSeriesChoice() },
-        )
+    taskPendingSeriesChoice?.let { choice ->
+        TaskSeriesDialog(choice) { viewModel.onIntent(MatrixIntent.ResolveSeries(it)) }
     }
 
     TaskMutationFailureEffect(
         eventFlow = viewModel.taskMutationFailureEvent,
-        consume = viewModel::consumeTaskMutationFailureEvent,
+        consume = { viewModel.onIntent(MatrixIntent.ConsumeFailure(it)) },
         onFailure = onTaskMutationFailure,
     )
 }
@@ -518,7 +512,7 @@ internal fun QuadrantTaskRow(
 
 @Composable
 private fun ReimaginedMatrixContent(
-    state: MatrixViewModel.ReimaginedState,
+    state: MatrixState,
     images: Map<String, AttachmentSummary>,
     onTaskClick: (Task) -> Unit,
     onToggleComplete: (Task) -> Unit,

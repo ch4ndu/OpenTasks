@@ -1,5 +1,6 @@
 package com.udnahc.opentasks.data.auth
 
+import com.udnahc.opentasks.viewmodel.QuickAddTaskIntent
 import com.udnahc.opentasks.quickAddCategoryFallback
 import com.udnahc.opentasks.data.model.AppConstants
 import com.udnahc.opentasks.viewmodel.QuickAddCategoryLookup
@@ -70,9 +71,9 @@ class QuickAddTaskViewModelTest {
                 fallbackDate = LocalDate(2030, 6, 10),
             ),
         )
-        fixture.viewModel.onInputChanged("Submit report tomorrow at 3pm weekly")
+        fixture.viewModel.onIntent(QuickAddTaskIntent.InputChanged("Submit report tomorrow at 3pm weekly"))
 
-        fixture.viewModel.save()
+        fixture.viewModel.onIntent(QuickAddTaskIntent.Save)
         advanceUntilIdle()
 
         val task = fixture.taskRepository.inserted.single()
@@ -91,23 +92,23 @@ class QuickAddTaskViewModelTest {
         assertEquals("", task.durationReminders)
         assertFalse(task.isUrgent)
         assertFalse(task.isImportant)
-        val event = assertIs<QuickAddTaskSaveEvent.Saved>(fixture.viewModel.saveEvent.value)
-        assertTrue(fixture.viewModel.consumeSaveEvent(event))
-        assertFalse(fixture.viewModel.consumeSaveEvent(event))
+        val event = assertIs<QuickAddTaskSaveEvent.Saved>(fixture.viewModel.uiState.value.saveEvent)
+        assertTrue(fixture.viewModel.onIntent(QuickAddTaskIntent.ConsumeSaveEvent(event)))
+        assertFalse(fixture.viewModel.onIntent(QuickAddTaskIntent.ConsumeSaveEvent(event)))
     }
 
     @Test
     fun chipDismissalKeepsPhraseLiteralAndEditingMakesChangedPhraseEligibleAgain() = runTest(dispatcher) {
         val fixture = fixture()
-        fixture.viewModel.onInputChanged("Plan tomorrow")
+        fixture.viewModel.onIntent(QuickAddTaskIntent.InputChanged("Plan tomorrow"))
         val token = fixture.viewModel.uiState.value.activeTokens.single()
 
-        fixture.viewModel.dismissToken(token.signature)
+        fixture.viewModel.onIntent(QuickAddTaskIntent.DismissToken(token.signature))
 
         assertEquals("Plan tomorrow", fixture.viewModel.uiState.value.parseResult.cleanedTitle)
         assertTrue(fixture.viewModel.uiState.value.activeTokens.isEmpty())
 
-        fixture.viewModel.onInputChanged("Plan Monday")
+        fixture.viewModel.onIntent(QuickAddTaskIntent.InputChanged("Plan Monday"))
         assertEquals("Plan", fixture.viewModel.uiState.value.parseResult.cleanedTitle)
         assertEquals(1, fixture.viewModel.uiState.value.activeTokens.size)
     }
@@ -115,12 +116,12 @@ class QuickAddTaskViewModelTest {
     @Test
     fun rapidButtonAndImeSubmissionsCreateOnlyOneTask() = runTest(dispatcher) {
         val fixture = fixture()
-        fixture.viewModel.onInputChanged("One task")
+        fixture.viewModel.onIntent(QuickAddTaskIntent.InputChanged("One task"))
 
-        fixture.viewModel.save()
-        fixture.viewModel.save()
+        fixture.viewModel.onIntent(QuickAddTaskIntent.Save)
+        fixture.viewModel.onIntent(QuickAddTaskIntent.Save)
         advanceUntilIdle()
-        fixture.viewModel.save()
+        fixture.viewModel.onIntent(QuickAddTaskIntent.Save)
         advanceUntilIdle()
 
         assertEquals(1, fixture.taskRepository.inserted.size)
@@ -129,22 +130,37 @@ class QuickAddTaskViewModelTest {
     }
 
     @Test
+    fun transferReturnsParsedSeedOnceAndPreventsDuplicateCreation() = runTest(dispatcher) {
+        val fixture = fixture()
+        val model = fixture.viewModel
+        model.onIntent(QuickAddTaskIntent.InputChanged("Plan tomorrow"))
+        val deadline = requireNotNull(model.uiState.value.parseResult.deadline)
+        val seed = requireNotNull(model.onIntent(QuickAddTaskIntent.OpenFullEditor))
+        assertEquals("Plan", seed.title)
+        assertEquals(deadline, seed.deadline)
+        assertNull(model.onIntent(QuickAddTaskIntent.OpenFullEditor))
+        model.onIntent(QuickAddTaskIntent.Save)
+        advanceUntilIdle()
+        assertTrue(fixture.taskRepository.inserted.isEmpty())
+    }
+
+    @Test
     fun tokenDismissalCannotResetPendingOrCompletedSave() = runTest(dispatcher) {
         val fixture = fixture()
         val release = CompletableDeferred<Unit>()
         val gateHolder = launch { fixture.gate.withExclusive { release.await() } }
         runCurrent()
-        fixture.viewModel.onInputChanged("Plan tomorrow")
+        fixture.viewModel.onIntent(QuickAddTaskIntent.InputChanged("Plan tomorrow"))
         val token = fixture.viewModel.uiState.value.activeTokens.single()
 
-        fixture.viewModel.save()
+        fixture.viewModel.onIntent(QuickAddTaskIntent.Save)
         runCurrent()
         val pending = fixture.viewModel.uiState.value
         assertTrue(pending.isSaving)
         assertTrue(fixture.taskRepository.inserted.isEmpty())
 
-        fixture.viewModel.dismissToken(token.signature)
-        fixture.viewModel.save()
+        fixture.viewModel.onIntent(QuickAddTaskIntent.DismissToken(token.signature))
+        fixture.viewModel.onIntent(QuickAddTaskIntent.Save)
         runCurrent()
         assertEquals(pending, fixture.viewModel.uiState.value)
 
@@ -152,8 +168,8 @@ class QuickAddTaskViewModelTest {
         gateHolder.join()
         advanceUntilIdle()
         val saved = fixture.viewModel.uiState.value
-        fixture.viewModel.dismissToken(token.signature)
-        fixture.viewModel.save()
+        fixture.viewModel.onIntent(QuickAddTaskIntent.DismissToken(token.signature))
+        fixture.viewModel.onIntent(QuickAddTaskIntent.Save)
         advanceUntilIdle()
 
         assertEquals(saved, fixture.viewModel.uiState.value)
@@ -166,12 +182,12 @@ class QuickAddTaskViewModelTest {
         val fixture = fixture()
         val warning = IllegalStateException("sync warning")
         fixture.taskRepository.insertPostCommitWarning = warning
-        fixture.viewModel.onInputChanged("Saved task")
+        fixture.viewModel.onIntent(QuickAddTaskIntent.InputChanged("Saved task"))
 
-        fixture.viewModel.save()
+        fixture.viewModel.onIntent(QuickAddTaskIntent.Save)
         advanceUntilIdle()
 
-        val event = assertIs<QuickAddTaskSaveEvent.Saved>(fixture.viewModel.saveEvent.value)
+        val event = assertIs<QuickAddTaskSaveEvent.Saved>(fixture.viewModel.uiState.value.saveEvent)
         assertEquals(warning, event.postCommitWarning?.cause)
         assertEquals(PostCommitWarningPhase.SYNC, event.postCommitWarning?.phase)
     }
@@ -180,19 +196,26 @@ class QuickAddTaskViewModelTest {
     fun failureRetainsDraftAndCanRetryWithoutPublishingSuccess() = runTest(dispatcher) {
         val fixture = fixture()
         fixture.taskRepository.insertError = IllegalStateException("write failed")
-        fixture.viewModel.onInputChanged("Keep this tomorrow")
+        fixture.viewModel.onIntent(QuickAddTaskIntent.InputChanged("Keep this tomorrow"))
 
-        fixture.viewModel.save()
+        fixture.viewModel.onIntent(QuickAddTaskIntent.Save)
         advanceUntilIdle()
 
         assertEquals("Keep this tomorrow", fixture.viewModel.uiState.value.input)
         assertTrue(fixture.viewModel.uiState.value.saveFailed)
-        assertNull(fixture.viewModel.saveEvent.value)
+        assertNull(fixture.viewModel.uiState.value.saveEvent)
         assertTrue(fixture.taskRepository.inserted.isEmpty())
 
-        fixture.viewModel.clearError()
+        val failure = requireNotNull(fixture.viewModel.uiState.value.failure)
+        fixture.viewModel.onIntent(QuickAddTaskIntent.ErrorShown(failure))
+        fixture.viewModel.onIntent(QuickAddTaskIntent.Save)
+        advanceUntilIdle()
+        val replacement = requireNotNull(fixture.viewModel.uiState.value.failure)
+        fixture.viewModel.onIntent(QuickAddTaskIntent.ErrorShown(failure))
+        assertTrue(replacement === fixture.viewModel.uiState.value.failure)
+        fixture.viewModel.onIntent(QuickAddTaskIntent.ErrorShown(replacement))
         fixture.taskRepository.insertError = null
-        fixture.viewModel.save()
+        fixture.viewModel.onIntent(QuickAddTaskIntent.Save)
         advanceUntilIdle()
         assertEquals(1, fixture.taskRepository.inserted.size)
     }
@@ -200,31 +223,31 @@ class QuickAddTaskViewModelTest {
     @Test
     fun cancellationDoesNotBecomeAnErrorOrSuccess() = runTest(dispatcher) {
         val fixture = fixture()
-        fixture.viewModel.onInputChanged("Canceled task")
+        fixture.viewModel.onIntent(QuickAddTaskIntent.InputChanged("Canceled task"))
         fixture.taskRepository.insertError = CancellationException("canceled")
 
-        fixture.viewModel.save()
+        fixture.viewModel.onIntent(QuickAddTaskIntent.Save)
         advanceUntilIdle()
 
         assertFalse(fixture.viewModel.uiState.value.saveFailed)
         assertFalse(fixture.viewModel.uiState.value.isSaving)
-        assertNull(fixture.viewModel.saveEvent.value)
+        assertNull(fixture.viewModel.uiState.value.saveEvent)
         assertTrue(fixture.taskRepository.inserted.isEmpty())
     }
 
     @Test
     fun staleOpeningBoundaryRejectsBeforePersistence() = runTest(dispatcher) {
         val fixture = fixture()
-        fixture.viewModel.onInputChanged("Do not save")
+        fixture.viewModel.onIntent(QuickAddTaskIntent.InputChanged("Do not save"))
         val replacement = fixture.binding.copy(boundaryEpoch = fixture.binding.boundaryEpoch + 1)
         fixture.accountRepository.publishState(AccountSessionState.LocalOnly(replacement))
         fixture.stateStore.setBinding(replacement)
 
-        fixture.viewModel.save()
+        fixture.viewModel.onIntent(QuickAddTaskIntent.Save)
         advanceUntilIdle()
 
         assertTrue(fixture.viewModel.uiState.value.saveFailed)
-        assertNull(fixture.viewModel.saveEvent.value)
+        assertNull(fixture.viewModel.uiState.value.saveEvent)
         assertTrue(fixture.taskRepository.inserted.isEmpty())
     }
 

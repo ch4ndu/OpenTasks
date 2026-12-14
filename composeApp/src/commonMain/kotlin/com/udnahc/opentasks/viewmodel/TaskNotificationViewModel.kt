@@ -28,9 +28,12 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.flowOn
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.onStart
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -46,6 +49,8 @@ data class TaskNotificationUiState(
     val dueText: String = "",
     val isBusy: Boolean = false,
     val hasActionError: Boolean = false,
+    val isLoading: Boolean = false,
+    val outcome: TaskNotificationOutcome? = null,
 )
 
 enum class TaskNotificationSheetFeedback {
@@ -93,70 +98,62 @@ class TaskNotificationViewModel(
     private val dateTimeFormatter: DateTimeTextFormatter = EnglishDateTimeFormatter,
 ) : ViewModel() {
 
-    private val _event = MutableStateFlow<NotificationDeepLinkEvent?>(null)
-    private val _isBusy = MutableStateFlow(false)
-    private val _hasActionError = MutableStateFlow(false)
+    private val session = MutableStateFlow(NotificationSession())
 
     @OptIn(ExperimentalCoroutinesApi::class)
-    private val task = _event
+    private val details = session.map { it.event }.distinctUntilChanged()
         .flatMapLatest { event ->
-            if (event != null) observeTaskById(event.eventId) else flowOf(null)
+            if (event == null) return@flatMapLatest flowOf(TaskNotificationUiState())
+            val notified = event.notificationAtUtcMillis.formatUtcDateTime()
+            observeTaskById(event.eventId)
+                .map { task ->
+                    TaskNotificationUiState(
+                        event = event,
+                        task = task,
+                        taskTitle = task?.title.orEmpty(),
+                        notificationTimeText = notified,
+                        dueText = task.formatDueText(),
+                    )
+                }
+                .onStart { emit(TaskNotificationUiState(event = event, isLoading = true)) }
         }
         .flowOn(Dispatchers.Default)
 
-    val uiState: StateFlow<TaskNotificationUiState> =
-        combine(_event, task, _isBusy, _hasActionError) { event, task, isBusy, hasActionError ->
-            TaskNotificationUiState(
-                event = event,
-                task = task,
-                taskTitle = task?.title.orEmpty(),
-                notificationTimeText = event?.notificationAtUtcMillis.formatUtcDateTime(),
-                dueText = task.formatDueText(),
-                isBusy = isBusy,
-                hasActionError = hasActionError,
-            )
-        }
-            .flowOn(Dispatchers.Default)
-            .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), TaskNotificationUiState())
-
-    fun setNotificationEvent(event: NotificationDeepLinkEvent) {
-        _hasActionError.value = false
-        _event.value = event
-    }
-
-    fun clearNotificationEvent() {
-        _event.value = null
-        _hasActionError.value = false
-    }
-
-    fun clearActionError() {
-        _hasActionError.value = false
-    }
-
-    /** Compatibility overload for existing non-host callers. */
-    fun markDone(onComplete: () -> Unit) {
-        markDone(
-            onTaskUpdated = {},
-            onResult = { mutation ->
-                if (mutation.value is TaskWriteResult.Updated) onComplete()
-            },
+    val uiState: StateFlow<TaskNotificationUiState> = combine(session, details) { current, loaded ->
+        val matching = if (loaded.event == current.event) loaded
+            else TaskNotificationUiState(event = current.event, isLoading = current.event != null)
+        matching.copy(
+            isBusy = current.busy || current.outcome != null,
+            hasActionError = current.failed,
+            outcome = current.outcome,
         )
+    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), TaskNotificationUiState())
+
+    fun onIntent(intent: TaskNotificationIntent.Action) {
+        when (intent) {
+            is TaskNotificationIntent.Show -> session.value = session.value.show(intent.event)
+            is TaskNotificationIntent.MarkDone -> markDone(intent.event, intent.onTaskUpdated)
+            is TaskNotificationIntent.GotIt -> gotIt(intent.event)
+        }
     }
 
-    /** Runs Mark Done and preserves the committed result for the shared sheet. */
-    fun markDone(
-        onTaskUpdated: suspend (AccountBoundary) -> Unit,
-        onResult: (CommittedMutation<TaskWriteResult>) -> Unit,
-    ) {
-        val event = _event.value ?: return
-        if (_isBusy.value) return
-        val semanticKey = event.markDoneSemanticKey(uiState.value.task)
-        val expectedBoundary = accountBoundaryExecutor?.captureForegroundBoundary()
-        if (accountBoundaryExecutor != null && expectedBoundary == null) {
-            _hasActionError.value = true
-            return
-        }
-        runAction {
+    fun onIntent(intent: TaskNotificationIntent.Clear): Boolean {
+        val current = session.value
+        if (current.event != intent.event) return false
+        return session.compareAndSet(current, current.show(null))
+    }
+
+    fun onIntent(intent: TaskNotificationIntent.ConsumeOutcome): Boolean {
+        val current = session.value
+        if (current.outcome !== intent.outcome) return false
+        return session.compareAndSet(current, current.copy(outcome = null))
+    }
+
+    private fun markDone(event: NotificationDeepLinkEvent, onTaskUpdated: suspend (AccountBoundary) -> Unit) {
+        val rendered = uiState.value
+        if (rendered.event != event || rendered.task?.id != event.eventId) return
+        val semanticKey = event.markDoneSemanticKey(rendered.task)
+        runAction(event) { expectedBoundary ->
             val (mutation, boundary) = withContext(ioDispatcher) {
                 if (accountBoundaryExecutor == null) {
                     markTaskNotificationDoneAction(
@@ -196,25 +193,12 @@ class TaskNotificationViewModel(
                     log.e { "Notification widget callback failed after committed task update" }
                 }
             }
-            try {
-                onResult(mutation)
-            } catch (error: CancellationException) {
-                throw error
-            } catch (_: Exception) {
-                log.e { "Notification result callback failed after a committed task update" }
-            }
+            TaskNotificationOutcome.MarkedDone(event, mutation)
         }
     }
 
-    fun gotIt(onResult: () -> Unit) {
-        val event = _event.value ?: return
-        if (_isBusy.value) return
-        val expectedBoundary = accountBoundaryExecutor?.captureForegroundBoundary()
-        if (accountBoundaryExecutor != null && expectedBoundary == null) {
-            _hasActionError.value = true
-            return
-        }
-        runAction {
+    private fun gotIt(event: NotificationDeepLinkEvent) {
+        runAction(event) { expectedBoundary ->
             withContext(ioDispatcher) {
                 accountBoundaryExecutor.withForegroundActionBoundary(expectedBoundary) {
                     val boundary = expectedBoundary
@@ -233,35 +217,40 @@ class TaskNotificationViewModel(
                     )
                 }
             }
-            try {
-                onResult()
-            } catch (error: CancellationException) {
-                throw error
-            } catch (_: Exception) {
-                log.e { "Notification dismissal callback failed after the reminder was dismissed" }
-            }
+            TaskNotificationOutcome.Dismissed(event)
         }
     }
 
-    private fun runAction(block: suspend () -> Unit) {
+    private fun runAction(
+        event: NotificationDeepLinkEvent,
+        block: suspend (AccountBoundary?) -> TaskNotificationOutcome,
+    ) {
+        val current = session.value
+        if (!current.canAct(event)) return
+        val expectedBoundary = accountBoundaryExecutor?.captureForegroundBoundary()
+        if (accountBoundaryExecutor != null && expectedBoundary == null) {
+            session.value = current.copy(failed = true)
+            return
+        }
+        session.value = current.copy(busy = true, failed = false)
         viewModelScope.launch {
-            _isBusy.value = true
-            _hasActionError.value = false
+            var outcome: TaskNotificationOutcome? = null
+            var failed = false
             try {
-                block()
+                outcome = block(expectedBoundary)
             } catch (error: CancellationException) {
                 throw error
             } catch (error: AccountBoundaryRejectedException) {
-                _hasActionError.value = true
+                failed = true
                 log.w { "Notification action skipped because the foreground account boundary changed" }
             } catch (error: ReminderCommandRejectedException) {
-                _hasActionError.value = true
+                failed = true
                 log.w { "Notification action rejected by its identity contract" }
             } catch (_: Exception) {
-                _hasActionError.value = true
+                failed = true
                 log.e { "Notification action failed before a committed result" }
             } finally {
-                _isBusy.value = false
+                session.value = session.value.finish(event, outcome, failed)
             }
         }
     }

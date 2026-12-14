@@ -59,6 +59,7 @@ import com.udnahc.opentasks.ui.theme.OpenTasksTheme
 import com.udnahc.opentasks.ui.theme.PrimaryBlue
 import com.udnahc.opentasks.ui.theme.priorityColor
 import com.udnahc.opentasks.viewmodel.TaskListViewModel
+import com.udnahc.opentasks.viewmodel.TaskListIntent
 import com.udnahc.opentasks.viewmodel.TaskListLoadState
 import com.udnahc.opentasks.viewmodel.TaskListViewModel.ActiveTaskListSection
 import com.udnahc.opentasks.viewmodel.TaskListViewModel.SectionGroup
@@ -100,17 +101,20 @@ fun TaskListScreen(
     onModalBusyChanged: (Boolean) -> Unit = {},
 ) {
     val taskPendingSeriesChoice by viewModel.taskPendingSeriesChoice.collectAsState()
-    val sortOption by viewModel.sortOption.collectAsState()
-    val viewMode by viewModel.viewMode.collectAsState()
-    val categoryName by viewModel.categoryName.collectAsState()
-    val loadState by viewModel.loadState.collectAsState()
+    val state by viewModel.state.collectAsState()
+    val sortOption = state.sortOption
+    val viewMode = state.viewMode
+    val loadState = state.loadState
+    val onSort: (TaskSortOption) -> Unit = { viewModel.onIntent(TaskListIntent.SetSortOption(it)) }
+    val onMode: (TaskListViewMode) -> Unit = { viewModel.onIntent(TaskListIntent.SetViewMode(it)) }
+    val onStar: (Task) -> Unit = { viewModel.onIntent(TaskListIntent.ToggleStar(it)) }
     var isSortMenuBusy by remember { mutableStateOf(false) }
     ModalBusyEffect(
         taskPendingSeriesChoice != null || isSortMenuBusy,
         onModalBusyChanged,
     )
     val listName = if (viewModel.filter is TaskListFilter.Category) {
-        categoryName
+        state.categoryName
     } else {
         taskListFilterTitle(viewModel.filter)
     }
@@ -124,35 +128,31 @@ fun TaskListScreen(
                 listName = listName,
                 onAllViewsClick = onAllViewsClick,
                 sortOption = sortOption,
-                onSortOptionSelected = viewModel::setSortOption,
+                onSortOptionSelected = onSort,
                 viewMode = viewMode,
-                onViewModeSelected = viewModel::setViewMode,
+                onViewModeSelected = onMode,
                 onSortMenuBusyChanged = { isSortMenuBusy = it },
             )
-            ReimaginedReadStatus(loadState == TaskListLoadState.LOADING, viewModel::retryLoad, Modifier.weight(1f))
+            ReimaginedReadStatus(loadState == TaskListLoadState.LOADING, { viewModel.onIntent(TaskListIntent.Retry) }, Modifier.weight(1f))
         }
     } else when (viewMode) {
         TaskListViewMode.LIST -> {
-            val listProjection by viewModel.listProjection.collectAsState()
-            val taskImageSummaries by viewModel.taskImageSummaries.collectAsState()
-            val taskContentPreviews by viewModel.taskContentPreviews.collectAsState()
-            val taskDueTextById by viewModel.taskDueTextById.collectAsState()
             TaskListContent(
                 listName = listName,
-                completedTasks = listProjection.completedTasks,
-                groupedActiveTasks = listProjection.groupedActiveTasks,
-                taskImageSummaries = taskImageSummaries,
-                taskContentPreviews = taskContentPreviews,
-                taskDueTextById = taskDueTextById,
+                completedTasks = state.listProjection.completedTasks,
+                groupedActiveTasks = state.listProjection.groupedActiveTasks,
+                taskImageSummaries = state.images,
+                taskContentPreviews = state.previews,
+                taskDueTextById = state.dueText,
                 onTaskClick = onTaskClick,
-                onToggleComplete = { viewModel.toggleComplete(it) },
-                onToggleStar = { viewModel.toggleStar(it) },
+                onToggleComplete = { viewModel.onIntent(TaskListIntent.ToggleComplete(it)) },
+                onToggleStar = onStar,
                 onAllViewsClick = onAllViewsClick,
                 onBulkTasks = onBulkTasks,
                 sortOption = sortOption,
-                onSortOptionSelected = { viewModel.setSortOption(it) },
+                onSortOptionSelected = onSort,
                 viewMode = viewMode,
-                onViewModeSelected = { viewModel.setViewMode(it) },
+                onViewModeSelected = onMode,
                 isRefreshing = isRefreshing,
                 syncEnabled = syncEnabled,
                 onRefresh = onRefresh,
@@ -161,19 +161,17 @@ fun TaskListScreen(
         }
 
         TaskListViewMode.BOARD -> {
-            val tasksByStatus by viewModel.tasksByStatus.collectAsState()
-            val taskDueTextById by viewModel.boardTaskDueTextById.collectAsState()
             Column(
                 modifier = Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background)
             ) {
                 TaskListTopBar(
                     listName = listName,
                     onAllViewsClick = onAllViewsClick,
-                onBulkTasks = onBulkTasks,
+                    onBulkTasks = onBulkTasks,
                     sortOption = sortOption,
-                    onSortOptionSelected = { viewModel.setSortOption(it) },
+                    onSortOptionSelected = onSort,
                     viewMode = viewMode,
-                    onViewModeSelected = { viewModel.setViewMode(it) },
+                    onViewModeSelected = onMode,
                     onSortMenuBusyChanged = { isSortMenuBusy = it },
                 )
                 SyncPullToRefresh(
@@ -183,16 +181,13 @@ fun TaskListScreen(
                     modifier = Modifier.fillMaxWidth().weight(1f),
                 ) {
                     KanbanBoardContent(
-                        tasksByStatus = tasksByStatus,
-                        taskDueTextById = taskDueTextById,
+                        tasksByStatus = state.tasksByStatus,
+                        taskDueTextById = state.dueText,
                         onTaskClick = onTaskClick,
                         onStatusChange = { task, newStatus ->
-                            viewModel.moveTaskToStatus(
-                                task,
-                                newStatus
-                            )
+                            viewModel.onIntent(TaskListIntent.MoveToStatus(task, newStatus))
                         },
-                        onToggleStar = { viewModel.toggleStar(it) },
+                        onToggleStar = onStar,
                         topBarHeight = 0.dp,
                         navBarHeight = navBarHeight,
                     )
@@ -201,17 +196,13 @@ fun TaskListScreen(
         }
     }
 
-    if (taskPendingSeriesChoice != null && loadState == TaskListLoadState.READY) {
-        CompleteSeriesDialog(
-            onCompleteOccurrence = { viewModel.completeOccurrence() },
-            onCompleteSeries = { viewModel.completeSeries() },
-            onDismiss = { viewModel.dismissSeriesChoice() },
-        )
+    taskPendingSeriesChoice?.takeIf { loadState == TaskListLoadState.READY }?.let { choice ->
+        TaskSeriesDialog(choice) { viewModel.onIntent(TaskListIntent.ResolveSeries(it)) }
     }
 
     TaskMutationFailureEffect(
         eventFlow = viewModel.taskMutationFailureEvent,
-        consume = viewModel::consumeTaskMutationFailureEvent,
+        consume = { viewModel.onIntent(TaskListIntent.ConsumeFailure(it)) },
         onFailure = onTaskMutationFailure,
     )
 }

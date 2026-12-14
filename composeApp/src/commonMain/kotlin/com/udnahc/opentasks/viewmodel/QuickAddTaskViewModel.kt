@@ -1,66 +1,37 @@
 package com.udnahc.opentasks.viewmodel
 
-import com.udnahc.opentasks.data.model.Category
-import kotlinx.coroutines.flow.onStart
-import kotlinx.coroutines.flow.flowOn
-import kotlinx.coroutines.flow.catch
-import kotlinx.coroutines.flow.map
-import kotlinx.coroutines.flow.stateIn
-import kotlinx.coroutines.flow.SharingStarted
-import com.udnahc.opentasks.domain.usecase.category.ObserveAllCategoriesUseCase
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
-import com.udnahc.opentasks.data.auth.AccountBoundary
 import com.udnahc.opentasks.data.auth.AccountBoundaryExecutor
 import com.udnahc.opentasks.data.auth.AccountBoundaryRejectedException
 import com.udnahc.opentasks.data.extensions.localMillisToLocalDateTime
 import com.udnahc.opentasks.data.extensions.localNow
-import com.udnahc.opentasks.data.repository.PostCommitWarning
+import com.udnahc.opentasks.data.model.Category
+import com.udnahc.opentasks.data.model.TaskFormData
 import com.udnahc.opentasks.domain.action.task.AddTaskAction
+import com.udnahc.opentasks.domain.usecase.category.ObserveAllCategoriesUseCase
 import com.udnahc.opentasks.domain.usecase.task.ParseQuickTaskInputUseCase
 import com.udnahc.opentasks.domain.usecase.task.QuickTaskCreationContext
-import com.udnahc.opentasks.domain.usecase.task.QuickTaskParseResult
-import com.udnahc.opentasks.domain.usecase.task.QuickTaskToken
 import kotlin.coroutines.cancellation.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.IO
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.catch
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.flowOn
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.onStart
+import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.datetime.LocalDateTime
 import org.lighthousegames.logging.logging
 
 private val log = logging("QuickAddTaskViewModel")
-
-data class QuickAddTaskUiState(
-    val input: String,
-    val parseResult: QuickTaskParseResult,
-    val isSaving: Boolean = false,
-    val isSaved: Boolean = false,
-    val saveFailed: Boolean = false,
-) {
-    val activeTokens: List<QuickTaskToken>
-        get() = parseResult.recognizedTokens.filter { it.isActive }
-
-    val canSave: Boolean
-        get() = parseResult.cleanedTitle.isNotBlank() && !isSaving && !isSaved
-}
-
-sealed interface QuickAddCategoryLookup {
-    data object Loading : QuickAddCategoryLookup
-    data class Ready(val name: String?) : QuickAddCategoryLookup
-    data object Failed : QuickAddCategoryLookup
-}
-
-sealed interface QuickAddTaskSaveEvent {
-    data class Saved(
-        val taskId: String,
-        val postCommitWarning: PostCommitWarning? = null,
-    ) : QuickAddTaskSaveEvent
-}
 
 class QuickAddTaskViewModel(
     private val context: QuickTaskCreationContext,
@@ -84,39 +55,53 @@ class QuickAddTaskViewModel(
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), QuickAddCategoryLookup.Loading)
 
     private val reference = referenceTimeProvider()
-    private val openingBoundary: AccountBoundary? = accountBoundaryExecutor.captureForegroundBoundary()
-    private val suppressedTokenSignatures = mutableSetOf<String>()
-    private val _uiState = MutableStateFlow(stateFor(""))
-    val uiState: StateFlow<QuickAddTaskUiState> = _uiState.asStateFlow()
+    private val openingBoundary = accountBoundaryExecutor.captureForegroundBoundary()
+    private val state = MutableStateFlow(stateFor("", emptySet()))
+    val uiState = state.asStateFlow()
+    val saveEvent = uiState.map { it.saveEvent }.distinctUntilChanged()
 
-    private val _saveEvent = MutableStateFlow<QuickAddTaskSaveEvent?>(null)
-    val saveEvent: StateFlow<QuickAddTaskSaveEvent?> = _saveEvent.asStateFlow()
-
-    fun onInputChanged(input: String) {
-        if (_uiState.value.isSaving || _uiState.value.isSaved) return
-        _uiState.value = stateFor(input)
+    fun onIntent(intent: QuickAddTaskIntent.Action) {
+        when (intent) {
+            is QuickAddTaskIntent.InputChanged -> state.update {
+                if (it.canEdit) stateFor(intent.input, it.dismissedSignatures) else it
+            }
+            is QuickAddTaskIntent.DismissToken -> state.update { current ->
+                if (current.canEdit && current.activeTokens.any { it.signature == intent.signature }) {
+                    stateFor(current.input, current.dismissedSignatures + intent.signature)
+                } else current
+            }
+            is QuickAddTaskIntent.ErrorShown -> state.update {
+                if (it.failure === intent.failure) it.copy(operation = QuickAddOperation.Editing) else it
+            }
+            QuickAddTaskIntent.Save -> save()
+        }
     }
 
-    fun dismissToken(signature: String) {
-        if (_uiState.value.isSaving || _uiState.value.isSaved) return
-        val token = _uiState.value.activeTokens.firstOrNull { it.signature == signature } ?: return
-        suppressedTokenSignatures += token.signature
-        _uiState.value = stateFor(_uiState.value.input)
+    fun onIntent(intent: QuickAddTaskIntent.ConsumeSaveEvent): Boolean {
+        val current = state.value
+        return current.saveEvent === intent.event &&
+            state.compareAndSet(current, current.copy(operation = QuickAddOperation.Saved(null)))
     }
 
-    fun clearError() {
-        _uiState.update { it.copy(saveFailed = false) }
+    // Claim synchronously in the navigation callback so a second tap cannot also save the task.
+    fun onIntent(intent: QuickAddTaskIntent.OpenFullEditor): TaskFormData? {
+        val current = state.value
+        if (!current.canEdit || openingBoundary == null ||
+            accountBoundaryExecutor.captureForegroundBoundary() != openingBoundary
+        ) return null
+        if (!state.compareAndSet(current, current.copy(operation = QuickAddOperation.Transferred))) return null
+        return current.editorSeed(context)
     }
 
-    fun save() {
-        val state = _uiState.value
-        if (!state.canSave) return
-        _uiState.value = state.copy(isSaving = true, saveFailed = false)
+    private fun save() {
+        val current = state.value
+        if (!current.canSave || !state.compareAndSet(current, current.copy(operation = QuickAddOperation.Saving))) return
+        val boundary = accountBoundaryExecutor.captureForegroundBoundary()
         viewModelScope.launch(ioDispatcher) {
-            try {
-                val expectedBoundary = openingBoundary ?: throw AccountBoundaryRejectedException()
-                val result = state.parseResult
-                val committed = accountBoundaryExecutor.withForegroundBoundary(expectedBoundary) {
+            val outcome = try {
+                if (boundary == null || boundary != openingBoundary) throw AccountBoundaryRejectedException()
+                val result = current.parseResult
+                val committed = accountBoundaryExecutor.withForegroundBoundary(boundary) {
                     addTaskAction(
                         title = result.cleanedTitle,
                         content = "",
@@ -128,30 +113,26 @@ class QuickAddTaskViewModel(
                         categoryId = context.categoryId,
                     )
                 }
-                val task = committed.value
-                _uiState.update { it.copy(isSaved = true) }
-                _saveEvent.value = QuickAddTaskSaveEvent.Saved(task.id, committed.postCommitWarning)
+                QuickAddOperation.Saved(QuickAddTaskSaveEvent.Saved(committed.value.id, committed.postCommitWarning))
             } catch (error: CancellationException) {
+                state.value = current.copy(operation = QuickAddOperation.Editing)
                 throw error
             } catch (error: Exception) {
                 log.e(error) { "Failed to save a quick task" }
-                _uiState.update { it.copy(saveFailed = true) }
-            } finally {
-                _uiState.update { it.copy(isSaving = false) }
+                QuickAddOperation.Failed()
             }
+            state.value = current.copy(operation = outcome)
         }
     }
 
-    fun consumeSaveEvent(event: QuickAddTaskSaveEvent): Boolean =
-        _saveEvent.compareAndSet(expect = event, update = null)
-
-    private fun stateFor(input: String): QuickAddTaskUiState = QuickAddTaskUiState(
+    private fun stateFor(input: String, dismissed: Set<String>) = QuickAddTaskUiState(
         input = input,
         parseResult = parser(
             rawInput = input,
             reference = reference,
             context = context,
-            suppressedTokenSignatures = suppressedTokenSignatures,
+            suppressedTokenSignatures = dismissed,
         ),
+        dismissedSignatures = dismissed,
     )
 }

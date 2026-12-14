@@ -9,3 +9,9 @@ data class AttachmentSummary(
 )
 
 fun AttachmentSummary.ownerKey(): String = "$ownerType:$ownerId"
+
+data class TaskImageSummaryRow(
+    val ownerId: String,
+    val thumbnailPath: String,
+    val syncState: AttachmentSyncState,
+)

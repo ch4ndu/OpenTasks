@@ -1,5 +1,7 @@
 package com.udnahc.opentasks.viewmodel
 
+import com.udnahc.opentasks.domain.usecase.task.ObserveNoteTaskLinksUseCase
+import com.udnahc.opentasks.domain.usecase.task.ObserveLinkedTasksUseCase
 import com.udnahc.opentasks.domain.action.task.ToggleTaskCompleteAction
 import com.udnahc.opentasks.domain.action.task.ScheduleTaskRemindersAction
 import com.udnahc.opentasks.data.notification.NotificationScheduler
@@ -17,7 +19,6 @@ import com.udnahc.opentasks.domain.time.LocalDaySignal
 import com.udnahc.opentasks.domain.usecase.note.ObserveAllNotesUseCase
 import com.udnahc.opentasks.domain.usecase.note.ObserveNoteByIdUseCase
 import com.udnahc.opentasks.domain.usecase.tag.ObserveAllTagsUseCase
-import com.udnahc.opentasks.domain.usecase.task.ObserveAllTasksUseCase
 import com.udnahc.opentasks.testutil.FakeNoteRepository
 import com.udnahc.opentasks.testutil.FakeTagRepository
 import com.udnahc.opentasks.testutil.testNote
@@ -141,6 +142,8 @@ class NoteListProjectionTest : MainDispatcherRule() {
         val tasks = FakeTaskRepository()
         val viewModel = NoteViewModel(
             toggleTaskCompleteAction = ToggleTaskCompleteAction(tasks, ScheduleTaskRemindersAction(NotificationScheduler(), tasks)),
+            observeNoteTaskLinks = ObserveNoteTaskLinksUseCase(tasks),
+            observeLinkedTasks = ObserveLinkedTasksUseCase(tasks),
             observeAllNotes = ObserveAllNotesUseCase(repository),
             observeNoteById = ObserveNoteByIdUseCase(repository),
             addNoteAction = AddNoteAction(repository),
@@ -184,16 +187,17 @@ class NoteListProjectionTest : MainDispatcherRule() {
             ObserveAllNotesUseCase(repository), ObserveNoteByIdUseCase(repository),
             AddNoteAction(repository), UpdateNoteAction(repository), DeleteNoteAction(repository),
             ToggleTaskCompleteAction(tasks, ScheduleTaskRemindersAction(NotificationScheduler(), tasks)),
-            observeAllTasks = ObserveAllTasksUseCase(tasks), observeAllTags = ObserveAllTagsUseCase(tags),
+            ObserveNoteTaskLinksUseCase(tasks), ObserveLinkedTasksUseCase(tasks),
+            observeAllTags = ObserveAllTagsUseCase(tags),
         )
-        model.libraryFilter.value = NoteLibraryFilter(tagId = "work")
+        model.onIntent(NoteIntent.Filter.Tag("work"))
         model.libraryRead.test {
             assertEquals(NoteLoadState.LOADING, awaitItem().state)
             reads.send(Result.failure(IllegalStateException("initial tag read")))
             val failed = awaitItem()
             assertEquals(NoteLoadState.ERROR, failed.state)
             assertNull(failed.value)
-            model.retryLibrary()
+            model.onIntent(NoteIntent.RetryLibrary)
             assertEquals(NoteLoadState.LOADING, awaitItem().state)
             reads.send(Result.success(listOf(testTag(id = "work", name = "Work"))))
             val ready = awaitItem()
@@ -203,7 +207,7 @@ class NoteListProjectionTest : MainDispatcherRule() {
             reads.send(Result.failure(IllegalStateException("tag refresh")))
             assertEquals(ready.copy(state = NoteLoadState.ERROR), awaitItem())
             assertEquals(NoteLoadState.ERROR, model.tagRead.value.state)
-            model.retryTags()
+            model.onIntent(NoteIntent.RetryTags)
             assertEquals(ready.copy(state = NoteLoadState.LOADING), awaitItem())
             reads.send(Result.success(emptyList()))
             assertEquals(NoteRead(emptyList<NoteListItem>(), NoteLoadState.READY), awaitItem())

@@ -5,6 +5,7 @@ import com.udnahc.opentasks.data.model.TaskEditorSnapshot
 import com.udnahc.opentasks.data.model.StoredTaskRange
 import com.udnahc.opentasks.data.model.AppSettings
 import com.udnahc.opentasks.data.model.ATTACHMENT_OWNER_TASK
+import com.udnahc.opentasks.data.model.ATTACHMENT_KIND_IMAGE
 import com.udnahc.opentasks.data.model.Attachment
 import com.udnahc.opentasks.data.model.AttachmentSummary
 import com.udnahc.opentasks.data.model.AttachmentSyncState
@@ -13,6 +14,13 @@ import com.udnahc.opentasks.data.model.Countdown
 import com.udnahc.opentasks.data.model.Note
 import com.udnahc.opentasks.data.model.Tag
 import com.udnahc.opentasks.data.model.Task
+import com.udnahc.opentasks.data.model.CalendarTaskRecord
+import com.udnahc.opentasks.data.model.CalendarTaskSpan
+import com.udnahc.opentasks.data.model.LinkedTaskRow
+import com.udnahc.opentasks.data.model.NoteTaskLink
+import com.udnahc.opentasks.data.model.TaskListRow
+import com.udnahc.opentasks.data.model.TaskOverviewRow
+import com.udnahc.opentasks.data.model.TaskStatus
 import com.udnahc.opentasks.data.model.TaskTag
 import com.udnahc.opentasks.data.repository.AppSettingsRepository
 import com.udnahc.opentasks.data.repository.AttachmentRepository
@@ -29,6 +37,7 @@ import com.udnahc.opentasks.data.repository.TaskGraphDeletionResult
 import com.udnahc.opentasks.data.extensions.localNow
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.onStart
 import kotlinx.coroutines.flow.update
@@ -64,6 +73,54 @@ class FakeTaskRepository(initialTasks: List<Task> = emptyList()) : TaskRepositor
     }
 
     override fun getAllTasks(): Flow<List<Task>> = tasksFlow.onStart { allTasksSubscriptionCount += 1 }
+
+    private fun activeRows() = getAllTasks().map { tasks -> tasks.filterNot { it.isDeleted } }
+
+    override fun observeTaskOverviewRows() = activeRows().map { tasks ->
+        tasks.map { TaskOverviewRow(it.categoryId, it.status, it.deadline, it.priority, it.isStarred, it.isShortlisted) }
+    }.distinctUntilChanged()
+
+    override fun observeTaskListRows(includeContent: Boolean, includeSyncState: Boolean) = activeRows().map { tasks ->
+        tasks.sortedByDescending { it.updatedAt }.map {
+            TaskListRow(
+                it.id, it.title, if (includeContent) it.content else "", it.priority, it.deadline,
+                it.recurrenceType, it.status, it.completedAt, it.isStarred, it.isShortlisted,
+                it.categoryId, it.createdAt, it.updatedAt, if (includeSyncState) it.pbId else null,
+                includeSyncState && it.isSynced,
+            )
+        }
+    }.distinctUntilChanged()
+
+    override fun observeCalendarTasks() = activeRows().map { tasks ->
+        tasks.sortedByDescending { it.updatedAt }.mapNotNull { task ->
+            val deadline = task.deadline ?: return@mapNotNull null
+            CalendarTaskRecord(
+                task.id, task.title, task.priority, deadline, task.endDeadline, task.isAllDay,
+                task.notifyBeforeValue, task.recurrenceType, task.status, task.categoryId,
+                task.updatedAt, task.pbId, task.isSynced,
+            )
+        }
+    }.distinctUntilChanged()
+
+    override fun observeCalendarSpans() = activeRows().map { tasks ->
+        tasks.mapNotNull { task -> task.deadline?.let { CalendarTaskSpan(it, task.endDeadline) } }
+    }.distinctUntilChanged()
+
+    override fun observeActiveTaskIds() = activeRows().map { tasks ->
+        tasks.map { it.id }.toSet()
+    }.distinctUntilChanged()
+
+    override fun observeNoteTaskLinks() = activeRows().map { tasks ->
+        tasks.groupBy { it.sourceNoteId }.mapNotNull { (id, linked) ->
+            id?.let { NoteTaskLink(it, linked.size, linked.any { task -> task.status != TaskStatus.DONE }) }
+        }.sortedBy { it.sourceNoteId }
+    }.distinctUntilChanged()
+
+    override fun observeLinkedTasks(noteId: String) = activeRows().map { tasks ->
+        tasks.filter { it.sourceNoteId == noteId }.sortedByDescending { it.updatedAt }.map {
+            LinkedTaskRow(it.id, noteId, it.title, it.categoryId, it.status, it.recurrenceType, it.deadline, it.updatedAt)
+        }
+    }.distinctUntilChanged()
 
     override suspend fun getTaskById(id: String): Task? {
         getTaskByIdCalls++
@@ -169,7 +226,8 @@ class FakeAttachmentRepository(initialAttachments: List<Attachment> = emptyList(
 
     override fun observeTaskImageSummaries(): Flow<List<AttachmentSummary>> =
         attachmentsFlow.map { attachments ->
-            attachments.filter { !it.isDeleted && it.ownerType == ATTACHMENT_OWNER_TASK }
+            attachments.filter { !it.isDeleted && it.ownerType == ATTACHMENT_OWNER_TASK && it.kind == ATTACHMENT_KIND_IMAGE }
+                .sortedBy { it.ownerId }
                 .groupBy { it.ownerType to it.ownerId }
                 .map { (key, values) ->
                     val ordered = values.sortedWith(compareBy<Attachment> { it.sortOrder }.thenBy { it.createdAt })
@@ -181,7 +239,7 @@ class FakeAttachmentRepository(initialAttachments: List<Attachment> = emptyList(
                         worstSyncState = values.worstSyncState(),
                     )
                 }
-        }
+        }.distinctUntilChanged()
 
     override suspend fun getByIdAnyState(id: String): Attachment? =
         attachmentsFlow.value.firstOrNull { it.id == id }

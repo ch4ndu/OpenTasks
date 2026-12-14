@@ -14,7 +14,6 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
@@ -32,17 +31,18 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.alpha
+import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
-import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.graphics.drawOutline
+import androidx.compose.ui.layout.Layout
+import androidx.compose.ui.layout.layout
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
-import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.constrainHeight
 import androidx.compose.ui.unit.dp
-import com.udnahc.opentasks.data.extensions.dayKeyFromDate
 import com.udnahc.opentasks.data.model.Task
 import com.udnahc.opentasks.domain.usecase.task.CalendarDayProjection
 import com.udnahc.opentasks.domain.usecase.task.EMPTY_CALENDAR_DAY_PROJECTION
@@ -51,6 +51,7 @@ import com.udnahc.opentasks.ui.theme.isReimagined
 import androidx.compose.material3.CircularProgressIndicator
 import com.udnahc.opentasks.ui.theme.OpenTasksTheme
 import com.udnahc.opentasks.ui.theme.PrimaryBlue
+import com.udnahc.opentasks.viewmodel.CalendarPagerAnchor
 import com.udnahc.opentasks.ui.theme.priorityColor
 import opentasks.composeapp.generated.resources.Res
 import opentasks.composeapp.generated.resources.calendar_overflow
@@ -146,6 +147,16 @@ internal fun MonthViewContent(
     }
 }
 
+private fun Modifier.collapseHeight(
+    from: Dp,
+    to: Dp,
+    progress: Animatable<Float, *>,
+) = layout { measurable, constraints ->
+    val height = constraints.constrainHeight((from + (to - from) * progress.value).roundToPx())
+    val child = measurable.measure(constraints.copy(minHeight = height, maxHeight = height))
+    layout(child.width, child.height) { child.placeRelative(0, 0) }
+}
+
 @Composable
 private fun CollapsibleMonthPager(
     collapseProgress: Animatable<Float, *>,
@@ -160,15 +171,14 @@ private fun CollapsibleMonthPager(
     calendarDaysByDay: Map<Long, CalendarDayProjection>,
     onDayClick: (CalendarDay) -> Unit,
 ) {
-    val progress = collapseProgress.value
-    val gridHeight = gridAvailable - (gridAvailable - collapsedWeekHeight) * progress
+    val expanded by remember(collapseProgress) { derivedStateOf { collapseProgress.value == 0f } }
 
     HorizontalPager(
         state = pagerState,
         modifier = Modifier
             .fillMaxWidth()
-            .height(gridHeight),
-        userScrollEnabled = progress == 0f,
+            .collapseHeight(gridAvailable, collapsedWeekHeight, collapseProgress),
+        userScrollEnabled = expanded,
     ) { page ->
         val offset = page - centreIndex
         var y = todayYear
@@ -181,16 +191,8 @@ private fun CollapsibleMonthPager(
         }
 
         val weeks = remember(y, m) { buildMonthWeeks(y, m) }
-        val pageCalendarDaysByDay = remember(weeks, calendarDaysByDay) {
-            weeks.flatten().associate { day ->
-                dayKeyFromDate(day.year, day.month, day.day) to calendarDaysByDay[
-                    dayKeyFromDate(day.year, day.month, day.day)
-                ]
-            }
-        }
         val isCurrentPage = page == pagerState.currentPage
         val pageSelectedDay = if (isCurrentPage) selectedDay else null
-        val pageProgress = if (isCurrentPage) progress else 0f
 
         AnimatedMonthGrid(
             weeks = weeks,
@@ -198,8 +200,8 @@ private fun CollapsibleMonthPager(
             todayMonth = todayMonth,
             todayDay = todayDay,
             selectedDay = pageSelectedDay,
-            collapseProgress = pageProgress,
-            calendarDaysByDay = pageCalendarDaysByDay,
+            collapseProgress = collapseProgress,
+            calendarDaysByDay = calendarDaysByDay,
             onDayClick = onDayClick,
         )
     }
@@ -217,8 +219,8 @@ private fun StackedMonthEvents(
     calendarDaysByDay: Map<Long, CalendarDayProjection>,
     onDayClick: (CalendarDay) -> Unit,
 ) {
-    val progress = collapseProgress.value
-    if (progress <= 0f || selectedDay == null) return
+    val visible by remember(collapseProgress) { derivedStateOf { collapseProgress.value > 0f } }
+    if (!visible || selectedDay == null) return
 
     val dimens = OpenTasksTheme.dimens
     val currentPageOffset = pagerState.currentPage - centreIndex
@@ -232,18 +234,15 @@ private fun StackedMonthEvents(
     }
     val currentWeeks = remember(pageYear, pageMonth) { buildMonthWeeks(pageYear, pageMonth) }
     val selectedWeek = currentWeeks.firstOrNull { week -> week.any { it == selectedDay } }
-    val selectedWeekProjections = remember(selectedWeek, calendarDaysByDay) {
-        selectedWeek.orEmpty().map { day ->
-            day to calendarDaysByDay[dayKeyFromDate(day.year, day.month, day.day)]
-        }
-    }
 
     Box(
         modifier = Modifier
             .fillMaxWidth()
-            .height(stackedEventsHeight * progress)
-            .alpha(progress)
-            .graphicsLayer { clip = true },
+            .collapseHeight(0.dp, stackedEventsHeight, collapseProgress)
+            .graphicsLayer {
+                alpha = collapseProgress.value
+                clip = true
+            },
     ) {
         if (selectedWeek != null) {
             Row(
@@ -252,8 +251,9 @@ private fun StackedMonthEvents(
                     .padding(horizontal = dimens.paddingSmall),
                 horizontalArrangement = Arrangement.SpaceEvenly,
             ) {
-            selectedWeekProjections.forEach { (day, dayProjection) ->
-                val isSelected = day == selectedDay
+                selectedWeek.forEach { day ->
+                    val dayProjection = calendarDaysByDay[day.dayKey]
+                    val isSelected = day == selectedDay
 
                     Column(
                         modifier = Modifier
@@ -314,7 +314,7 @@ private fun StackedMonthEvents(
     HorizontalDivider(
         color = MaterialTheme.colorScheme.surfaceVariant,
         thickness = dimens.dividerThin,
-        modifier = Modifier.alpha(progress),
+        modifier = Modifier.graphicsLayer { alpha = collapseProgress.value },
     )
 }
 
@@ -394,84 +394,75 @@ private fun AnimatedMonthGrid(
     todayMonth: Int,
     todayDay: Int,
     selectedDay: CalendarDay?,
-    collapseProgress: Float,
-    calendarDaysByDay: Map<Long, CalendarDayProjection?>,
+    collapseProgress: Animatable<Float, *>,
+    calendarDaysByDay: Map<Long, CalendarDayProjection>,
     onDayClick: (CalendarDay) -> Unit,
 ) {
     val selectedWeekIndex = if (selectedDay != null) {
         weeks.indexOfFirst { week -> week.any { it == selectedDay } }
     } else -1
 
-    BoxWithConstraints(
+    val collapsedHeight = OpenTasksTheme.dimens.calendarCollapsedWeekHeight
+    Layout(
         modifier = Modifier.fillMaxSize(),
-    ) {
-        val totalHeightPx = with(LocalDensity.current) { maxHeight.toPx() }
-        val expandedRowHeightPx = totalHeightPx / weeks.size
-        val collapsedRowHeightPx =
-            with(LocalDensity.current) { OpenTasksTheme.dimens.calendarCollapsedWeekHeight.toPx() }
-
-        var cumulativeOffset = 0f
-
-        weeks.forEachIndexed { weekIndex, week ->
-            val rowHeight: Float
-            val rowAlpha: Float
-
-            if (selectedWeekIndex < 0) {
-                rowHeight = expandedRowHeightPx
-                rowAlpha = 1f
-            } else if (weekIndex == selectedWeekIndex) {
-                rowHeight = expandedRowHeightPx +
-                        (collapsedRowHeightPx - expandedRowHeightPx) * collapseProgress
-                rowAlpha = 1f
-            } else {
-                rowHeight = expandedRowHeightPx * (1f - collapseProgress)
-                rowAlpha = 1f - collapseProgress
-            }
-
-            val rowHeightDp = with(LocalDensity.current) { rowHeight.toDp() }
-            val yOffset = cumulativeOffset
-
-            if (rowHeight > 0.5f) {
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(rowHeightDp)
-                        .offset { IntOffset(0, yOffset.roundToInt()) }
-                        .alpha(rowAlpha),
-                ) {
+        content = {
+            weeks.forEachIndexed { index, week ->
+                val selectedWeek = index == selectedWeekIndex
+                Box(Modifier.graphicsLayer {
+                    alpha = if (selectedWeekIndex < 0 || selectedWeek) 1f else 1f - collapseProgress.value
+                }) {
                     WeekRowContent(
-                        weekProjections = remember(week, calendarDaysByDay) {
-                            week.map { day ->
-                                day to calendarDaysByDay[dayKeyFromDate(day.year, day.month, day.day)]
-                            }
-                        },
+                        week = week,
+                        calendarDaysByDay = calendarDaysByDay,
                         todayYear = todayYear,
                         todayMonth = todayMonth,
                         todayDay = todayDay,
                         selectedDay = selectedDay,
                         collapseProgress = collapseProgress,
-                        isSelectedWeek = weekIndex == selectedWeekIndex,
+                        isSelectedWeek = selectedWeek,
                         onDayClick = onDayClick,
                     )
                 }
             }
-
-            cumulativeOffset += rowHeight
+        },
+    ) { rows, constraints ->
+        val progress = if (selectedWeekIndex < 0) 0f else collapseProgress.value
+        val rowHeight = constraints.maxHeight.toFloat() / rows.size
+        val otherHeight = rowHeight * (1f - progress)
+        val selectedHeight = otherHeight + collapsedHeight.toPx() * progress
+        val placeables = rows.mapIndexed { index, row ->
+            val height = if (index == selectedWeekIndex) selectedHeight else otherHeight
+            if (height <= 0.5f) null else {
+                val pixels = height.roundToInt().coerceAtMost(constraints.maxHeight)
+                row.measure(constraints.copy(minHeight = pixels, maxHeight = pixels))
+            }
+        }
+        layout(constraints.maxWidth, constraints.maxHeight) {
+            var y = 0f
+            placeables.forEachIndexed { index, row ->
+                row?.placeRelative(0, y.roundToInt())
+                y += if (index == selectedWeekIndex) selectedHeight else otherHeight
+            }
         }
     }
 }
 
 @Composable
 private fun WeekRowContent(
-    weekProjections: List<Pair<CalendarDay, CalendarDayProjection?>>,
+    week: List<CalendarDay>,
+    calendarDaysByDay: Map<Long, CalendarDayProjection>,
     todayYear: Int,
     todayMonth: Int,
     todayDay: Int,
     selectedDay: CalendarDay?,
-    collapseProgress: Float,
+    collapseProgress: Animatable<Float, *>,
     isSelectedWeek: Boolean,
     onDayClick: (CalendarDay) -> Unit,
 ) {
+    val hasSelection by remember(collapseProgress) { derivedStateOf { collapseProgress.value > 0f } }
+    val showEvents by remember(collapseProgress, isSelectedWeek) {
+        derivedStateOf { !isSelectedWeek || 1f - collapseProgress.value > 0.01f }
+    }
     val dimens = OpenTasksTheme.dimens
     Row(
         modifier = Modifier
@@ -479,7 +470,8 @@ private fun WeekRowContent(
             .padding(horizontal = dimens.paddingSmall),
         horizontalArrangement = Arrangement.SpaceEvenly,
     ) {
-        weekProjections.forEach { (day, dayProjection) ->
+        week.forEach { day ->
+            val dayProjection = calendarDaysByDay[day.dayKey]
             val isToday = day.year == todayYear && day.month == todayMonth && day.day == todayDay
             val isSelected = day == selectedDay
 
@@ -488,16 +480,17 @@ private fun WeekRowContent(
                     .weight(1f)
                     .fillMaxHeight()
                     .then(
-                        if (isSelected && collapseProgress > 0f) {
-                            Modifier.background(
-                                (if (isReimagined) MaterialTheme.colorScheme.primary else PrimaryBlue).copy(alpha = 0.25f * collapseProgress),
-                                RoundedCornerShape(
+                        if (isSelected) {
+                            val color = if (isReimagined) MaterialTheme.colorScheme.primary else PrimaryBlue
+                            Modifier.drawWithCache {
+                                val shape = RoundedCornerShape(
                                     topStart = dimens.cornerLarge,
                                     topEnd = dimens.cornerLarge,
-                                    bottomStart = 0.dp,
-                                    bottomEnd = 0.dp,
-                                ),
-                            )
+                                ).createOutline(size, layoutDirection, this)
+                                onDrawBehind {
+                                    drawOutline(shape, color, alpha = 0.25f * collapseProgress.value)
+                                }
+                            }
                         } else Modifier
                     )
                     .clickable(enabled = day.isCurrentMonth) { onDayClick(day) }
@@ -519,7 +512,7 @@ private fun WeekRowContent(
                         .size(dimens.calendarWeekDayCircle)
                         .then(
                             when {
-                                isSelected && collapseProgress > 0f -> Modifier.background(
+                                isSelected && hasSelection -> Modifier.background(
                                     (if (isReimagined) MaterialTheme.colorScheme.primary else PrimaryBlue), CircleShape
                                 )
 
@@ -544,10 +537,11 @@ private fun WeekRowContent(
                 Spacer(Modifier.height(dimens.spacerTiny))
 
                 // Event bars — shown in expanded state, fade out when collapsing
-                val eventBarAlpha = if (isSelectedWeek) 1f - collapseProgress else 1f
-                if (eventBarAlpha > 0.01f && dayProjection?.rows?.isNotEmpty() == true) {
+                if (showEvents && dayProjection?.rows?.isNotEmpty() == true) {
                     BoxWithConstraints(
-                        modifier = Modifier.fillMaxWidth().weight(1f),
+                        modifier = Modifier.fillMaxWidth().weight(1f).graphicsLayer {
+                            alpha = if (isSelectedWeek) 1f - collapseProgress.value else 1f
+                        },
                     ) {
                         val eventBarHeight = dimens.calendarEventBarHeight
                         val overflowHeight = dimens.calendarEventOverflowHeight
@@ -555,7 +549,7 @@ private fun WeekRowContent(
                         val maxVisible =
                             ((availableHeight - overflowHeight) / eventBarHeight).toInt()
                                 .coerceAtLeast(1)
-                        val prefix = remember(dayProjection, maxVisible) {
+                        val prefix = remember(dayProjection.rows, maxVisible) {
                             calendarTaskPrefix(dayProjection.rows, maxVisible)
                         }
 
@@ -566,7 +560,6 @@ private fun WeekRowContent(
                                         .fillMaxWidth()
                                         .height(eventBarHeight)
                                         .padding(vertical = 1.dp)
-                                        .alpha(eventBarAlpha)
                                         .clip(RoundedCornerShape(dimens.cornerTiny))
                                         .background(priorityColor(row.task.priority).copy(alpha = 0.2f))
                                         .padding(horizontal = 2.dp),
@@ -587,7 +580,6 @@ private fun WeekRowContent(
                                     style = OpenTasksTheme.typography.calendarEventOverflow,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                     modifier = Modifier
-                                        .alpha(eventBarAlpha)
                                         .padding(start = dimens.paddingTiny),
                                 )
                             }

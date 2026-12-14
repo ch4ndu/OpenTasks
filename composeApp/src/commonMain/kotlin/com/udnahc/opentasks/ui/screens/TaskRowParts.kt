@@ -13,6 +13,8 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
+import com.udnahc.opentasks.domain.action.task.TaskCompletionChoice
+import com.udnahc.opentasks.viewmodel.TaskSeriesResponse
 import com.udnahc.opentasks.ui.theme.OpenTasksTheme
 import com.udnahc.opentasks.ui.theme.StarGold
 import com.udnahc.opentasks.ui.theme.minimumInteractiveTargetSize
@@ -134,4 +136,13 @@ internal fun TaskContentPreviewText(
             modifier = modifier,
         )
     }
+}
+
+@Composable
+internal fun TaskSeriesDialog(choice: TaskCompletionChoice, respond: (TaskSeriesResponse) -> Unit) {
+    CompleteSeriesDialog(
+        onCompleteOccurrence = { respond(TaskSeriesResponse(choice, TaskSeriesResponse.Decision.OCCURRENCE)) },
+        onCompleteSeries = { respond(TaskSeriesResponse(choice, TaskSeriesResponse.Decision.SERIES)) },
+        onDismiss = { respond(TaskSeriesResponse(choice, TaskSeriesResponse.Decision.DISMISS)) },
+    )
 }

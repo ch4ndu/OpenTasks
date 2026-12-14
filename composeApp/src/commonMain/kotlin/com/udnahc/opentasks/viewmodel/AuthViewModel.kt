@@ -8,7 +8,6 @@ import com.udnahc.opentasks.data.auth.AccountSessionState
 import com.udnahc.opentasks.data.auth.AuthenticatedAccount
 import com.udnahc.opentasks.data.auth.BackendConfig
 import com.udnahc.opentasks.data.auth.CacheBinding
-import com.udnahc.opentasks.data.auth.LocalUploadPreview
 import com.udnahc.opentasks.data.auth.SecureTokenStoreException
 import com.udnahc.opentasks.data.auth.canonicalPocketBaseOrigin
 import com.udnahc.opentasks.domain.action.account.CancelLocalUploadAction
@@ -25,16 +24,17 @@ import com.udnahc.opentasks.domain.action.settings.ClearLocalDataAction
 import com.udnahc.opentasks.domain.usecase.account.GetBackendConfigUseCase
 import com.udnahc.opentasks.domain.usecase.account.ObserveAccountSessionUseCase
 import com.udnahc.opentasks.domain.usecase.auth.ObserveTokenStorageWarningUseCase
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineDispatcher
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.IO
+import kotlinx.coroutines.async
 import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.first
-import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.flow.getAndUpdate
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -71,33 +71,80 @@ class AuthViewModel(
 ) : ViewModel() {
     val sessionState: StateFlow<AccountSessionState> = observeAccountSession()
     val storageWarning: String? = observeTokenStorageWarning()
-    private val _operation = MutableStateFlow<AccountOperation?>(null)
-    val operation = _operation.asStateFlow()
-    private val _error = MutableStateFlow<AccountUiError?>(null)
-    val error = _error.asStateFlow()
-
-    private data class Candidate(val source: AccountSessionState.LocalOnly, val preview: LocalUploadPreview)
-    private val candidate = MutableStateFlow<Candidate?>(null)
-    val uploadPreview = combine(candidate, sessionState) { prepared, session ->
-        prepared?.takeIf { it.source == session }?.preview
-    }.stateIn(viewModelScope, SharingStarted.Eagerly, null)
+    private val mutableState = MutableStateFlow(AuthUiState())
+    internal val uiState = mutableState.asStateFlow()
+    private class SetupRequest(val intent: AuthIntent.Setup, val session: AccountSessionState)
+    private var setupRequest: SetupRequest? = null
 
     init {
         viewModelScope.launch {
-            sessionState.collect { session -> candidate.update { it?.takeIf { it.source == session } } }
+            sessionState.collect { session ->
+                if (setupRequest?.session != session) setupRequest = null
+                mutableState.update { it.forSession(session) }
+            }
         }
     }
 
-    fun restoreSession() {
-        runOperation(AccountOperation.RESTORING) { restoreSessionAction() }
+    fun onIntent(intent: AuthIntent.Action) {
+        when (intent) {
+            AuthIntent.RestoreSession -> runOperation(AccountOperation.RESTORING) { restoreSessionAction() }
+            AuthIntent.ClearError -> mutableState.update { it.copy(error = null) }
+            AuthIntent.StartLocalOnly -> startLocalOnly()
+            AuthIntent.ClearLocalData -> clearLocalData()
+            AuthIntent.ResetLegacyCache -> resetLegacyCache()
+            AuthIntent.Logout -> logout()
+            AuthIntent.ConfirmLocalUpload -> confirmLocalUpload()
+            AuthIntent.CancelLocalUpload -> cancelLocalUpload()
+            is AuthIntent.Login -> login(intent.config, intent.email, intent.password)
+            is AuthIntent.Reauthenticate -> reauthenticate(intent.config, intent.email, intent.password)
+            is AuthIntent.SwitchAccount -> switchAccount(intent.binding, intent.email, intent.password)
+            is AuthIntent.PrepareLocalUpload -> prepareLocalUpload(intent.config, intent.email, intent.password)
+        }
     }
 
-    internal suspend fun loadBackendConfig(): BackendConfig? = withContext(ioDispatcher) {
-        getBackendConfig().first()
+    fun onIntent(intent: AuthIntent.LoadBackendConfig): Deferred<BackendConfig?> =
+        requestSetup(intent) { loadBackendConfig() }
+
+    fun onIntent(intent: AuthIntent.TestBackend): Deferred<BackendConfig.PocketBase> =
+        requestSetup(intent) { expected -> testBackend(intent.origin, expected) }
+
+    private fun <T : BackendConfig?> requestSetup(
+        intent: AuthIntent.Setup,
+        read: suspend (AccountSessionState) -> T,
+    ): Deferred<T> {
+        if (setupRequest?.intent === intent) {
+            return CompletableDeferred<T>().apply { cancel() }
+        }
+        val request = SetupRequest(intent, sessionState.value)
+        setupRequest = request
+        return viewModelScope.async {
+            fun requireCurrent() {
+                if (setupRequest !== request || sessionState.value != request.session) {
+                    throw CancellationException("Setup request replaced")
+                }
+            }
+            try {
+                requireCurrent()
+                val result = withContext(ioDispatcher) {
+                    if (sessionState.value != request.session) throw CancellationException("Setup session changed")
+                    read(request.session)
+                }
+                requireCurrent()
+                result
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Exception) {
+                requireCurrent()
+                throw failure
+            } finally {
+                if (setupRequest === request) setupRequest = null
+            }
+        }
     }
 
-    internal suspend fun testBackend(origin: String): BackendConfig.PocketBase = withContext(ioDispatcher) {
-        val expected = sessionState.value
+    private suspend fun loadBackendConfig(): BackendConfig? = getBackendConfig().first()
+
+    private suspend fun testBackend(origin: String, expected: AccountSessionState): BackendConfig.PocketBase {
         val canonical = canonicalPocketBaseOrigin(origin)
         val pin = when (expected) {
             AccountSessionState.SignedOut, is AccountSessionState.LocalOnly -> null
@@ -106,13 +153,13 @@ class AuthViewModel(
             else -> throw AccountProblem(AccountFailure.UNSUPPORTED)
         }
         val tested = testBackendAction(canonical)
-        if (expected != sessionState.value || (pin != null && !tested.matches(pin))) {
+        if (pin != null && !tested.matches(pin)) {
             throw AccountProblem(AccountFailure.UNSUPPORTED)
         }
-        tested
+        return tested
     }
 
-    fun login(config: BackendConfig?, email: String, password: String) {
+    private fun login(config: BackendConfig?, email: String, password: String) {
         if (sessionState.value != AccountSessionState.SignedOut) return
         runOperation(AccountOperation.SIGNING_IN) {
             if (config == null) throw AccountProblem(AccountFailure.UNCONFIGURED)
@@ -120,24 +167,24 @@ class AuthViewModel(
         }
     }
 
-    fun startLocalOnly() {
+    private fun startLocalOnly() {
         if (sessionState.value != AccountSessionState.SignedOut) return
         runOperation(AccountOperation.STARTING_LOCAL) { startLocalOnlyAction() }
     }
 
-    fun clearLocalData() {
-        if (sessionState.value !is AccountSessionState.LocalOnly || candidate.value != null) return
+    private fun clearLocalData() {
+        if (sessionState.value !is AccountSessionState.LocalOnly || uiState.value.candidate != null) return
         runOperation(AccountOperation.CLEARING_LOCAL) { clearLocalDataAction() }
     }
 
-    fun resetLegacyCache() {
+    private fun resetLegacyCache() {
         if (sessionState.value !is AccountSessionState.LegacyBlocked) return
         runOperation(AccountOperation.RESETTING_LEGACY) { resetLegacyCacheAction() }
     }
 
-    fun prepareLocalUpload(config: BackendConfig, email: String, password: String) {
+    private fun prepareLocalUpload(config: BackendConfig, email: String, password: String) {
         val session = sessionState.value as? AccountSessionState.LocalOnly ?: return
-        if (candidate.value != null) return
+        if (uiState.value.candidate != null) return
         runOperation(AccountOperation.PREPARING_UPLOAD) {
             val preview = prepareLocalUploadAction(config, email, password)
             if (sessionState.value != session) return@runOperation
@@ -146,40 +193,40 @@ class AuthViewModel(
                 cancelLocalUploadAction()
                 throw AccountProblem(AccountFailure.UNSUPPORTED)
             }
-            candidate.value = Candidate(session, preview)
+            mutableState.update { it.copy(candidate = UploadCandidate(session, preview)) }
         }
     }
 
-    fun confirmLocalUpload() {
-        val (session, preview) = candidate.value ?: return
+    private fun confirmLocalUpload() {
+        val (session, preview) = uiState.value.candidate ?: return
         if (preview.populated || sessionState.value != session) return
         runOperation(AccountOperation.UPLOADING) {
             try {
                 confirmLocalUploadAction()
-                candidate.value = null
+                mutableState.update { it.copy(candidate = null) }
             } catch (failure: AccountProblem) {
                 // A competing first writer may have claimed the account since preview.
                 val occupied = failure.reason == AccountFailure.POPULATED ||
                     failure.reason == AccountFailure.SETUP_IN_PROGRESS
                 if (sessionState.value == session && occupied) {
-                    candidate.value = Candidate(session, preview.copy(populated = true))
+                    mutableState.update { it.copy(candidate = UploadCandidate(session, preview.copy(populated = true))) }
                 } else {
-                    candidate.value = null
+                    mutableState.update { it.copy(candidate = null) }
                 }
                 throw failure
             }
         }
     }
 
-    fun cancelLocalUpload() {
+    private fun cancelLocalUpload() {
         if (sessionState.value !is AccountSessionState.LocalOnly) return
         runOperation(AccountOperation.CANCELLING_UPLOAD) {
             cancelLocalUploadAction()
-            candidate.value = null
+            mutableState.update { it.copy(candidate = null) }
         }
     }
 
-    fun reauthenticate(config: BackendConfig, email: String, password: String) {
+    private fun reauthenticate(config: BackendConfig, email: String, password: String) {
         val session = sessionState.value
         val pin = when (session) {
             is AccountSessionState.ReauthenticationRequired -> session.binding
@@ -194,35 +241,31 @@ class AuthViewModel(
         }
     }
 
-    fun switchAccount(binding: CacheBinding, email: String, password: String) {
+    private fun switchAccount(binding: CacheBinding, email: String, password: String) {
         val session = sessionState.value as? AccountSessionState.Authenticated ?: return
         if (session.binding != binding) return
         runOperation(AccountOperation.SWITCHING) { switchAccountAction(email, password) }
     }
 
-    fun logout() {
+    private fun logout() {
         if (sessionState.value !is AccountSessionState.Authenticated) return
         runOperation(AccountOperation.LOGGING_OUT) { logoutAccountAction() }
     }
 
-    fun clearError() {
-        _error.value = null
-    }
-
     private fun runOperation(operation: AccountOperation, block: suspend () -> Unit) {
-        if (!_operation.compareAndSet(null, operation)) return
-        _error.value = null
         val expected = sessionState.value
+        if (mutableState.getAndUpdate { it.start(operation) }.operation != null) return
         viewModelScope.launch(ioDispatcher) {
+            var error: AccountUiError? = null
             try {
                 if (operation != AccountOperation.RESTORING && sessionState.value != expected) return@launch
                 block()
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (failure: Exception) {
-                _error.value = failure.accountUiError(operation)
+                error = failure.accountUiError(operation)
             } finally {
-                _operation.value = null
+                mutableState.update { it.forSession(sessionState.value).copy(operation = null, error = error) }
             }
         }
     }

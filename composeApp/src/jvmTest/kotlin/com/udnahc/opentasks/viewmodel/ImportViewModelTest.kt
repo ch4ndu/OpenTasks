@@ -1,5 +1,7 @@
 package com.udnahc.opentasks.viewmodel
 
+import com.udnahc.opentasks.ui.util.FileImportResult
+import com.udnahc.opentasks.ui.util.ImportedFile
 import com.udnahc.opentasks.data.calendar.CalendarPermissionStatus
 import com.udnahc.opentasks.data.calendar.CalendarProvider
 import com.udnahc.opentasks.data.model.CalendarEvent
@@ -45,7 +47,7 @@ class ImportViewModelTest : MainDispatcherRule() {
             ioDispatcher = dispatcher,
         )
 
-        viewModel.importFromCsvContent("tasks.csv", csvWithSingleTask())
+        viewModel.onIntent(ImportCsvIntent.FileResult(FileImportResult.Selected(ImportedFile("tasks.csv", csvWithSingleTask()))))
         advanceUntilIdle()
 
         val state = viewModel.uiState.value
@@ -56,7 +58,9 @@ class ImportViewModelTest : MainDispatcherRule() {
         assertEquals("Imported task", taskRepository.inserted.single().title)
         assertEquals("Projects", categoryRepository.inserted.single().name)
 
-        viewModel.resetState()
+        viewModel.onIntent(ImportCsvIntent.Dismiss(state.copy()))
+        assertEquals(state, viewModel.uiState.value)
+        viewModel.onIntent(ImportCsvIntent.Dismiss(state))
         assertEquals(ImportCsvUiState(), viewModel.uiState.value)
     }
 
@@ -73,7 +77,7 @@ class ImportViewModelTest : MainDispatcherRule() {
             ioDispatcher = dispatcher,
         )
 
-        viewModel.importFromCsvContent("empty.csv", "Title,Due Date\n")
+        viewModel.onIntent(ImportCsvIntent.FileResult(FileImportResult.Selected(ImportedFile("empty.csv", "Title,Due Date\n"))))
         advanceUntilIdle()
 
         assertEquals(ImportErrorType.EMPTY_CSV_FILE, viewModel.uiState.value.error?.type)
@@ -93,8 +97,8 @@ class ImportViewModelTest : MainDispatcherRule() {
             ioDispatcher = dispatcher,
         )
 
-        viewModel.importFromCsvContent("tasks.csv", csvWithSingleTask())
-        viewModel.importFromCsvContent("tasks.csv", csvWithSingleTask())
+        viewModel.onIntent(ImportCsvIntent.FileResult(FileImportResult.Selected(ImportedFile("tasks.csv", csvWithSingleTask()))))
+        viewModel.onIntent(ImportCsvIntent.FileResult(FileImportResult.Selected(ImportedFile("tasks.csv", csvWithSingleTask()))))
         advanceUntilIdle()
 
         assertEquals(1, taskRepository.inserted.size)
@@ -114,13 +118,14 @@ class ImportViewModelTest : MainDispatcherRule() {
             ioDispatcher = dispatcher,
         )
 
-        viewModel.importFromCsvContent(
+        val file = ImportedFile(
             "due-only.csv",
             """
             Title,Content,List Name,Start Date,Due Date,Is All Day,Priority,Status,Reminder,Repeat,Created Time
             "Due only","","Inbox","","2026-05-04T11:00:00+0000","false","0","0","","","2026-05-01T09:00:00+0000"
             """.trimIndent(),
         )
+        viewModel.onIntent(ImportCsvIntent.FileResult(FileImportResult.Selected(file)))
         advanceUntilIdle()
 
         assertTrue(taskRepository.inserted.single().deadline != null)
@@ -136,11 +141,43 @@ class ImportViewModelTest : MainDispatcherRule() {
             ioDispatcher = dispatcher,
         )
 
-        viewModel.importFromIcsContent("empty.ics", "BEGIN:VCALENDAR\nEND:VCALENDAR")
+        viewModel.onIntent(ImportIcsIntent.FileResult(FileImportResult.Selected(ImportedFile("empty.ics", "BEGIN:VCALENDAR\nEND:VCALENDAR"))))
         advanceUntilIdle()
 
         assertEquals(ImportErrorType.EMPTY_ICS_FILE, viewModel.uiState.value.error?.type)
         assertTrue(taskRepository.inserted.isEmpty())
+    }
+
+    @Test
+    fun icsImportIgnoresCancelledDuplicateAndStaleResults() = runTest(dispatcher) {
+        val tasks = FakeTaskRepository()
+        val model = ImportIcsViewModel(
+            parseIcs = ParseIcsUseCase(),
+            importAction = importCalendarEventsAction(tasks),
+            ioDispatcher = dispatcher,
+        )
+        model.onIntent(ImportIcsIntent.FileResult(FileImportResult.Cancelled))
+        assertEquals(ImportIcsUiState(), model.uiState.value)
+        val calendar = """
+            BEGIN:VCALENDAR
+            VERSION:2.0
+            BEGIN:VEVENT
+            UID:planning
+            SUMMARY:Planning
+            DTSTART;VALUE=DATE:20260504
+            END:VEVENT
+            END:VCALENDAR
+        """.trimIndent()
+        val selection = ImportIcsIntent.FileResult(FileImportResult.Selected(ImportedFile("planning.ics", calendar)))
+        model.onIntent(selection)
+        model.onIntent(selection)
+        val result = model.uiState.first { !it.isLoading }
+        assertEquals(1, result.importedCount)
+        assertEquals("Planning", tasks.inserted.single().title)
+        model.onIntent(ImportIcsIntent.Dismiss(result.copy()))
+        assertEquals(result, model.uiState.value)
+        model.onIntent(ImportIcsIntent.Dismiss(result))
+        assertEquals(ImportIcsUiState(), model.uiState.value)
     }
 
     @Test
@@ -171,15 +208,20 @@ class ImportViewModelTest : MainDispatcherRule() {
             nowUtcMillisProvider = { nowUtc },
         )
 
-        viewModel.checkPermission()
+        viewModel.onIntent(ImportCalendarIntent.CheckPermission)
+        viewModel.onIntent(ImportCalendarIntent.PermissionResult(false))
+        advanceUntilIdle()
+        assertEquals(CalendarPermissionStatus.DENIED, viewModel.uiState.value.permissionStatus)
+        viewModel.onIntent(ImportCalendarIntent.CheckPermission)
         advanceUntilIdle()
         assertEquals(CalendarPermissionStatus.GRANTED, viewModel.uiState.value.permissionStatus)
 
-        viewModel.updateRangeValue(250)
-        viewModel.updateRangeUnit(ImportRangeUnit.MONTHS)
+        viewModel.onIntent(ImportCalendarIntent.RangeValue(250))
+        viewModel.onIntent(ImportCalendarIntent.RangeUnit(ImportRangeUnit.MONTHS))
         assertEquals(99, viewModel.uiState.value.rangeValue)
-        viewModel.updateRangeValue(1)
-        viewModel.importEvents()
+        viewModel.onIntent(ImportCalendarIntent.RangeValue(1))
+        viewModel.onIntent(ImportCalendarIntent.ImportEvents)
+        viewModel.onIntent(ImportCalendarIntent.ImportEvents)
         // Resource loading can suspend outside the virtual test dispatcher.
         val result = viewModel.uiState.first { it.importedCount != null || it.error != null }
 
@@ -192,6 +234,8 @@ class ImportViewModelTest : MainDispatcherRule() {
         assertNull(result.error)
         assertEquals(1, result.importedCount)
         assertEquals("Planning", taskRepository.inserted.single().title)
+        viewModel.onIntent(ImportCalendarIntent.Dismiss(result))
+        assertEquals(ImportCalendarUiState(permissionStatus = CalendarPermissionStatus.GRANTED), viewModel.uiState.value)
     }
 
     private fun importCalendarEventsAction(taskRepository: FakeTaskRepository): ImportCalendarEventsAction {

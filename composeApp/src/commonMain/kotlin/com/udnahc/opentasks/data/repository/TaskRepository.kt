@@ -1,5 +1,11 @@
 package com.udnahc.opentasks.data.repository
 
+import com.udnahc.opentasks.data.model.CalendarTaskRecord
+import com.udnahc.opentasks.data.model.CalendarTaskSpan
+import com.udnahc.opentasks.data.model.LinkedTaskRow
+import com.udnahc.opentasks.data.model.NoteTaskLink
+import com.udnahc.opentasks.data.model.TaskListRow
+import com.udnahc.opentasks.data.model.TaskOverviewRow
 import com.udnahc.opentasks.data.model.TaskCompletion
 import com.udnahc.opentasks.data.model.Task
 import com.udnahc.opentasks.data.model.TaskEditorSnapshot
@@ -16,6 +22,13 @@ data class ImportedTaskTimes(
 
 interface TaskRepository {
     fun getAllTasks(): Flow<List<Task>>
+    fun observeTaskOverviewRows(): Flow<List<TaskOverviewRow>>
+    fun observeTaskListRows(includeContent: Boolean, includeSyncState: Boolean = false): Flow<List<TaskListRow>>
+    fun observeCalendarTasks(): Flow<List<CalendarTaskRecord>>
+    fun observeCalendarSpans(): Flow<List<CalendarTaskSpan>>
+    fun observeActiveTaskIds(): Flow<Set<String>>
+    fun observeNoteTaskLinks(): Flow<List<NoteTaskLink>>
+    fun observeLinkedTasks(noteId: String): Flow<List<LinkedTaskRow>>
     suspend fun getTaskById(id: String): Task?
     fun observeTaskById(id: String): Flow<Task?>
     fun observeTaskForEditor(id: String): Flow<TaskEditorSnapshot?>

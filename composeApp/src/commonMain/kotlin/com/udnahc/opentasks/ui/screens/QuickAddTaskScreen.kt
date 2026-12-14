@@ -70,7 +70,7 @@ fun QuickAddTaskScreen(
 ) {
     val snackbarHostState = remember { SnackbarHostState() }
     val saveFailureMessage = stringResource(Res.string.task_save_failed)
-    LaunchedEffect(state.saveFailed) {
+    LaunchedEffect(state.failure) {
         if (state.saveFailed) {
             showQuickAddSaveFailure(snackbarHostState, saveFailureMessage, onErrorShown)
         }
@@ -166,7 +166,7 @@ internal fun QuickAddTaskContent(
                     onValueChange = onInputChanged,
                     singleLine = !isReimagined,
                     textStyle = if (isReimagined) MaterialTheme.typography.headlineSmall else MaterialTheme.typography.bodyLarge,
-                    enabled = !state.isSaving && !state.isSaved,
+                    enabled = state.canEdit,
                     placeholder = { Text(stringResource(Res.string.title_hint)) },
                     supportingText = if (state.input.isEmpty()) {
                         { Text(stringResource(Res.string.quick_add_example)) }
@@ -187,7 +187,7 @@ internal fun QuickAddTaskContent(
                         val label = quickTaskTokenLabel(token)
                         InputChip(
                             selected = true,
-                            enabled = !state.isSaving && !state.isSaved,
+                            enabled = state.canEdit,
                             onClick = { onDismissToken(token.signature) },
                             label = { Text(label) },
                             trailingIcon = {
@@ -210,7 +210,7 @@ internal fun QuickAddTaskContent(
                     Text(stringResource(when (creationPriority) { TaskPriority.HIGH -> Res.string.high_priority; TaskPriority.MEDIUM -> Res.string.medium_priority; TaskPriority.LOW -> Res.string.low_priority; TaskPriority.NONE -> Res.string.no_priority }), style = MaterialTheme.typography.bodyLarge)
                 }
                 if (isReimagined && onOpenFullEditor != null) {
-                    androidx.compose.material3.OutlinedButton(onClick = onOpenFullEditor, enabled = !state.isSaving && !state.isSaved) {
+                    androidx.compose.material3.OutlinedButton(onClick = onOpenFullEditor, enabled = state.canEdit) {
                         Text(stringResource(opentasks.composeapp.generated.resources.Res.string.reimagined_open_full_editor))
                     }
                 }

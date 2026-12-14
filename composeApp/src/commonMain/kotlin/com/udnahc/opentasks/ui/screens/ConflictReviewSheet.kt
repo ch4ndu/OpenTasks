@@ -46,6 +46,7 @@ import com.udnahc.opentasks.ui.theme.LocalWindowSizeCategory
 import com.udnahc.opentasks.ui.theme.OpenTasksTheme
 import com.udnahc.opentasks.ui.theme.WindowSizeCategory
 import com.udnahc.opentasks.ui.theme.minimumInteractiveTargetSize
+import com.udnahc.opentasks.viewmodel.ConflictReviewIntent
 import com.udnahc.opentasks.viewmodel.ConflictReviewState
 import com.udnahc.opentasks.viewmodel.ConflictReviewViewModel
 import com.udnahc.opentasks.viewmodel.ReviewField
@@ -60,7 +61,9 @@ internal fun ConflictReviewBanner(viewModel: ConflictReviewViewModel, modifier: 
     val state by viewModel.state.collectAsState()
     if (state.bannerDismissed || state.modalBusy) return
     if (state.readFailed) {
-        TextButton(onClick = viewModel::retry, modifier = modifier) { Text(stringResource(Res.string.conflict_load_failed)) }
+        TextButton(onClick = { viewModel.onIntent(ConflictReviewIntent.Retry) }, modifier = modifier) {
+            Text(stringResource(Res.string.conflict_load_failed))
+        }
         return
     }
     if (state.items.isEmpty()) return
@@ -72,13 +75,13 @@ internal fun ConflictReviewBanner(viewModel: ConflictReviewViewModel, modifier: 
     ) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Column(
-                Modifier.weight(1f).clickable(role = Role.Button, onClick = viewModel::open)
+                Modifier.weight(1f).clickable(role = Role.Button, onClick = { viewModel.onIntent(ConflictReviewIntent.Open) })
                     .minimumInteractiveTargetSize().padding(horizontal = dimens.paddingXLarge, vertical = dimens.paddingMedium),
             ) {
                 Text(stringResource(Res.string.review_changes), style = MaterialTheme.typography.titleSmall)
                 Text(stringResource(Res.string.conflict_pending_count, state.items.size), style = MaterialTheme.typography.bodySmall)
             }
-            OpenTasksCloseButton(onClick = viewModel::dismissBanner)
+            OpenTasksCloseButton(onClick = { viewModel.onIntent(ConflictReviewIntent.DismissBanner) })
         }
     }
 }
@@ -87,12 +90,15 @@ internal fun ConflictReviewBanner(viewModel: ConflictReviewViewModel, modifier: 
 internal fun ConflictReviewSettingsRow(viewModel: ConflictReviewViewModel) {
     val state by viewModel.state.collectAsState()
     if (state.readFailed) {
-        SettingsRow(title = stringResource(Res.string.conflict_load_failed), onClick = viewModel::retry)
+        SettingsRow(
+            title = stringResource(Res.string.conflict_load_failed),
+            onClick = { viewModel.onIntent(ConflictReviewIntent.Retry) },
+        )
     } else if (state.items.isNotEmpty()) {
         SettingsRow(
             title = stringResource(Res.string.review_changes),
             summary = stringResource(Res.string.conflict_pending_count, state.items.size),
-            onClick = viewModel::open,
+            onClick = { viewModel.onIntent(ConflictReviewIntent.Open) },
         )
     }
 }
@@ -107,7 +113,7 @@ internal fun ConflictReviewSheet(viewModel: ConflictReviewViewModel) {
     if (LocalWindowSizeCategory.current == WindowSizeCategory.COMPACT) {
         ModalBottomSheet(
             sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
-            onDismissRequest = viewModel::close,
+            onDismissRequest = { viewModel.onIntent(ConflictReviewIntent.Close) },
             sheetGesturesEnabled = !state.busy,
             properties = ModalBottomSheetProperties(
                 shouldDismissOnBackPress = !state.busy,
@@ -120,7 +126,10 @@ internal fun ConflictReviewSheet(viewModel: ConflictReviewViewModel) {
         }
     } else {
         val dimens = OpenTasksTheme.dimens
-        Dialog(onDismissRequest = viewModel::close, properties = DialogProperties(usePlatformDefaultWidth = false)) {
+        Dialog(
+            onDismissRequest = { viewModel.onIntent(ConflictReviewIntent.Close) },
+            properties = DialogProperties(usePlatformDefaultWidth = false),
+        ) {
             Surface(
                 modifier = Modifier.padding(dimens.paddingXXLarge).widthIn(max = dimens.taskOverviewMaxWidth),
                 shape = RoundedCornerShape(dimens.cornerXLarge),
@@ -135,25 +144,27 @@ internal fun ConflictReviewSheet(viewModel: ConflictReviewViewModel) {
 internal fun ConflictReviewPanel(state: ConflictReviewState, viewModel: ConflictReviewViewModel) {
     ConflictReviewContent(
         state = state,
-        onClose = viewModel::close,
-        onRetry = viewModel::retry,
-        onBack = viewModel::back,
-        onSelect = viewModel::select,
-        onChoose = viewModel::choose,
-        onLater = viewModel::later,
-        onSaveAsNew = viewModel::saveAsNew,
-        onRequestDiscard = { viewModel.confirmDiscard(it, true) },
+        onClose = { viewModel.onIntent(ConflictReviewIntent.Close) },
+        onRetry = { viewModel.onIntent(ConflictReviewIntent.Retry) },
+        onBack = { viewModel.onIntent(ConflictReviewIntent.Back) },
+        onSelect = { viewModel.onIntent(ConflictReviewIntent.Select(it)) },
+        onChoose = { item, field, choice ->
+            viewModel.onIntent(ConflictReviewIntent.Choose(item, field, choice))
+        },
+        onLater = { item, field -> viewModel.onIntent(ConflictReviewIntent.Later(item, field)) },
+        onSaveAsNew = { viewModel.onIntent(ConflictReviewIntent.SaveAsNew(it)) },
+        onRequestDiscard = { viewModel.onIntent(ConflictReviewIntent.ConfirmDiscard(it, true)) },
     )
     val selected = state.selected
     if (state.confirmingDiscard && selected != null) {
-        val cancel = { viewModel.confirmDiscard(selected, false) }
+        val cancel = { viewModel.onIntent(ConflictReviewIntent.ConfirmDiscard(selected, false)) }
         AlertDialog(
             onDismissRequest = cancel,
             title = { Text(stringResource(Res.string.conflict_discard_title)) },
             text = { Text(stringResource(Res.string.conflict_discard_message, selected.title)) },
             dismissButton = { DialogCancelTextButton(onClick = cancel) },
             confirmButton = {
-                TextButton(onClick = { viewModel.discard(selected) }) {
+                TextButton(onClick = { viewModel.onIntent(ConflictReviewIntent.Discard(selected)) }) {
                     Text(stringResource(Res.string.discard), color = MaterialTheme.colorScheme.error)
                 }
             },
@@ -194,7 +205,8 @@ internal fun ConflictReviewContent(
         HorizontalDivider()
         when {
             state.readFailed -> TextButton(onClick = onRetry) { Text(stringResource(Res.string.conflict_load_failed)) }
-            state.busy -> Text(stringResource(Res.string.loading), Modifier.padding(horizontal = dimens.paddingXLarge))
+            state.busy || (selected != null && state.visibleFields.isEmpty()) ->
+                Text(stringResource(Res.string.loading), Modifier.padding(horizontal = dimens.paddingXLarge))
             state.actionFailed -> Text(
                 stringResource(Res.string.conflict_action_failed),
                 Modifier.padding(horizontal = dimens.paddingXLarge),
@@ -252,7 +264,12 @@ internal fun ConflictReviewContent(
             }
         }
         if (selected != null && selected.conflict.deleted) {
-            DraftActions(!state.busy && !state.readFailed, onBack, { onSaveAsNew(selected) }, { onRequestDiscard(selected) })
+            DraftActions(
+                enabled = !state.busy && !state.readFailed && state.visibleFields.isNotEmpty(),
+                onLater = onBack,
+                onSaveAsNew = { onSaveAsNew(selected) },
+                onDiscard = { onRequestDiscard(selected) },
+            )
         }
     }
 }

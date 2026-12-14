@@ -22,7 +22,6 @@ private fun EisenhowerMatrixScreenPreview() {
             priorityProjections = TaskPriority.entries.associateWith { priority ->
                 val tasks = PreviewSampleData.sampleTasks.filter { it.priority == priority }
                 MatrixViewModel.PriorityProjection(
-                    tasks = tasks,
                     visibleTasks = tasks.take(6),
                     totalCount = tasks.size,
                 )
@@ -43,7 +42,6 @@ private fun QuadrantCardPreview() {
             badge = "I",
             color = PriorityHigh,
             priorityProjection = MatrixViewModel.PriorityProjection(
-                tasks = PreviewSampleData.sampleTasks.filter { it.priority == TaskPriority.HIGH },
                 visibleTasks = PreviewSampleData.sampleTasks
                     .filter { it.priority == TaskPriority.HIGH }
                     .take(6),

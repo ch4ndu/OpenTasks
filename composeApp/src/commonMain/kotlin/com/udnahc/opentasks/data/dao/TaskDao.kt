@@ -6,7 +6,13 @@ import androidx.room.Insert
 import androidx.room.Query
 import androidx.room.Update
 import androidx.room.Upsert
+import com.udnahc.opentasks.data.model.CalendarTaskRecord
+import com.udnahc.opentasks.data.model.CalendarTaskSpan
+import com.udnahc.opentasks.data.model.LinkedTaskRow
+import com.udnahc.opentasks.data.model.NoteTaskLink
 import com.udnahc.opentasks.data.model.Task
+import com.udnahc.opentasks.data.model.TaskListRow
+import com.udnahc.opentasks.data.model.TaskOverviewRow
 import kotlinx.coroutines.flow.Flow
 
 @Dao
@@ -23,6 +29,47 @@ interface TaskDao {
 
     @Query("SELECT * FROM tasks WHERE isDeleted = 0 ORDER BY updatedAt DESC")
     fun getAllTasks(): Flow<List<Task>>
+
+    @Query("""
+        SELECT categoryId, status, deadline, priority, isStarred, isShortlisted
+        FROM tasks WHERE isDeleted = 0
+    """)
+    fun observeTaskOverviewRows(): Flow<List<TaskOverviewRow>>
+
+    @Query("""
+        SELECT id, title, CASE WHEN :includeContent THEN content ELSE '' END AS content,
+               priority, deadline, recurrenceType, status, completedAt, isStarred, isShortlisted,
+               categoryId, createdAt, updatedAt,
+               CASE WHEN :includeSyncState THEN pbId END AS pbId,
+               CASE WHEN :includeSyncState THEN isSynced ELSE 0 END AS isSynced
+        FROM tasks WHERE isDeleted = 0 ORDER BY updatedAt DESC
+    """)
+    fun observeTaskListRows(includeContent: Boolean, includeSyncState: Boolean): Flow<List<TaskListRow>>
+
+    @Query("""
+        SELECT id, title, priority, deadline, endDeadline, isAllDay, notifyBeforeValue,
+               recurrenceType, status, categoryId, updatedAt, pbId, isSynced
+        FROM tasks WHERE isDeleted = 0 AND deadline IS NOT NULL ORDER BY updatedAt DESC
+    """)
+    fun observeCalendarTasks(): Flow<List<CalendarTaskRecord>>
+
+    @Query("SELECT deadline, endDeadline FROM tasks WHERE isDeleted = 0 AND deadline IS NOT NULL")
+    fun observeCalendarSpans(): Flow<List<CalendarTaskSpan>>
+
+    @Query("SELECT id FROM tasks WHERE isDeleted = 0")
+    fun observeActiveTaskIds(): Flow<List<String>>
+
+    @Query("""
+        SELECT sourceNoteId, COUNT(*) AS taskCount, MAX(status != 'DONE') AS hasUnfinished
+        FROM tasks WHERE isDeleted = 0 AND sourceNoteId IS NOT NULL GROUP BY sourceNoteId
+    """)
+    fun observeNoteTaskLinks(): Flow<List<NoteTaskLink>>
+
+    @Query("""
+        SELECT id, sourceNoteId, title, categoryId, status, recurrenceType, deadline, updatedAt
+        FROM tasks WHERE isDeleted = 0 AND sourceNoteId = :noteId ORDER BY updatedAt DESC
+    """)
+    fun observeLinkedTasks(noteId: String): Flow<List<LinkedTaskRow>>
 
     @Query("SELECT id FROM tasks WHERE isDeleted = 0")
     suspend fun getActiveTaskIds(): List<String>

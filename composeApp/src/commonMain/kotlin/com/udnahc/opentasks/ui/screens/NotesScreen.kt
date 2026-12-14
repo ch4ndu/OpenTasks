@@ -33,6 +33,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import com.udnahc.opentasks.data.model.Note
 import com.udnahc.opentasks.ui.theme.isReimagined
 import com.udnahc.opentasks.ui.theme.OpenTasksTheme
+import com.udnahc.opentasks.viewmodel.NoteIntent
 import com.udnahc.opentasks.viewmodel.NoteListItem
 import com.udnahc.opentasks.viewmodel.NoteLoadState
 import com.udnahc.opentasks.viewmodel.NoteViewModel
@@ -63,9 +64,9 @@ fun NotesScreen(
         // Keep the library's local UI state mounted without observing data behind the workspace.
         val library = if (isObscured) viewModel.libraryRead.value else viewModel.libraryRead.collectAsState().value
         val query = if (isObscured) viewModel.searchQuery.value else viewModel.searchQuery.collectAsState().value
-        ReimaginedNotesLibrary(library.value.orEmpty(), query, { viewModel.searchQuery.value = it }, onNoteClick, onCreateNote, onSettingsClick,
+        ReimaginedNotesLibrary(library.value.orEmpty(), query, { viewModel.onIntent(NoteIntent.Search(it)) }, onNoteClick, onCreateNote, onSettingsClick,
             isRefreshing = isRefreshing, syncEnabled = syncEnabled, onRefresh = onRefresh,
-            loadState = library.state, onRetry = viewModel::retryLibrary,
+            loadState = library.state, onRetry = { viewModel.onIntent(NoteIntent.RetryLibrary) },
             controls = { if (!isObscured) NoteLibraryControls(viewModel) })
         return
     }
@@ -74,7 +75,7 @@ fun NotesScreen(
         controls = { NoteLibraryControls(viewModel, showSearch = true) },
         notes = library.value.orEmpty(),
         loadState = library.state,
-        onRetry = viewModel::retryLibrary,
+        onRetry = { viewModel.onIntent(NoteIntent.RetryLibrary) },
         onNoteClick = onNoteClick,
         onSettingsClick = onSettingsClick,
         isRefreshing = isRefreshing,

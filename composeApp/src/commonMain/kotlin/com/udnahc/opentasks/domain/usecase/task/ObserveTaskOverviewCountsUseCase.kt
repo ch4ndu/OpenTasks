@@ -27,12 +27,13 @@ class ObserveTaskOverviewCountsUseCase(
     private val localDaySignal: LocalDaySignal,
 ) {
     operator fun invoke(): Flow<Map<TaskListFilter, Int>> =
-        combine(repository.getAllTasks(), localDaySignal.dates) { tasks, today ->
+        combine(repository.observeTaskOverviewRows(), localDaySignal.dates) { tasks, today ->
             val day = TaskFilterDay(today)
             val counts = mutableMapOf<TaskListFilter, Int>()
-            tasks.filter { it.status != TaskStatus.DONE }.forEach { task ->
+            for (task in tasks) {
+                if (task.status == TaskStatus.DONE) continue
                 countedFilters.forEach { filter ->
-                    if (filter.includes(task, day)) counts[filter] = (counts[filter] ?: 0) + 1
+                    if (filter.includesUnfinished(task, day)) counts[filter] = (counts[filter] ?: 0) + 1
                 }
                 val category = TaskListFilter.Category(task.categoryId)
                 counts[category] = (counts[category] ?: 0) + 1

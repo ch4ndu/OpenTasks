@@ -104,7 +104,7 @@ internal fun CountdownDetailContent(
     }
     val mutationsEnabled = !isBusy && canMutate && readStatus == CountdownLoadState.READY
     val dimens = OpenTasksTheme.dimens
-    var showMenu by remember { mutableStateOf(false) }
+    var showMenu by remember(countdown?.countdown?.id, mutationsEnabled) { mutableStateOf(false) }
     ModalBusyEffect(showMenu || isBusy, onModalBusyChanged)
 
     Box(
@@ -269,7 +269,7 @@ private fun ReimaginedCountdownDetail(item: CountdownOccurrence, isBusy: Boolean
     val d = OpenTasksTheme.dimens
     val mutationsEnabled = !isBusy && canMutate && readStatus == CountdownLoadState.READY
     val source = item.countdown
-    var confirmDelete by remember { mutableStateOf(false) }
+    var confirmDelete by remember(source.id) { mutableStateOf(false) }
     ModalBusyEffect(confirmDelete || isBusy, onModalBusyChanged)
     val dateLabel = remember(item.effectiveDate) { formatLocalizedDateWithWeekday(item.effectiveDate) }
     val originalDateLabel = remember(source.targetDate) {

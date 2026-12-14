@@ -30,6 +30,7 @@ import androidx.compose.ui.text.input.KeyboardType
 import com.udnahc.opentasks.data.calendar.CalendarPermissionStatus
 import com.udnahc.opentasks.ui.theme.OpenTasksTheme
 import com.udnahc.opentasks.ui.util.rememberCalendarPermissionLauncher
+import com.udnahc.opentasks.viewmodel.ImportCalendarIntent
 import com.udnahc.opentasks.viewmodel.ImportCalendarUiState
 import com.udnahc.opentasks.viewmodel.ImportCalendarViewModel
 import com.udnahc.opentasks.viewmodel.ImportRangeUnit
@@ -52,25 +53,27 @@ fun ImportCalendarDialog(
     viewModel: ImportCalendarViewModel,
     onDismiss: () -> Unit,
 ) {
-    val uiState by viewModel.uiState.collectAsState()
+    val uiState = viewModel.uiState.collectAsState().value
     val requestPermission = rememberCalendarPermissionLauncher { granted ->
-        viewModel.onPermissionResult(granted)
+        viewModel.onIntent(ImportCalendarIntent.PermissionResult(granted))
     }
 
-    LaunchedEffect(Unit) { viewModel.checkPermission() }
+    LaunchedEffect(viewModel) { viewModel.onIntent(ImportCalendarIntent.CheckPermission) }
 
     ImportCalendarDialogContent(
         uiState = uiState,
         isAvailable = viewModel.isAvailable,
         supportsExplicitImportWithoutPermissionRequest =
             viewModel.supportsExplicitImportWithoutPermissionRequest,
-        onRangeValueChange = { viewModel.updateRangeValue(it) },
-        onRangeUnitChange = { viewModel.updateRangeUnit(it) },
+        onRangeValueChange = { viewModel.onIntent(ImportCalendarIntent.RangeValue(it)) },
+        onRangeUnitChange = { viewModel.onIntent(ImportCalendarIntent.RangeUnit(it)) },
         onRequestPermission = requestPermission,
-        onImport = { viewModel.importEvents() },
+        onImport = { viewModel.onIntent(ImportCalendarIntent.ImportEvents) },
         onDismiss = {
-            viewModel.resetState()
-            onDismiss()
+            if (!uiState.isLoading && viewModel.uiState.value === uiState) {
+                viewModel.onIntent(ImportCalendarIntent.Dismiss(uiState))
+                onDismiss()
+            }
         },
     )
 }

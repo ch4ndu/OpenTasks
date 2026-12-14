@@ -7,16 +7,23 @@ import com.udnahc.opentasks.data.extensions.startOfDayLocalMillis
 import com.udnahc.opentasks.domain.time.LocalDaySignal
 import com.udnahc.opentasks.domain.time.DateTimeTextFormatter
 import com.udnahc.opentasks.domain.usecase.task.ObserveCompletionsUseCase
-import com.udnahc.opentasks.domain.usecase.task.ObserveAllTasksUseCase
+import com.udnahc.opentasks.domain.usecase.task.ObserveActiveTaskIdsUseCase
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.*
 import kotlinx.datetime.DateTimeUnit
+import kotlinx.datetime.LocalDate
 import kotlinx.datetime.minus
 
+sealed interface LogbookIntent {
+    data object Retry : LogbookIntent
+    data class SetPeriod(val period: LogbookPeriod) : LogbookIntent
+    data class SetCategory(val categoryId: String?) : LogbookIntent
+}
+
 enum class LogbookPeriod { WEEK, MONTH, ALL }
-data class LogbookRow(val entry: TaskCompletion, val dateText: String, val taskAvailable: Boolean)
+data class LogbookRow(val entry: TaskCompletion, val dateText: String)
 data class LogbookCategory(val id: String, val name: String)
 data class LogbookState(
     val period: LogbookPeriod = LogbookPeriod.WEEK,
@@ -24,38 +31,90 @@ data class LogbookState(
     val categoryName: String = "",
     val categories: List<LogbookCategory> = emptyList(),
     val rows: List<LogbookRow> = emptyList(),
+    val activeTaskIds: Set<String> = emptySet(),
     val loading: Boolean = true,
     val error: Boolean = false,
 )
 
+private data class LogbookFilter(
+    val period: LogbookPeriod = LogbookPeriod.WEEK,
+    val categoryId: String? = null,
+) {
+    fun from(today: LocalDate): Long {
+        val days = when (period) {
+            LogbookPeriod.WEEK -> 6
+            LogbookPeriod.MONTH -> 29
+            LogbookPeriod.ALL -> return Long.MIN_VALUE
+        }
+        val first = today.minus(days, DateTimeUnit.DAY)
+        return startOfDayLocalMillis(first.year, first.monthNumber, first.dayOfMonth)
+    }
+
+    fun initial(error: Boolean = false) =
+        LogbookState(period, categoryId, loading = !error, error = error)
+}
+
 @OptIn(ExperimentalCoroutinesApi::class)
 class LogbookViewModel(
     completions: ObserveCompletionsUseCase,
-    tasks: ObserveAllTasksUseCase,
+    tasks: ObserveActiveTaskIdsUseCase,
     day: LocalDaySignal,
     formatter: DateTimeTextFormatter,
 ) : ViewModel() {
-    private val period = MutableStateFlow(LogbookPeriod.WEEK)
-    private val categoryId = MutableStateFlow<String?>(null)
+    private val filter = MutableStateFlow(LogbookFilter())
     private val readGeneration = MutableStateFlow(0L)
-    fun retryLoad() { readGeneration.value += 1L }
+
     val state = readGeneration.flatMapLatest {
-        val historyWithContext = combine(completions(), day.formattingContexts { formatter.formattingContextKey }) { history, _ -> history }
-        combine(historyWithContext, tasks(), day.dates, period, categoryId) { history, active, today, selectedPeriod, selectedCategory ->
-            val first = today.minus(if (selectedPeriod == LogbookPeriod.WEEK) 6 else 29, DateTimeUnit.DAY)
-            val from = if (selectedPeriod == LogbookPeriod.ALL) Long.MIN_VALUE else startOfDayLocalMillis(first.year, first.monthNumber, first.dayOfMonth)
-            val ids = active.mapTo(mutableSetOf()) { it.id }
-            val categories = history.distinctBy { it.categoryId }.map { LogbookCategory(it.categoryId, it.categoryName) }.sortedBy { it.name }
-            LogbookState(selectedPeriod, selectedCategory, categories.firstOrNull { it.id == selectedCategory }?.name.orEmpty(), categories,
-                history.filter { it.completedAt >= from && (selectedCategory == null || it.categoryId == selectedCategory) }
-                    .sortedWith(compareByDescending<TaskCompletion> { it.completedAt }.thenBy { it.id })
-                    .map { LogbookRow(it, formatter.formatDateWithYear(it.completedAt) + " · " + formatter.formatTime(it.completedAt), it.taskId in ids) }, loading = false)
-        }.onStart { emit(LogbookState(period = period.value, categoryId = categoryId.value)) }
-            .catch { error ->
-                if (error is CancellationException) throw error
-                emit(LogbookState(period = period.value, categoryId = categoryId.value, loading = false, error = true))
+        flow {
+            emit(filter.value.initial())
+            val history = completions().map { entries ->
+                val categories = entries.distinctBy { it.categoryId }
+                    .map { LogbookCategory(it.categoryId, it.categoryName) }
+                    .sortedBy { it.name }
+                val ordered = entries.sortedWith(compareByDescending<TaskCompletion> { it.completedAt }.thenBy { it.id })
+                ordered to categories
             }
-    }.flowOn(Dispatchers.Default).stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), LogbookState())
-    fun setPeriod(value: LogbookPeriod) { period.value = value }
-    fun setCategory(value: String?) { categoryId.value = value }
+            val contexts = day.formattingContexts { formatter.formattingContextKey }
+            var previousContext: String? = null
+            var previousRows = emptyMap<String, LogbookRow>()
+            val projected = combine(history, day.dates, filter, contexts) { (entries, categories), today, selected, context ->
+                val from = selected.from(today)
+                val rows = entries.mapNotNull { entry ->
+                    if (entry.completedAt < from || (selected.categoryId != null && entry.categoryId != selected.categoryId)) {
+                        return@mapNotNull null
+                    }
+                    val prior = previousRows[entry.id]?.takeIf {
+                        previousContext == context && it.entry.completedAt == entry.completedAt
+                    }
+                    when {
+                        prior == null -> LogbookRow(entry, formatter.formatDateWithYear(entry.completedAt) + " · " + formatter.formatTime(entry.completedAt))
+                        prior.entry == entry -> prior
+                        else -> prior.copy(entry = entry)
+                    }
+                }
+                previousRows = rows.associateBy { it.entry.id }
+                previousContext = context
+                LogbookState(
+                    period = selected.period,
+                    categoryId = selected.categoryId,
+                    categoryName = categories.firstOrNull { it.id == selected.categoryId }?.name.orEmpty(),
+                    categories = categories,
+                    rows = rows,
+                    loading = false,
+                )
+            }
+            emitAll(combine(projected, tasks()) { state, ids -> state.copy(activeTaskIds = ids) })
+        }.catch { error ->
+            if (error is CancellationException) throw error
+            emit(filter.value.initial(error = true))
+        }
+    }.flowOn(Dispatchers.Default).stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000, 0), LogbookState())
+
+    fun onIntent(intent: LogbookIntent) {
+        when (intent) {
+            LogbookIntent.Retry -> readGeneration.update { it + 1 }
+            is LogbookIntent.SetPeriod -> filter.update { it.copy(period = intent.period) }
+            is LogbookIntent.SetCategory -> filter.update { it.copy(categoryId = intent.categoryId) }
+        }
+    }
 }

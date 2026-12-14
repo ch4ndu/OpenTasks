@@ -24,11 +24,6 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.padding
 import androidx.compose.runtime.snapshotFlow
 import kotlinx.coroutines.flow.first
-import kotlinx.datetime.DateTimeUnit
-import kotlinx.datetime.plus
-import kotlinx.datetime.minus
-import com.udnahc.opentasks.data.extensions.dayOfWeekIndex
-import com.udnahc.opentasks.domain.usecase.task.CalendarVisibleRange
 import kotlinx.datetime.LocalDate
 import com.udnahc.opentasks.data.extensions.daysInMonth
 import com.udnahc.opentasks.ui.theme.isReimagined
@@ -53,6 +48,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -85,11 +81,23 @@ import com.udnahc.opentasks.ui.screens.SelectedOptionRow
 import com.udnahc.opentasks.ui.screens.SyncPullToRefresh
 import com.udnahc.opentasks.ui.screens.TaskMutationFailureEffect
 import com.udnahc.opentasks.ui.theme.OpenTasksTheme
+import com.udnahc.opentasks.viewmodel.CalendarIntent
+import com.udnahc.opentasks.viewmodel.CalendarPages
+import com.udnahc.opentasks.viewmodel.CalendarSelection
+import com.udnahc.opentasks.viewmodel.CalendarPagerAnchor
+import com.udnahc.opentasks.viewmodel.CalendarNavigationDate
+import com.udnahc.opentasks.viewmodel.DAY_PAGER_RANGE
+import com.udnahc.opentasks.viewmodel.DAY_PAGER_CENTRE
+import com.udnahc.opentasks.viewmodel.WEEK_PAGER_RANGE
+import com.udnahc.opentasks.viewmodel.WEEK_PAGER_CENTRE
+import com.udnahc.opentasks.viewmodel.YEAR_PAGER_RANGE
+import com.udnahc.opentasks.viewmodel.YEAR_PAGER_CENTRE
+import com.udnahc.opentasks.viewmodel.MONTH_PAGER_RANGE
+import com.udnahc.opentasks.viewmodel.MONTH_PAGER_CENTRE
 import com.udnahc.opentasks.viewmodel.CalendarViewModel
 import com.udnahc.opentasks.viewmodel.CalendarLoadState
 import com.udnahc.opentasks.viewmodel.calendarLoadStateForView
 import com.udnahc.opentasks.viewmodel.calendarUsesCategoryNames
-import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
 import opentasks.composeapp.generated.resources.Res
 import opentasks.composeapp.generated.resources.calendar_view_day
@@ -118,20 +126,6 @@ import org.jetbrains.compose.resources.StringResource
 import org.jetbrains.compose.resources.painterResource
 import org.jetbrains.compose.resources.stringResource
 
-// ── Pager constants ─────────────────────────────────────────────────────────
-
-private const val DAY_PAGER_RANGE = 7300
-internal const val DAY_PAGER_CENTRE = DAY_PAGER_RANGE / 2
-private const val WEEK_PAGER_RANGE = 1040
-internal const val WEEK_PAGER_CENTRE = WEEK_PAGER_RANGE / 2
-internal const val YEAR_PAGER_RANGE = 20
-internal const val YEAR_PAGER_CENTRE = YEAR_PAGER_RANGE / 2
-internal const val MONTH_PAGER_MIN_OFFSET = -(YEAR_PAGER_CENTRE * 12 + 11)
-internal const val MONTH_PAGER_MAX_OFFSET =
-    ((YEAR_PAGER_RANGE - YEAR_PAGER_CENTRE - 1) * 12) + 11
-internal const val MONTH_PAGER_RANGE = MONTH_PAGER_MAX_OFFSET - MONTH_PAGER_MIN_OFFSET + 1
-internal const val MONTH_PAGER_CENTRE = -MONTH_PAGER_MIN_OFFSET
-
 // ── View types ──────────────────────────────────────────────────────────────
 
 internal enum class CalendarViewType(val labelRes: StringResource) {
@@ -144,54 +138,6 @@ internal enum class CalendarViewType(val labelRes: StringResource) {
 }
 
 internal enum class ListDisplayMode { TIMELINE, CARD }
-
-internal data class CalendarPagerAnchor(
-    val year: Int,
-    val month: Int,
-    val day: Int,
-) {
-    val todayMillis: Long = startOfDayLocalMillis(year, month, day)
-
-    fun monthAt(page: Int): CalendarNavigationDate {
-        val offset = page - MONTH_PAGER_CENTRE
-        var targetYear = year
-        var targetMonth = month + offset
-        while (targetMonth > 12) {
-            targetMonth -= 12
-            targetYear += 1
-        }
-        while (targetMonth < 1) {
-            targetMonth += 12
-            targetYear -= 1
-        }
-        return CalendarNavigationDate(targetYear, targetMonth)
-    }
-
-    fun monthPageFor(targetYear: Int, targetMonth: Int): Int? {
-        val offset = (targetYear - year) * 12 + (targetMonth - month)
-        return (MONTH_PAGER_CENTRE + offset).takeIf { it in 0 until MONTH_PAGER_RANGE }
-    }
-
-    fun yearAt(page: Int): Int = year + (page - YEAR_PAGER_CENTRE)
-
-    fun yearPageFor(targetYear: Int): Int =
-        (YEAR_PAGER_CENTRE + (targetYear - year)).coerceIn(0, YEAR_PAGER_RANGE - 1)
-
-    fun weekStartAt(page: Int): Long =
-        startOfWeekLocalMillis(todayMillis) +
-            (page - WEEK_PAGER_CENTRE) * 7L * MILLIS_PER_DAY
-
-    fun weekSelectionAt(page: Int): Long =
-        if (page == WEEK_PAGER_CENTRE) todayMillis else weekStartAt(page)
-
-    fun dayAt(page: Int): Long =
-        todayMillis + (page - DAY_PAGER_CENTRE) * MILLIS_PER_DAY
-}
-
-internal data class CalendarNavigationDate(
-    val year: Int,
-    val month: Int,
-)
 
 internal fun monthPagerPageFor(
     todayYear: Int,
@@ -239,38 +185,36 @@ fun CalendarScreen(
     onTaskMutationFailure: () -> Unit = {},
     onModalBusyChanged: (Boolean) -> Unit = {},
 ) {
-    val contentLoadState by viewModel.loadState.collectAsState()
-    val calendarRenderState by viewModel.calendarRenderState.collectAsState()
-    val categoryLoadState = if (calendarUsesCategoryNames(calendarRenderState.viewPreference, isReimagined)) {
-        viewModel.categoryLoadState.collectAsState().value
-    } else CalendarLoadState.READY
-    val loadState = calendarLoadStateForView(contentLoadState, categoryLoadState, calendarRenderState.viewPreference, isReimagined)
+    val state by viewModel.state.collectAsState()
+    val reimagined = isReimagined
+    val categories = if (state.loadState == CalendarLoadState.READY &&
+        calendarUsesCategoryNames(state.render.viewPreference, reimagined)
+    ) viewModel.categories.collectAsState().value else null
+    val loadState = calendarLoadStateForView(
+        state.loadState, categories?.loadState ?: CalendarLoadState.READY,
+        state.render.viewPreference, reimagined,
+    )
     val taskPendingSeriesChoice by viewModel.taskPendingSeriesChoice.collectAsState()
     var isContentModalBusy by remember { mutableStateOf(false) }
     ModalBusyEffect(taskPendingSeriesChoice != null || isContentModalBusy, onModalBusyChanged)
 
-    val stripTaskDayKeys = if (isReimagined && calendarRenderState.viewPreference == CalendarViewPreference.DAY) viewModel.dayStripTaskDayKeys.collectAsState().value else emptySet()
     CalendarContent(
-        stripTaskDayKeys = stripTaskDayKeys,
-        onStripRangeChanged = viewModel::setDayStripRange,
-        loadState = loadState,
-        onRetryLoad = viewModel::retryLoad,
+        stripTaskDayKeys = state.stripTaskDayKeys,
+        loadState = if (loadState == CalendarLoadState.READY && state.reimagined != reimagined) {
+            CalendarLoadState.LOADING
+        } else loadState,
+        onRetryLoad = { viewModel.onIntent(CalendarIntent.Retry) },
         onCreateTask = onCreateTask,
-        onAgendaRangeChanged = viewModel::selectAgendaRange,
-        onVisibleRangesChanged = viewModel::setVisibleRanges,
-        calendarRenderState = calendarRenderState,
-        categoryNamesFlow = viewModel.categoryNames,
-        onCalendarViewChanged = { viewModel.saveCalendarViewPreference(it.toPreference()) },
-        onListDisplayModeChanged = {
-            viewModel.saveCalendarListDisplayModePreference(it.toPreference())
-        },
-        onListDaySelected = { viewModel.selectListDay(it) },
-        onMonthDaySelected = { year, month, day -> viewModel.selectMonthDay(year, month, day) },
-        onMonthDayCleared = { viewModel.clearMonthSelectedDay() },
+        selection = state.selection,
+        onIntent = viewModel::onIntent,
+        calendarRenderState = state.render,
+        categoryNames = categories?.names.orEmpty(),
+        onCalendarViewChanged = { viewModel.onIntent(CalendarIntent.SaveView(it.toPreference())) },
+        onListDisplayModeChanged = { viewModel.onIntent(CalendarIntent.SaveListMode(it.toPreference())) },
         widgetNavigationEvent = widgetNavigationEvent,
         onWidgetNavigationConsumed = onWidgetNavigationConsumed,
         onTaskClick = onTaskClick,
-        onToggleComplete = { viewModel.toggleComplete(it) },
+        onToggleComplete = { viewModel.onIntent(CalendarIntent.ToggleComplete(it)) },
         onSelectedDateChanged = onSelectedDateChanged,
         onSettingsClick = onSettingsClick,
         isRefreshing = isRefreshing,
@@ -280,17 +224,17 @@ fun CalendarScreen(
     )
 
 
-    if (taskPendingSeriesChoice != null) {
+    taskPendingSeriesChoice?.let { choice ->
         CompleteSeriesDialog(
-            onCompleteOccurrence = { viewModel.completeOccurrence() },
-            onCompleteSeries = { viewModel.completeSeries() },
-            onDismiss = { viewModel.dismissSeriesChoice() },
+            onCompleteOccurrence = { viewModel.onIntent(CalendarIntent.CompleteOccurrence(choice)) },
+            onCompleteSeries = { viewModel.onIntent(CalendarIntent.CompleteSeries(choice)) },
+            onDismiss = { viewModel.onIntent(CalendarIntent.DismissChoice(choice)) },
         )
     }
 
     TaskMutationFailureEffect(
         eventFlow = viewModel.taskMutationFailureEvent,
-        consume = viewModel::consumeTaskMutationFailureEvent,
+        consume = { viewModel.onIntent(CalendarIntent.ConsumeFailure(it)) },
         onFailure = onTaskMutationFailure,
     )
 }
@@ -301,19 +245,15 @@ fun CalendarScreen(
 @Composable
 private fun CalendarContent(
     stripTaskDayKeys: Set<Long>,
-    onStripRangeChanged: (CalendarVisibleRange?) -> Unit,
-    loadState: com.udnahc.opentasks.viewmodel.CalendarLoadState,
+    loadState: CalendarLoadState,
     onRetryLoad: () -> Unit,
     onCreateTask: () -> Unit = {},
-    onAgendaRangeChanged: (Long?, Int) -> Unit,
-    onVisibleRangesChanged: (Map<CalendarViewPreference, CalendarVisibleRange>) -> Unit,
+    selection: CalendarSelection,
+    onIntent: (CalendarIntent.Change) -> Unit,
     calendarRenderState: CalendarRenderState,
-    categoryNamesFlow: StateFlow<Map<String, String>>,
+    categoryNames: Map<String, String>,
     onCalendarViewChanged: (CalendarViewType) -> Deferred<Boolean>,
     onListDisplayModeChanged: (ListDisplayMode) -> Unit,
-    onListDaySelected: (Long) -> Unit,
-    onMonthDaySelected: (Int, Int, Int) -> Unit,
-    onMonthDayCleared: () -> Unit,
     widgetNavigationEvent: WidgetNavigationEvent?,
     onWidgetNavigationConsumed: (Long) -> Unit,
     onTaskClick: (Task) -> Unit,
@@ -326,7 +266,6 @@ private fun CalendarContent(
     onModalBusyChanged: (Boolean) -> Unit = {},
 ) {
     val reimagined = isReimagined
-    val categoryNames = if (calendarUsesCategoryNames(calendarRenderState.viewPreference, reimagined)) categoryNamesFlow.collectAsState().value else emptyMap()
     val currentView = calendarRenderState.viewPreference.toCalendarViewType()
     val listDisplayMode = calendarRenderState.listDisplayModePreference.toListDisplayMode()
     val pagerAnchor = remember(calendarRenderState.today) {
@@ -363,21 +302,12 @@ private fun CalendarContent(
     val displayedMonth = displayedYearMonth.month
 
     // Selected day for month-view collapse
-    var selectedDay by remember { mutableStateOf<CalendarDay?>(null) }
-    LaunchedEffect(displayedYear, displayedMonth) {
-        val current = selectedDay
-        if (current == null || current.year != displayedYear || current.month != displayedMonth) {
-            selectedDay = null
-            onMonthDayCleared()
-        }
-    }
-
-    LaunchedEffect(reimagined, currentView, displayedYear, displayedMonth, selectedDay) {
-        if (reimagined && currentView == CalendarViewType.MONTH && selectedDay == null) {
-            val day = if (displayedYear == todayYear && displayedMonth == todayMonth) todayDay else 1
-            selectedDay = CalendarDay(displayedYear, displayedMonth, day, true)
-            onMonthDaySelected(displayedYear, displayedMonth, day)
-        }
+    val selectedDay = selection.monthDay?.let { CalendarDay(it.year, it.monthNumber, it.dayOfMonth, true) }
+    LaunchedEffect(displayedYear, displayedMonth, currentView, reimagined) {
+        val defaultDay = if (reimagined && currentView == CalendarViewType.MONTH) {
+            if (displayedYear == todayYear && displayedMonth == todayMonth) todayDay else 1
+        } else null
+        onIntent(CalendarIntent.MonthDisplayed(displayedYear, displayedMonth, defaultDay))
     }
 
     val collapseProgress = remember { Animatable(0f) }
@@ -393,24 +323,42 @@ private fun CalendarContent(
     val yearViewYear by remember(pagerAnchor, yearPagerState) {
         derivedStateOf { pagerAnchor.yearAt(yearPagerState.currentPage) }
     }
-    var yearViewMonth by remember(todayMonth) { mutableStateOf(todayMonth) }
+    val yearViewMonth = selection.yearMonth ?: todayMonth
 
-    LaunchedEffect(widgetNavigationEvent?.id, pagerAnchor) {
+    val latestWidgetId by rememberUpdatedState(widgetNavigationEvent?.id)
+    val monthReady by rememberUpdatedState(currentView == CalendarViewType.MONTH && loadState == CalendarLoadState.READY)
+    val renderedMonthDay by rememberUpdatedState(
+        selection.monthDay?.takeIf { selectedDay?.dayKey == calendarRenderState.selectedDayProjection.dayKey },
+    )
+    var widgetAttempt by remember(widgetNavigationEvent?.id) { mutableIntStateOf(0) }
+    var widgetSaveFailed by remember(widgetNavigationEvent?.id) { mutableStateOf(false) }
+    LaunchedEffect(widgetNavigationEvent?.id, pagerAnchor, widgetAttempt) {
         val event = widgetNavigationEvent ?: return@LaunchedEffect
-        val date = event.calendarDate ?: run {
-            onWidgetNavigationConsumed(event.id)
-            return@LaunchedEffect
-        }
-        val targetPage = pagerAnchor.monthPageFor(date.year, date.month)
-            ?: run {
-                onWidgetNavigationConsumed(event.id)
-                return@LaunchedEffect
-            }
-        pagerState.scrollToPage(targetPage)
-        onMonthDaySelected(date.year, date.month, date.day)
-        selectedDay = widgetCalendarDay(date)
-        onCalendarViewChanged(CalendarViewType.MONTH)
-        onWidgetNavigationConsumed(event.id)
+        widgetSaveFailed = false
+        deliverCalendarWidget(
+            event = event,
+            anchor = pagerAnchor,
+            status = snapshotFlow {
+                CalendarWidgetStatus(
+                    eventId = latestWidgetId,
+                    monthReady = monthReady,
+                    settledPage = pagerState.currentPage.takeIf { page ->
+                        !pagerState.isScrollInProgress && pagerState.layoutInfo.visiblePagesInfo.any { it.index == page }
+                    },
+                    selectedDate = renderedMonthDay,
+                )
+            },
+            saveMonth = {
+                dateNavigationError = null
+                onCalendarViewChanged(CalendarViewType.MONTH)
+            },
+            showDate = { page, date ->
+                pagerState.requestScrollToPage(page)
+                onIntent(CalendarIntent.SelectMonthDay(date))
+            },
+            onSaveFailure = { widgetSaveFailed = true },
+            consume = onWidgetNavigationConsumed,
+        )
     }
 
     // ── List-view week-pager state ───
@@ -419,17 +367,11 @@ private fun CalendarContent(
     // Selected day for list view (defaults to today)
     val todayMillis = pagerAnchor.todayMillis
     var pendingListSelection by remember { mutableStateOf<Pair<Int, Long>?>(null) }
-    var listSelectedDayMillis by remember(pagerAnchor) {
-        mutableStateOf(pagerAnchor.weekSelectionAt(weekPagerState.currentPage))
-    }
-    LaunchedEffect(listSelectedDayMillis) {
-        onListDaySelected(listSelectedDayMillis)
-    }
-
+    val listSelectedDayMillis = selection.listDayMillis ?: pagerAnchor.weekSelectionAt(weekPagerState.currentPage)
     LaunchedEffect(weekPagerState.currentPage, if (reimagined) weekPagerState.isScrollInProgress else false, todayMillis, calendarNavigationJob, reimagined) {
         if (reimagined && pendingListSelection != null && (calendarNavigationJob?.isActive == true || weekPagerState.isScrollInProgress)) return@LaunchedEffect
         val targetSelection = pendingListSelection?.takeIf { it.first == weekPagerState.currentPage }?.second ?: pagerAnchor.weekSelectionAt(weekPagerState.currentPage)
-        if (listSelectedDayMillis != targetSelection) listSelectedDayMillis = targetSelection
+        onIntent(CalendarIntent.SelectListDay(targetSelection))
     }
 
     // Derive month name from the list-view selected day
@@ -448,13 +390,11 @@ private fun CalendarContent(
     val weekViewCalendarMonth = extractMonth(weekViewSundayMillis)
 
     var pendingWeekSelection by remember { mutableStateOf<Pair<Int, Long>?>(null) }
-    var weekViewSelectedDayMillis by remember(pagerAnchor) {
-        mutableStateOf(pagerAnchor.weekSelectionAt(weekViewPagerState.currentPage))
-    }
+    val weekViewSelectedDayMillis = selection.weekDayMillis ?: pagerAnchor.weekSelectionAt(weekViewPagerState.currentPage)
     LaunchedEffect(weekViewPagerState.currentPage, if (reimagined) weekViewPagerState.isScrollInProgress else false, todayMillis, calendarNavigationJob, reimagined) {
         if (reimagined && pendingWeekSelection != null && (calendarNavigationJob?.isActive == true || weekViewPagerState.isScrollInProgress)) return@LaunchedEffect
         val targetSelection = pendingWeekSelection?.takeIf { it.first == weekViewPagerState.currentPage }?.second ?: pagerAnchor.weekSelectionAt(weekViewPagerState.currentPage)
-        if (weekViewSelectedDayMillis != targetSelection) weekViewSelectedDayMillis = targetSelection
+        onIntent(CalendarIntent.SelectWeekDay(targetSelection))
     }
 
     // ── Three-day pager state (per-day pages) ───
@@ -482,61 +422,16 @@ private fun CalendarContent(
             pendingWeekSelection = null
         }
     }
-    LaunchedEffect(reimagined, currentView, weekPagerState.currentPage, threeDayStartMillis) {
-        when {
-            !reimagined -> onAgendaRangeChanged(null, 0)
-            currentView == CalendarViewType.LIST -> onAgendaRangeChanged(pagerAnchor.weekStartAt(weekPagerState.currentPage), 7)
-            currentView == CalendarViewType.THREE_DAY -> onAgendaRangeChanged(threeDayStartMillis, 3)
-            else -> onAgendaRangeChanged(null, 0)
-        }
-    }
-
-    // Civil viewport geometry, including at most one pager neighbor per side. No task span controls this window.
-    LaunchedEffect(reimagined, pagerAnchor, pagerState.currentPage, yearPagerState.currentPage,
-        weekPagerState.currentPage, weekViewPagerState.currentPage, threeDayPagerState.currentPage, dayViewPagerState.currentPage) {
-        if (!reimagined) {
-            onVisibleRangesChanged(emptyMap())
-            return@LaunchedEffect
-        }
-        fun dateAt(millis: Long) = LocalDate(extractYear(millis), extractMonth(millis), extractDay(millis))
-        fun dayWindow(page: Int, visibleDays: Int): CalendarVisibleRange {
-            val first = (page - 1).coerceAtLeast(0)
-            val last = (page + visibleDays).coerceAtMost(DAY_PAGER_RANGE - 1)
-            return CalendarVisibleRange(dateAt(pagerAnchor.dayAt(first)), dateAt(pagerAnchor.dayAt(last)).plus(1, DateTimeUnit.DAY))
-        }
-        fun weekWindow(page: Int): CalendarVisibleRange {
-            val first = (page - 1).coerceAtLeast(0)
-            val last = (page + 1).coerceAtMost(WEEK_PAGER_RANGE - 1)
-            return CalendarVisibleRange(dateAt(pagerAnchor.weekStartAt(first)), dateAt(pagerAnchor.weekStartAt(last)).plus(7, DateTimeUnit.DAY))
-        }
-        val firstMonth = pagerAnchor.monthAt((pagerState.currentPage - 1).coerceAtLeast(0))
-        val lastMonth = pagerAnchor.monthAt((pagerState.currentPage + 1).coerceAtMost(MONTH_PAGER_RANGE - 1))
-        val firstMonthDay = LocalDate(firstMonth.year, firstMonth.month, 1)
-        val lastMonthDay = LocalDate(lastMonth.year, lastMonth.month, daysInMonth(lastMonth.year, lastMonth.month))
-        val monthWindow = CalendarVisibleRange(
-            firstMonthDay.minus(dayOfWeekIndex(firstMonth.year, firstMonth.month, 1), DateTimeUnit.DAY),
-            lastMonthDay.plus(7 - dayOfWeekIndex(lastMonth.year, lastMonth.month, lastMonthDay.dayOfMonth), DateTimeUnit.DAY),
-        )
-        val yearWindow = CalendarVisibleRange(
-            LocalDate(pagerAnchor.yearAt((yearPagerState.currentPage - 1).coerceAtLeast(0)), 1, 1),
-            LocalDate(pagerAnchor.yearAt((yearPagerState.currentPage + 1).coerceAtMost(YEAR_PAGER_RANGE - 1)) + 1, 1, 1),
-        )
-        val visibleWeek = weekWindow(weekViewPagerState.currentPage)
-        val miniMonthDate = dateAt(pagerAnchor.weekStartAt(weekViewPagerState.currentPage))
-        val miniMonthStart = LocalDate(miniMonthDate.year, miniMonthDate.monthNumber, 1)
-        val weekGridWindow = CalendarVisibleRange(
-            minOf(visibleWeek.first, miniMonthStart),
-            maxOf(visibleWeek.endExclusive, miniMonthStart.plus(1, DateTimeUnit.MONTH)),
-        )
-        onVisibleRangesChanged(mapOf(
-            CalendarViewPreference.MONTH to monthWindow,
-            CalendarViewPreference.YEAR to yearWindow,
-            CalendarViewPreference.LIST to weekWindow(weekPagerState.currentPage),
-            CalendarViewPreference.WEEK to weekGridWindow,
-            CalendarViewPreference.THREE_DAY to dayWindow(threeDayPagerState.currentPage, 3),
-            CalendarViewPreference.DAY to dayWindow(dayViewPagerState.currentPage, 1),
-        ))
-    }
+    val pages = CalendarPages(
+        reimagined = reimagined,
+        month = pagerState.currentPage,
+        year = yearPagerState.currentPage,
+        list = weekPagerState.currentPage,
+        week = weekViewPagerState.currentPage,
+        threeDay = threeDayPagerState.currentPage,
+        day = dayViewPagerState.currentPage,
+    )
+    LaunchedEffect(pages) { onIntent(CalendarIntent.Viewport(pages)) }
 
     // Propagate selected date to parent (per-view effects)
     LaunchedEffect(currentView, listSelectedDayMillis) {
@@ -555,10 +450,10 @@ private fun CalendarContent(
             else onSelectedDateChanged(displayedYear, displayedMonth, 0)
         }
     }
-    LaunchedEffect(currentView, weekViewSelectedDayMillis, weekViewSundayMillis) {
+    LaunchedEffect(currentView, weekViewSelectedDayMillis, weekViewSundayMillis, reimagined) {
         if (currentView == CalendarViewType.WEEK) {
-            val selection = if (reimagined) weekViewSelectedDayMillis else weekViewSundayMillis
-            onSelectedDateChanged(extractYear(selection), extractMonth(selection), extractDay(selection))
+            val date = if (reimagined) weekViewSelectedDayMillis else weekViewSundayMillis
+            onSelectedDateChanged(extractYear(date), extractMonth(date), extractDay(date))
         }
     }
     LaunchedEffect(currentView, threeDayStartMillis) {
@@ -670,10 +565,10 @@ private fun CalendarContent(
         dateNavigationError = null
         fun applySelection() {
             when (view) {
-                CalendarViewType.MONTH -> { selectedDay = CalendarDay(date.year, date.monthNumber, date.dayOfMonth, true); onMonthDaySelected(date.year, date.monthNumber, date.dayOfMonth) }
-                CalendarViewType.YEAR -> yearViewMonth = date.monthNumber
-                CalendarViewType.LIST -> listSelectedDayMillis = millis
-                CalendarViewType.WEEK -> weekViewSelectedDayMillis = millis
+                CalendarViewType.MONTH -> onIntent(CalendarIntent.SelectMonthDay(date))
+                CalendarViewType.YEAR -> onIntent(CalendarIntent.SelectYearMonth(date.monthNumber))
+                CalendarViewType.LIST -> onIntent(CalendarIntent.SelectListDay(millis))
+                CalendarViewType.WEEK -> onIntent(CalendarIntent.SelectWeekDay(millis))
                 else -> Unit
             }
         }
@@ -752,7 +647,7 @@ private fun CalendarContent(
                         onDaySelected = { millis ->
                             if (reimagined) navigateDate(localDate(millis)) else {
                                 pendingListSelection = null
-                                listSelectedDayMillis = millis
+                                onIntent(CalendarIntent.SelectListDay(millis))
                             }
                         },
                         weekPagerState = weekPagerState,
@@ -798,15 +693,8 @@ private fun CalendarContent(
                         onDayClick = { day ->
                             if (!day.isCurrentMonth) return@MonthViewContent
                             if (reimagined) calendarNavigationJob?.cancel()
-                            scope.launch {
-                                selectedDay = if (!reimagined && selectedDay == day) {
-                                    onMonthDayCleared()
-                                    null
-                                } else {
-                                    onMonthDaySelected(day.year, day.month, day.day)
-                                    day
-                                }
-                            }
+                            val date = LocalDate(day.year, day.month, day.day)
+                            onIntent(CalendarIntent.TapMonthDay(date, reimagined))
                         },
                         onTaskClick = onTaskClick,
                         onToggleComplete = onToggleComplete,
@@ -854,7 +742,7 @@ private fun CalendarContent(
                                 calendarNavigationJob?.cancel()
                                 pendingWeekSelection = weekViewPagerState.currentPage to millis
                             } else pendingWeekSelection = null
-                            weekViewSelectedDayMillis = millis
+                            onIntent(CalendarIntent.SelectWeekDay(millis))
                         },
                     )
                 }
@@ -882,7 +770,7 @@ private fun CalendarContent(
                 CalendarViewType.DAY -> {
                     DayViewContent(
                         stripTaskDayKeys = stripTaskDayKeys,
-                        onStripRangeChanged = onStripRangeChanged,
+                        onStripRangeChanged = { onIntent(CalendarIntent.DayStrip(it)) },
                         onCreateTask = onCreateTask,
                         todayMillis = todayMillis,
                         todayYear = todayYear,
@@ -901,14 +789,38 @@ private fun CalendarContent(
             }
         }
 
-        if (loadState != com.udnahc.opentasks.viewmodel.CalendarLoadState.READY) {
+        if (loadState != CalendarLoadState.READY) {
             // Surface blocks the calendar behind it without consuming the Retry button's gestures.
             androidx.compose.material3.Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
                 com.udnahc.opentasks.ui.screens.ReimaginedReadStatus(
-                    loadState == com.udnahc.opentasks.viewmodel.CalendarLoadState.LOADING,
+                    loadState == CalendarLoadState.LOADING,
                     onRetryLoad,
                     if (reimagined) Modifier else Modifier.padding(top = topBarHeight, bottom = navBarHeight + dimens.fabAreaBottom),
                 )
+            }
+        }
+        val navigationError = when {
+            widgetSaveFailed -> Res.string.calendar_view_save_failed
+            reimagined -> dateNavigationError
+            else -> null
+        }
+        if (navigationError != null) {
+            Row(
+                Modifier.fillMaxWidth().padding(top = topBarHeight)
+                    .background(MaterialTheme.colorScheme.background).padding(dimens.paddingLarge),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(stringResource(navigationError), color = MaterialTheme.colorScheme.error, modifier = Modifier.weight(1f))
+                if (widgetSaveFailed) {
+                    TextButton(onClick = {
+                        if (widgetSaveFailed) {
+                            widgetSaveFailed = false
+                            widgetAttempt++
+                        }
+                    }) { Text(stringResource(Res.string.try_again)) }
+                } else {
+                    TextButton(onClick = { dateNavigationError = null }) { Text(stringResource(Res.string.close)) }
+                }
             }
         }
     }
@@ -943,12 +855,6 @@ private fun CalendarContent(
             }
             Box(Modifier.weight(1f).fillMaxWidth()) {
                 body()
-                dateNavigationError?.let { error ->
-                    Row(Modifier.fillMaxWidth().background(MaterialTheme.colorScheme.background).padding(dimens.paddingLarge), verticalAlignment = Alignment.CenterVertically) {
-                        Text(stringResource(error), color = MaterialTheme.colorScheme.error, modifier = Modifier.weight(1f))
-                        TextButton(onClick = { dateNavigationError = null }) { Text(stringResource(Res.string.close)) }
-                    }
-                }
             }
         }
     } else Box(Modifier.fillMaxSize()) {
@@ -960,10 +866,7 @@ private fun CalendarContent(
                     currentView == CalendarViewType.YEAR,
             onBack = {
                 if (currentView == CalendarViewType.MONTH && selectedDay != null) {
-                    scope.launch {
-                        selectedDay = null
-                        onMonthDayCleared()
-                    }
+                    onIntent(CalendarIntent.SelectMonthDay(null))
                 } else if (currentView == CalendarViewType.YEAR) {
                     navigateToMonth(yearViewYear, yearViewMonth)
                 }
@@ -1009,7 +912,7 @@ private fun CalendarContent(
                             extractMonth(dayViewSelectedMillis),
                         ),
                     )
-                    yearViewMonth = activeViewDate.month
+                    onIntent(CalendarIntent.SelectYearMonth(activeViewDate.month))
                     val targetPage = pagerAnchor.yearPageFor(activeViewDate.year)
                         .coerceIn(0, yearPagerState.pageCount - 1)
                     scope.launch { yearPagerState.scrollToPage(targetPage) }

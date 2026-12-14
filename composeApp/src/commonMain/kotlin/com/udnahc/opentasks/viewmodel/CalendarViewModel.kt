@@ -5,8 +5,8 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.udnahc.opentasks.data.auth.AccountBoundaryExecutor
 import com.udnahc.opentasks.data.extensions.dayKey
-import com.udnahc.opentasks.data.extensions.dayKeyFromDate
 import com.udnahc.opentasks.data.model.CalendarListDisplayModePreference
+import com.udnahc.opentasks.data.model.CalendarTaskSpan
 import com.udnahc.opentasks.data.model.CalendarViewPreference
 import com.udnahc.opentasks.data.model.Task
 import com.udnahc.opentasks.data.model.isCountdownItem
@@ -20,9 +20,11 @@ import com.udnahc.opentasks.domain.time.EnglishDateTimeFormatter
 import com.udnahc.opentasks.domain.usecase.category.ObserveAllCategoriesUseCase
 import com.udnahc.opentasks.domain.usecase.countdown.ObserveAllCountdownsUseCase
 import com.udnahc.opentasks.domain.usecase.countdown.projectCountdownCalendarTasks
+import com.udnahc.opentasks.domain.usecase.countdown.projectCountdownOccurrence
 import com.udnahc.opentasks.domain.usecase.settings.ObserveCalendarListDisplayModePreferenceUseCase
 import com.udnahc.opentasks.domain.usecase.settings.ObserveCalendarViewPreferenceUseCase
 import com.udnahc.opentasks.domain.usecase.task.calendarVisibleTaskDayKeys
+import com.udnahc.opentasks.domain.usecase.task.calendarOccupancyDayKeys
 import com.udnahc.opentasks.domain.usecase.task.CalendarVisibleRange
 import com.udnahc.opentasks.domain.usecase.task.CalendarProjectionCache
 import com.udnahc.opentasks.domain.usecase.task.CalendarRenderState
@@ -32,7 +34,10 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.catch
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.onEach
+import kotlinx.coroutines.flow.onStart
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
@@ -42,6 +47,8 @@ import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.emitAll
+import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
@@ -54,16 +61,6 @@ private data class CalendarSourceSnapshot(
     val today: LocalDate,
     val dayInputs: Map<Long, List<Task>>,
     val formattingContextKey: String,
-)
-
-private data class CalendarRenderRequest(
-    val source: CalendarSourceSnapshot,
-    val viewPreference: CalendarViewPreference,
-    val listDisplayModePreference: CalendarListDisplayModePreference,
-    val listSelectedDayKey: Long?,
-    val monthSelectedDayKey: Long?,
-    val agendaDayKeys: List<Long> = emptyList(),
-    val visibleRanges: Map<CalendarViewPreference, CalendarVisibleRange> = emptyMap(),
 )
 
 enum class CalendarLoadState { LOADING, READY, ERROR }
@@ -88,15 +85,15 @@ private fun combineCalendarLoadStates(first: CalendarLoadState, second: Calendar
 }
 
 class CalendarViewModel(
-    observeTasksByDay: ObserveTasksByDayUseCase,
-    observeAllCountdowns: ObserveAllCountdownsUseCase,
+    private val observeTasksByDay: ObserveTasksByDayUseCase,
+    private val observeAllCountdowns: ObserveAllCountdownsUseCase,
     observeAllCategories: ObserveAllCategoriesUseCase,
     toggleTaskCompleteAction: ToggleTaskCompleteAction,
     observeCalendarViewPreference: ObserveCalendarViewPreferenceUseCase,
     saveCalendarViewPreference: SaveCalendarViewPreferenceAction,
     observeCalendarListDisplayModePreference: ObserveCalendarListDisplayModePreferenceUseCase,
     saveCalendarListDisplayModePreference: SaveCalendarListDisplayModePreferenceAction,
-    localDaySignal: LocalDaySignal,
+    private val localDaySignal: LocalDaySignal,
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
     projectionDispatcher: CoroutineDispatcher = Dispatchers.Default,
     accountBoundaryExecutor: AccountBoundaryExecutor? = null,
@@ -104,12 +101,10 @@ class CalendarViewModel(
 ) : ViewModel() {
 
     private val readGeneration = MutableStateFlow(0L)
-    private val _sourceLoadState = MutableStateFlow(CalendarLoadState.LOADING)
-    private val _renderLoadState = MutableStateFlow(CalendarLoadState.LOADING)
-    private val _categoryLoadState = MutableStateFlow(CalendarLoadState.LOADING)
-    val categoryLoadState: StateFlow<CalendarLoadState> = _categoryLoadState
-
-    fun retryLoad() { _sourceLoadState.value = CalendarLoadState.LOADING; _renderLoadState.value = CalendarLoadState.LOADING; _categoryLoadState.value = CalendarLoadState.LOADING; readGeneration.value += 1L }
+    private val pages = MutableStateFlow(CalendarPages())
+    private val stripRange = MutableStateFlow<CalendarVisibleRange?>(null)
+    private val selection = MutableStateFlow(CalendarSelection())
+    private val projectionCache = CalendarProjectionCache(dateTimeFormatter)
 
     private val taskMutationFailureEvents = TaskMutationFailureEventStore()
     val taskMutationFailureEvent = taskMutationFailureEvents.event
@@ -134,154 +129,176 @@ class CalendarViewModel(
         },
     )
     val taskPendingSeriesChoice = completionHandler.taskPendingSeriesChoice
-    private val _listSelectedDayKey = MutableStateFlow<Long?>(null)
-    private val _monthSelectedDayKey = MutableStateFlow<Long?>(null)
-    private val _agendaDayKeys = MutableStateFlow<List<Long>>(emptyList())
-    private val dayStripRange = MutableStateFlow<CalendarVisibleRange?>(null)
-    fun setDayStripRange(range: CalendarVisibleRange?) { dayStripRange.value = range }
-
-    private val _visibleRanges = MutableStateFlow<Map<CalendarViewPreference, CalendarVisibleRange>>(emptyMap())
     private val saveCalendarViewPreferenceAction = saveCalendarViewPreference
     private val saveCalendarListDisplayModePreferenceAction =
         saveCalendarListDisplayModePreference
     private val calendarViewPreferenceSource = observeCalendarViewPreference().distinctUntilChanged()
     private val calendarListDisplayModePreferenceSource =
         observeCalendarListDisplayModePreference().distinctUntilChanged()
-    private val projectionCache = CalendarProjectionCache(dateTimeFormatter)
     private val initialToday = localDaySignal.snapshot()
 
     @OptIn(ExperimentalCoroutinesApi::class)
-    private val sourceSnapshots: StateFlow<CalendarSourceSnapshot> = readGeneration.flatMapLatest {
-    combine(
-        observeTasksByDay(),
-        observeAllCountdowns(),
-        localDaySignal.dates,
-        localDaySignal.formattingContexts { dateTimeFormatter.formattingContextKey },
-    ) { taskInputs, countdowns, today, formattingContext ->
-        val merged = taskInputs.mapValuesTo(mutableMapOf()) { (_, tasks) -> tasks }
-        projectCountdownCalendarTasks(countdowns, today).forEach { countdownTask ->
-            val deadline = countdownTask.deadline ?: return@forEach
-            val key = dayKey(deadline)
-            merged[key] = merged[key].orEmpty() + countdownTask
-        }
-        CalendarSourceSnapshot(
-            today = today,
-            dayInputs = merged,
-            formattingContextKey = formattingContext,
-        )
-    }
-        .onEach { _sourceLoadState.value = CalendarLoadState.READY }
-        .catch { error ->
-            if (error is CancellationException) throw error
-            _sourceLoadState.value = CalendarLoadState.ERROR
-        }
-    }
-        .flowOn(projectionDispatcher)
-        .stateIn(
-            viewModelScope,
-            SharingStarted.WhileSubscribed(5000),
-            CalendarSourceSnapshot(
-                today = initialToday,
-                dayInputs = emptyMap(),
-                formattingContextKey = dateTimeFormatter.formattingContextKey,
-            ),
-        )
-
-    @OptIn(ExperimentalCoroutinesApi::class)
-    val categoryNames: StateFlow<Map<String, String>> = readGeneration.flatMapLatest {
-        observeAllCategories().map { cats -> cats.associate { it.id to it.name } }
-            .onEach { _categoryLoadState.value = CalendarLoadState.READY }
+    val categories: StateFlow<CalendarCategories> = readGeneration.flatMapLatest {
+        observeAllCategories().map { items ->
+            CalendarCategories(items.associate { it.id to it.name }, CalendarLoadState.READY)
+        }.onStart { emit(CalendarCategories()) }
             .catch { error ->
                 if (error is CancellationException) throw error
-                _categoryLoadState.value = CalendarLoadState.ERROR
+                emit(CalendarCategories(loadState = CalendarLoadState.ERROR))
             }
-    }
-        .flowOn(Dispatchers.Default)
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyMap())
-
-    val dayStripTaskDayKeys: StateFlow<Set<Long>> = combine(sourceSnapshots, dayStripRange) { source, range ->
-        if (range == null) emptySet() else calendarVisibleTaskDayKeys(source.dayInputs, range)
-    }.distinctUntilChanged().flowOn(projectionDispatcher)
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptySet())
+    }.flowOn(projectionDispatcher)
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), CalendarCategories())
 
     @OptIn(ExperimentalCoroutinesApi::class)
-    val calendarRenderState: StateFlow<CalendarRenderState> = readGeneration.flatMapLatest {
-    combine(
-        sourceSnapshots,
-        calendarViewPreferenceSource,
-        calendarListDisplayModePreferenceSource,
-        _listSelectedDayKey,
-        _monthSelectedDayKey,
-    ) { source, viewPreference, listDisplayModePreference, listSelectedDayKey, monthSelectedDayKey ->
-        CalendarRenderRequest(
-            source = source,
-            viewPreference = viewPreference,
-            listDisplayModePreference = listDisplayModePreference,
-            listSelectedDayKey = listSelectedDayKey,
-            monthSelectedDayKey = monthSelectedDayKey,
-        )
-    }
-        .combine(_agendaDayKeys) { request, days -> request.copy(agendaDayKeys = days) }
-        .combine(_visibleRanges) { request, ranges -> request.copy(visibleRanges = ranges) }
-        .map { request ->
-            projectionCache.render(
-                today = request.source.today,
-                dayInputs = request.source.dayInputs,
-                formattingContextKey = request.source.formattingContextKey,
-                viewPreference = request.viewPreference,
-                listDisplayModePreference = request.listDisplayModePreference,
-                listSelectedDayKey = request.listSelectedDayKey,
-                monthSelectedDayKey = request.monthSelectedDayKey,
-                agendaDayKeys = request.agendaDayKeys,
-                visibleRange = request.visibleRanges[request.viewPreference],
-            )
-        }
-        .onEach { _renderLoadState.value = CalendarLoadState.READY }
-        .catch { error ->
-            if (error is CancellationException) throw error
-            _renderLoadState.value = CalendarLoadState.ERROR
-        }
-    }
-        .flowOn(projectionDispatcher)
+    val state: StateFlow<CalendarState> = readGeneration.flatMapLatest { generation ->
+        observeCalendar(retrying = generation != 0L)
+    }.flowOn(projectionDispatcher)
         .stateIn(
             viewModelScope,
             SharingStarted.WhileSubscribed(5000),
-            CalendarRenderState(
-                viewPreference = CalendarViewPreference.MONTH,
-                listDisplayModePreference = CalendarListDisplayModePreference.TIMELINE,
-                today = initialToday,
+            CalendarState(
+                CalendarRenderState(
+                    viewPreference = CalendarViewPreference.MONTH,
+                    listDisplayModePreference = CalendarListDisplayModePreference.TIMELINE,
+                    today = initialToday,
+                ),
             ),
         )
 
-    // Category reads are optional: the screen combines their status only in modes that collect them.
-    val loadState: StateFlow<CalendarLoadState> = combine(
-        _sourceLoadState, _renderLoadState,
-        ::combineCalendarLoadStates,
-    ).stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), CalendarLoadState.LOADING)
-
-    fun setVisibleRanges(ranges: Map<CalendarViewPreference, CalendarVisibleRange>) {
-        _visibleRanges.value = ranges
-    }
-
-    fun selectAgendaRange(startMillis: Long?, dayCount: Int) {
-        _agendaDayKeys.value = if (startMillis == null) emptyList() else {
-            val start = dayKey(startMillis)
-            List(dayCount.coerceIn(0, 7)) { start + it }
+    @OptIn(ExperimentalCoroutinesApi::class)
+    private fun observeCalendar(retrying: Boolean): Flow<CalendarState> {
+        // The downstream StateFlow may still contain the previous mode when a new read fails.
+        var latest = state.value
+        return calendarViewPreferenceSource.flatMapLatest { view ->
+            val reimagined = pages.value.reimagined
+            val changed = latest.render.viewPreference != view || latest.reimagined != reimagined
+            if (changed) {
+                latest = CalendarState(
+                    render = CalendarRenderState(view, latest.render.listDisplayModePreference, localDaySignal.snapshot()),
+                    selection = selection.value,
+                    reimagined = reimagined,
+                )
+            }
+            flow {
+                if (changed || retrying) emit(latest.copy(loadState = CalendarLoadState.LOADING))
+                val renders = if (view == CalendarViewPreference.YEAR) {
+                    projectionCache.clearDays()
+                    yearStates()
+                } else rowStates(view)
+                emitAll(renders)
+            }.onEach { latest = it }
+                .catch { error ->
+                    if (error is CancellationException) throw error
+                    emit(latest.copy(loadState = CalendarLoadState.ERROR))
+                }
+        }.catch { error ->
+            if (error is CancellationException) throw error
+            emit(latest.copy(loadState = CalendarLoadState.ERROR))
         }
     }
 
-    fun selectListDay(millis: Long) {
-        _listSelectedDayKey.value = dayKey(millis)
+    private fun yearStates(): Flow<CalendarState> = combine(
+        observeTasksByDay.occupancy(),
+        observeAllCountdowns(),
+        localDaySignal.dates,
+        calendarListDisplayModePreferenceSource,
+        pages,
+    ) { spans, countdowns, today, listMode, viewport ->
+        val anchor = CalendarPagerAnchor(today.year, today.monthNumber, today.dayOfMonth)
+        val window = viewport.window(CalendarViewPreference.YEAR, anchor)
+        val countdownSpans = countdowns.asSequence().map {
+            CalendarTaskSpan(projectCountdownOccurrence(it, today).effectiveTargetDate, null)
+        }
+        CalendarState(
+            render = CalendarRenderState(
+                viewPreference = CalendarViewPreference.YEAR,
+                listDisplayModePreference = listMode,
+                today = today,
+                taskDayKeys = calendarOccupancyDayKeys(
+                    spans.asSequence() + countdownSpans, window, viewport.reimagined,
+                ),
+            ),
+            loadState = CalendarLoadState.READY,
+            reimagined = viewport.reimagined,
+        )
+    }.combine(selection) { state, dates -> state.copy(selection = dates) }
+
+    private fun rowStates(view: CalendarViewPreference): Flow<CalendarState> {
+        val source = combine(
+            observeTasksByDay.displayRows(),
+            observeAllCountdowns(),
+            localDaySignal.dates,
+            localDaySignal.formattingContexts { dateTimeFormatter.formattingContextKey },
+        ) { taskInputs, countdowns, today, context ->
+            val merged = taskInputs.toMutableMap()
+            projectCountdownCalendarTasks(countdowns, today).forEach { task ->
+                val key = dayKey(task.deadline ?: return@forEach)
+                merged[key] = merged[key].orEmpty() + task
+            }
+            CalendarSourceSnapshot(today, merged, context)
+        }
+        return combine(
+            source, calendarListDisplayModePreferenceSource, pages, selection, stripRange,
+        ) { snapshot, listMode, viewport, dates, strip ->
+            val today = snapshot.today
+            val anchor = CalendarPagerAnchor(today.year, today.monthNumber, today.dayOfMonth)
+            val render = projectionCache.render(
+                today = today,
+                dayInputs = snapshot.dayInputs,
+                formattingContextKey = snapshot.formattingContextKey,
+                viewPreference = view,
+                listDisplayModePreference = listMode,
+                listSelectedDayKey = dates.listDayMillis?.let(::dayKey),
+                monthSelectedDayKey = dates.monthDay?.toEpochDays()?.toLong(),
+                agendaDayKeys = viewport.agenda(view, anchor),
+                visibleRange = viewport.window(view, anchor),
+                expandSpans = viewport.reimagined,
+            )
+            CalendarState(
+                render = render,
+                selection = dates,
+                loadState = CalendarLoadState.READY,
+                stripTaskDayKeys = if (view == CalendarViewPreference.DAY && strip != null) {
+                    calendarVisibleTaskDayKeys(snapshot.dayInputs, strip, viewport.reimagined)
+                } else emptySet(),
+                reimagined = viewport.reimagined,
+            )
+        }
     }
 
-    fun clearMonthSelectedDay() {
-        _monthSelectedDayKey.value = null
+    fun onIntent(intent: CalendarIntent.Change) {
+        when (intent) {
+            CalendarIntent.Retry -> readGeneration.update { it + 1 }
+            is CalendarIntent.Viewport -> pages.value = intent.pages
+            is CalendarIntent.DayStrip -> stripRange.value = intent.range
+            is CalendarIntent.SelectListDay -> selection.update { it.copy(listDayMillis = intent.millis) }
+            is CalendarIntent.SelectWeekDay -> selection.update { it.copy(weekDayMillis = intent.millis) }
+            is CalendarIntent.MonthDisplayed -> selection.update { it.monthDisplayed(intent) }
+            is CalendarIntent.TapMonthDay -> selection.update { it.tapMonthDay(intent) }
+            is CalendarIntent.SelectMonthDay -> selection.update { it.copy(monthDay = intent.date) }
+            is CalendarIntent.SelectYearMonth -> selection.update { it.copy(yearMonth = intent.month) }
+            is CalendarIntent.SaveListMode -> saveListMode(intent.mode)
+            is CalendarIntent.ToggleComplete -> toggleComplete(intent.task)
+            // Reopening the same occurrence creates an equal choice owned by a new dialog.
+            is CalendarIntent.CompleteOccurrence -> if (taskPendingSeriesChoice.value === intent.choice) {
+                completionHandler.completeOccurrence()
+            }
+            is CalendarIntent.CompleteSeries -> if (taskPendingSeriesChoice.value === intent.choice) {
+                completionHandler.completeSeries()
+            }
+            is CalendarIntent.DismissChoice -> if (taskPendingSeriesChoice.value === intent.choice) {
+                completionHandler.dismissSeriesChoice()
+            }
+        }
     }
 
-    fun saveCalendarViewPreference(preference: CalendarViewPreference): Deferred<Boolean> =
+    fun onIntent(intent: CalendarIntent.ConsumeFailure): Boolean =
+        taskMutationFailureEvents.consume(intent.event)
+
+    fun onIntent(intent: CalendarIntent.SaveView): Deferred<Boolean> =
         viewModelScope.async(ioDispatcher) {
             try {
-                saveCalendarViewPreferenceAction(preference)
+                saveCalendarViewPreferenceAction(intent.view)
                 true
             } catch (error: Exception) {
                 if (error is CancellationException) throw error
@@ -289,7 +306,7 @@ class CalendarViewModel(
             }
         }
 
-    fun saveCalendarListDisplayModePreference(preference: CalendarListDisplayModePreference) {
+    private fun saveListMode(preference: CalendarListDisplayModePreference) {
         viewModelScope.launch(ioDispatcher) {
             try {
                 saveCalendarListDisplayModePreferenceAction(preference)
@@ -301,15 +318,7 @@ class CalendarViewModel(
         }
     }
 
-    fun selectMonthDay(
-        year: Int,
-        month: Int,
-        day: Int
-    ) {
-        _monthSelectedDayKey.value = dayKeyFromDate(year, month, day)
-    }
-
-    fun toggleComplete(task: Task) {
+    private fun toggleComplete(task: Task) {
         if (task.isCountdownItem) return
         completionHandler.toggleComplete(
             task.id,
@@ -318,11 +327,4 @@ class CalendarViewModel(
             task.deadline,
         )
     }
-
-    fun completeOccurrence() = completionHandler.completeOccurrence()
-    fun completeSeries() = completionHandler.completeSeries()
-    fun dismissSeriesChoice() = completionHandler.dismissSeriesChoice()
-
-    fun consumeTaskMutationFailureEvent(event: TaskMutationFailureEvent): Boolean =
-        taskMutationFailureEvents.consume(event)
 }

@@ -163,6 +163,9 @@ import com.udnahc.opentasks.domain.usecase.settings.ObserveThemePreferenceUseCas
 import com.udnahc.opentasks.domain.usecase.task.FetchCalendarEventsUseCase
 import com.udnahc.opentasks.domain.usecase.task.GenerateCsvExportUseCase
 import com.udnahc.opentasks.domain.usecase.task.GenerateIcsExportUseCase
+import com.udnahc.opentasks.domain.usecase.task.ObserveActiveTaskIdsUseCase
+import com.udnahc.opentasks.domain.usecase.task.ObserveLinkedTasksUseCase
+import com.udnahc.opentasks.domain.usecase.task.ObserveNoteTaskLinksUseCase
 import com.udnahc.opentasks.domain.usecase.task.ObserveTaskByIdUseCase
 import com.udnahc.opentasks.domain.usecase.task.ObserveTasksByDayUseCase
 import com.udnahc.opentasks.domain.usecase.task.ObserveTasksByPriorityUseCase
@@ -196,9 +199,15 @@ import com.udnahc.opentasks.viewmodel.ShortlistViewModel
 import com.udnahc.opentasks.viewmodel.TaskListViewModel
 import com.udnahc.opentasks.viewmodel.TaskOverviewViewModel
 import com.udnahc.opentasks.viewmodel.TaskNotificationViewModel
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import org.koin.core.module.Module
 import org.koin.core.module.dsl.viewModel
+import org.koin.core.qualifier.named
 import org.koin.dsl.module
+import org.koin.dsl.onClose
 
 expect val platformModule: Module
 
@@ -314,6 +323,9 @@ val sharedModule = module {
     single { AllDayNotificationDismissalStore(get()) }
 
     // UseCases
+    single { ObserveActiveTaskIdsUseCase(get()) }
+    single { ObserveLinkedTasksUseCase(get()) }
+    single { ObserveNoteTaskLinksUseCase(get()) }
     single { ObserveTasksByPriorityUseCase(get()) }
     single { ObserveTasksByDayUseCase(get()) }
     single { ObserveAllCategoriesUseCase(get()) }
@@ -326,7 +338,10 @@ val sharedModule = module {
     factory { ObserveCountdownByIdUseCase(get()) }
     factory { ObserveTaskByIdUseCase(get()) }
     single { ObserveAccountSessionUseCase(get()) }
-    single { LocalDaySignal() }
+    single(named<LocalDaySignal>()) {
+        CoroutineScope(SupervisorJob() + Dispatchers.Default)
+    } onClose { scope -> scope?.cancel() }
+    single { LocalDaySignal(sharingScope = get<CoroutineScope>(named<LocalDaySignal>())) }
     single { ObserveTasksForFilterUseCase(get(), get()) }
     single { ObserveTaskOverviewCountsUseCase(get(), get()) }
     single { ObserveShortlistUseCase(get(), get()) }
@@ -548,7 +563,8 @@ val sharedModule = module {
             toggleTaskCompleteAction = get(),
             observeAllTags = get(),
             getOrCreateTag = get(),
-            observeAllTasks = get(),
+            observeNoteTaskLinks = get(),
+            observeLinkedTasks = get(),
             accountBoundaryExecutor = get<AccountBoundaryExecutor>(),
             dateTimeFormatter = get(),
             localDaySignal = get(),

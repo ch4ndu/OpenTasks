@@ -1,5 +1,6 @@
 package com.udnahc.opentasks.viewmodel
 
+import com.udnahc.opentasks.domain.action.task.FormCompletionScope
 import androidx.compose.runtime.saveable.SaveableStateRegistry
 import com.udnahc.opentasks.data.attachment.PickedImage
 import com.udnahc.opentasks.data.auth.MutexAccountMutationGate
@@ -37,6 +38,7 @@ import com.udnahc.opentasks.ui.screens.toTaskFormData
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.test.runTest
 import kotlin.test.Test
+import kotlin.test.assertIs
 import kotlin.test.assertEquals
 import kotlin.test.assertNotNull
 import kotlin.test.assertTrue
@@ -71,15 +73,15 @@ class TaskFormViewModelTest : MainDispatcherRule() {
             db.receiveTask(task.toTaskRecord(), 1)
             val opening = assertNotNull(tasks.getTaskById(task.id))
             val image = PickedImage("only.jpg", byteArrayOf(1))
-            model.setTaskId(task.id)
-            model.addPendingImage(image)
-            model.saveExistingTask(task.id, opening.toTaskFormData().copy(pendingImages = listOf(image)))
-            model.isSaving.first { !it }
-            assertTrue(model.saveEvent.value is TaskFormSaveEvent.Saved)
+            model.onIntent(TaskFormIntent.OpenTask(task.id))
+            model.onIntent(TaskFormIntent.AddPendingImage(image))
+            model.onIntent(TaskFormIntent.SaveExistingTask(task.id, opening.toTaskFormData().copy(pendingImages = listOf(image))))
+            model.uiState.first { !it.isSaving }
+            assertTrue(model.uiState.value.saveEvent is TaskFormSaveEvent.Saved)
             val inserted = attachments.inserted.single()
             assertEquals(task.id, inserted.ownerId)
             assertEquals(inserted, attachments.getByIdAnyState(inserted.id))
-            assertTrue(model.pendingImages.value.isEmpty())
+            assertTrue(model.uiState.value.pendingImages.isEmpty())
         }
     }
 
@@ -108,22 +110,24 @@ class TaskFormViewModelTest : MainDispatcherRule() {
             val opening = assertNotNull(tasks.getTaskById(task.id))
             val draft = opening.toTaskFormData().copy(title = "Keep my edit", status = TaskStatus.DONE)
             val form = assertNotNull(tapTaskFormDone(opening, draft))
-            model.saveExistingTask(task.id, form)
-            model.isSaving.first { !it }
-            assertEquals(january, model.pendingFormCompletion.value?.expectedOccurrence)
-            model.confirmPendingFormSeries()
-            model.isSaving.first { !it }
-            assertEquals(null, model.pendingFormCompletion.value)
-            assertEquals(form, model.retainedFormDraft.value)
-            assertTrue(model.consumeSaveEvent(TaskFormSaveEvent.StaleOccurrence(form)))
+            model.onIntent(TaskFormIntent.SaveExistingTask(task.id, form))
+            model.uiState.first { !it.isSaving }
+            assertEquals(january, model.uiState.value.pendingFormCompletion?.expectedOccurrence)
+            model.onIntent(TaskFormIntent.ConfirmCompletion(assertNotNull(model.uiState.value.pendingFormCompletion), FormCompletionScope.SERIES))
+            model.uiState.first { !it.isSaving }
+            assertEquals(null, model.uiState.value.pendingFormCompletion)
+            assertEquals(form, model.uiState.value.retainedFormDraft)
+            val stale = assertIs<TaskFormSaveEvent.StaleOccurrence>(model.uiState.value.saveEvent)
+            assertEquals(form, stale.formData)
+            assertTrue(model.onIntent(TaskFormIntent.ConsumeSaveEvent(stale)))
             assertEquals(opening, tasks.getTaskById(task.id))
 
-            model.saveExistingTask(task.id, form)
-            model.isSaving.first { !it }
-            model.confirmPendingFormOccurrence()
-            model.isSaving.first { !it }
-            assertEquals(null, model.pendingFormCompletion.value)
-            val saved = assertNotNull((model.saveEvent.value as TaskFormSaveEvent.Saved).committedTask)
+            model.onIntent(TaskFormIntent.SaveExistingTask(task.id, form))
+            model.uiState.first { !it.isSaving }
+            model.onIntent(TaskFormIntent.ConfirmCompletion(assertNotNull(model.uiState.value.pendingFormCompletion), FormCompletionScope.OCCURRENCE))
+            model.uiState.first { !it.isSaving }
+            assertEquals(null, model.uiState.value.pendingFormCompletion)
+            val saved = assertNotNull((model.uiState.value.saveEvent as TaskFormSaveEvent.Saved).committedTask)
             assertEquals(draft.title, saved.title)
             assertEquals(march, saved.deadline)
             assertEquals(march + MILLIS_PER_HOUR, saved.endDeadline)

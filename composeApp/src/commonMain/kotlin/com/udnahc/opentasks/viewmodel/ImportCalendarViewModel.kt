@@ -15,11 +15,14 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.IO
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.getAndUpdate
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlinx.datetime.DateTimeUnit
 import kotlinx.datetime.LocalDateTime
 import kotlinx.datetime.TimeZone
@@ -34,6 +37,15 @@ private val log = logging("ImportCalendarViewModel")
 
 enum class ImportRangeUnit { DAYS, WEEKS, MONTHS, YEARS }
 
+sealed interface ImportCalendarIntent {
+    data object CheckPermission : ImportCalendarIntent
+    data class PermissionResult(val granted: Boolean) : ImportCalendarIntent
+    data class RangeValue(val value: Int) : ImportCalendarIntent
+    data class RangeUnit(val unit: ImportRangeUnit) : ImportCalendarIntent
+    data object ImportEvents : ImportCalendarIntent
+    data class Dismiss(val state: ImportCalendarUiState) : ImportCalendarIntent
+}
+
 data class ImportCalendarUiState(
     val permissionStatus: CalendarPermissionStatus = CalendarPermissionStatus.NOT_DETERMINED,
     val isLoading: Boolean = false,
@@ -41,7 +53,14 @@ data class ImportCalendarUiState(
     val error: ImportErrorState? = null,
     val rangeValue: Int = 1,
     val rangeUnit: ImportRangeUnit = ImportRangeUnit.MONTHS,
-)
+) {
+    internal fun withRange(value: Int = rangeValue, unit: ImportRangeUnit = rangeUnit): ImportCalendarUiState =
+        if (isLoading || importedCount != null) this
+        else copy(rangeValue = value.coerceIn(1, unit.maximumValue), rangeUnit = unit)
+
+    internal fun start(): ImportCalendarUiState =
+        if (isLoading || importedCount != null) this else copy(isLoading = true, error = null)
+}
 
 class ImportCalendarViewModel(
     private val fetchCalendarEvents: FetchCalendarEventsUseCase,
@@ -54,57 +73,49 @@ class ImportCalendarViewModel(
 
     private val _uiState = MutableStateFlow(ImportCalendarUiState())
     val uiState: StateFlow<ImportCalendarUiState> = _uiState.asStateFlow()
-    private val importInProgress = MutableStateFlow(false)
+    private var permissionCheck: Job? = null
 
     val isAvailable: Boolean = fetchCalendarEvents.isAvailable()
     val supportsExplicitImportWithoutPermissionRequest: Boolean =
         fetchCalendarEvents.supportsExplicitImportWithoutPermissionRequest()
 
-    fun checkPermission() {
-        viewModelScope.launch(ioDispatcher) {
-            val status = checkCalendarPermission()
+    fun onIntent(intent: ImportCalendarIntent) {
+        when (intent) {
+            ImportCalendarIntent.CheckPermission -> checkPermission()
+            is ImportCalendarIntent.PermissionResult -> {
+                permissionCheck?.cancel()
+                val status = if (intent.granted) CalendarPermissionStatus.GRANTED else CalendarPermissionStatus.DENIED
+                _uiState.update { it.copy(permissionStatus = status) }
+            }
+            is ImportCalendarIntent.RangeValue -> _uiState.update { it.withRange(value = intent.value) }
+            is ImportCalendarIntent.RangeUnit -> _uiState.update { it.withRange(unit = intent.unit) }
+            ImportCalendarIntent.ImportEvents -> importEvents()
+            is ImportCalendarIntent.Dismiss -> if (!intent.state.isLoading && uiState.value === intent.state) {
+                permissionCheck?.cancel()
+                _uiState.value = ImportCalendarUiState(permissionStatus = intent.state.permissionStatus)
+            }
+        }
+    }
+
+    private fun checkPermission() {
+        permissionCheck?.cancel()
+        permissionCheck = viewModelScope.launch {
+            val status = withContext(ioDispatcher) { checkCalendarPermission() }
             _uiState.update { it.copy(permissionStatus = status) }
         }
     }
 
-    fun onPermissionResult(granted: Boolean) {
-        _uiState.update {
-            it.copy(
-                permissionStatus = if (granted) CalendarPermissionStatus.GRANTED
-                else CalendarPermissionStatus.DENIED
-            )
-        }
-    }
-
-    fun updateRangeValue(value: Int) {
-        _uiState.update { state ->
-            state.copy(rangeValue = value.coerceIn(1, state.rangeUnit.maximumValue))
-        }
-    }
-
-    fun updateRangeUnit(unit: ImportRangeUnit) {
-        _uiState.update { state ->
-            state.copy(
-                rangeUnit = unit,
-                rangeValue = state.rangeValue.coerceIn(1, unit.maximumValue),
-            )
-        }
-    }
-
-    fun importEvents() {
+    private fun importEvents() {
         val expectedBoundary = accountBoundaryExecutor?.captureForegroundBoundary()
         if (accountBoundaryExecutor != null && expectedBoundary == null) return
-        if (!importInProgress.compareAndSet(expect = false, update = true)) return
-        val selectedEvents = _uiState.value
-        log.d { "Importing ${selectedEvents.rangeValue} ${selectedEvents.rangeUnit} of calendar events" }
+        val selected = _uiState.getAndUpdate { it.start() }
+        if (selected.isLoading || selected.importedCount != null) return
         viewModelScope.launch(ioDispatcher) {
-            _uiState.update { it.copy(isLoading = true, error = null, importedCount = null) }
             try {
-                val now = nowUtcMillisProvider()
                 val (startUtcMillis, endUtcMillis) = computeRangeBoundsUtcMillis(
-                    nowUtcMillis = now,
-                    value = selectedEvents.rangeValue,
-                    unit = selectedEvents.rangeUnit,
+                    nowUtcMillis = nowUtcMillisProvider(),
+                    value = selected.rangeValue,
+                    unit = selected.rangeUnit,
                 )
                 val events = fetchCalendarEvents(startUtcMillis, endUtcMillis)
                 val count = accountBoundaryExecutor.withForegroundActionBoundary(expectedBoundary) {
@@ -112,38 +123,13 @@ class ImportCalendarViewModel(
                 }
                 _uiState.update { it.copy(isLoading = false, importedCount = count) }
             } catch (e: CancellationException) {
+                _uiState.update { it.copy(isLoading = false) }
                 throw e
-            } catch (error: CalendarProviderException) {
+            } catch (error: Exception) {
                 log.e { "Calendar import failed" }
-                _uiState.update {
-                    it.copy(
-                        isLoading = false,
-                        error = ImportErrorState(
-                            type = error.failure.toImportErrorType(),
-                            detail = null,
-                        ),
-                    )
-                }
-            } catch (_: Exception) {
-                log.e { "Calendar import failed" }
-                _uiState.update {
-                    it.copy(
-                        isLoading = false,
-                        error = ImportErrorState(
-                            type = ImportErrorType.GENERIC,
-                            detail = null,
-                        ),
-                    )
-                }
-            } finally {
-                importInProgress.value = false
+                val type = (error as? CalendarProviderException)?.failure?.toImportErrorType() ?: ImportErrorType.GENERIC
+                _uiState.update { it.copy(isLoading = false, error = ImportErrorState(type)) }
             }
-        }
-    }
-
-    fun resetState() {
-        _uiState.update {
-            ImportCalendarUiState(permissionStatus = it.permissionStatus)
         }
     }
 

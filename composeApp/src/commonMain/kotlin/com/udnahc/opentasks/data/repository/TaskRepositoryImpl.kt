@@ -11,6 +11,12 @@ import com.udnahc.opentasks.data.extensions.localToUtc
 import com.udnahc.opentasks.data.extensions.utcNow
 import com.udnahc.opentasks.data.extensions.utcToLocal
 import com.udnahc.opentasks.data.extensions.uuid4
+import com.udnahc.opentasks.data.model.CalendarTaskRecord
+import com.udnahc.opentasks.data.model.CalendarTaskSpan
+import com.udnahc.opentasks.data.model.LinkedTaskRow
+import com.udnahc.opentasks.data.model.NoteTaskLink
+import com.udnahc.opentasks.data.model.TaskListRow
+import com.udnahc.opentasks.data.model.TaskOverviewRow
 import com.udnahc.opentasks.data.model.RecurrenceType
 import com.udnahc.opentasks.data.model.TaskEditorSnapshot
 import com.udnahc.opentasks.data.model.TaskFormData
@@ -60,6 +66,47 @@ class TaskRepositoryImpl(
             .map { tasks -> tasks.map { it.withLocalTimestamps() } }
             .distinctUntilChanged()
             .flowOn(Dispatchers.Default)
+
+    override fun observeTaskOverviewRows(): Flow<List<TaskOverviewRow>> =
+        taskDao.observeTaskOverviewRows().localRows { copy(deadline = deadline?.let(::utcToLocal)) }
+
+    override fun observeTaskListRows(includeContent: Boolean, includeSyncState: Boolean): Flow<List<TaskListRow>> =
+        taskDao.observeTaskListRows(includeContent, includeSyncState).localRows {
+            copy(
+                deadline = deadline?.let(::utcToLocal),
+                completedAt = completedAt?.let(::utcToLocal),
+                createdAt = utcToLocal(createdAt),
+                updatedAt = utcToLocal(updatedAt),
+            )
+        }
+
+    override fun observeCalendarTasks(): Flow<List<CalendarTaskRecord>> =
+        taskDao.observeCalendarTasks().localRows {
+            copy(
+                deadline = utcToLocal(deadline),
+                endDeadline = endDeadline?.let(::utcToLocal),
+                updatedAt = utcToLocal(updatedAt),
+            )
+        }
+
+    override fun observeCalendarSpans(): Flow<List<CalendarTaskSpan>> =
+        taskDao.observeCalendarSpans().localRows {
+            copy(deadline = utcToLocal(deadline), endDeadline = endDeadline?.let(::utcToLocal))
+        }
+
+    override fun observeActiveTaskIds(): Flow<Set<String>> =
+        taskDao.observeActiveTaskIds().map { it.toSet() }.distinctUntilChanged().flowOn(Dispatchers.Default)
+
+    override fun observeNoteTaskLinks(): Flow<List<NoteTaskLink>> =
+        taskDao.observeNoteTaskLinks().distinctUntilChanged().flowOn(Dispatchers.Default)
+
+    override fun observeLinkedTasks(noteId: String): Flow<List<LinkedTaskRow>> =
+        taskDao.observeLinkedTasks(noteId).localRows {
+            copy(deadline = deadline?.let(::utcToLocal), updatedAt = utcToLocal(updatedAt))
+        }
+
+    private fun <T> Flow<List<T>>.localRows(convert: T.() -> T): Flow<List<T>> =
+        map { rows -> rows.map(convert) }.distinctUntilChanged().flowOn(Dispatchers.Default)
 
     override suspend fun getTaskById(id: String): Task? =
         withContext(ioDispatcher) { taskDao.getTaskById(id)?.withLocalTimestamps() }

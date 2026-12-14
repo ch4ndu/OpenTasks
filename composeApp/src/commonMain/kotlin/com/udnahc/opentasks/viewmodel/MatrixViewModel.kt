@@ -2,16 +2,11 @@ package com.udnahc.opentasks.viewmodel
 
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.ExperimentalCoroutinesApi
-import kotlinx.coroutines.flow.catch
-import kotlinx.coroutines.flow.onStart
-import kotlinx.coroutines.flow.onEach
-import kotlinx.coroutines.flow.flatMapLatest
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.udnahc.opentasks.data.auth.AccountBoundaryExecutor
 import com.udnahc.opentasks.data.extensions.startOfDayLocalMillis
 import com.udnahc.opentasks.data.model.Task
-import com.udnahc.opentasks.data.model.AttachmentSummary
 import com.udnahc.opentasks.data.model.TaskCategory
 import com.udnahc.opentasks.data.model.TaskListViewMode
 import com.udnahc.opentasks.data.model.TaskPriority
@@ -26,36 +21,24 @@ import com.udnahc.opentasks.domain.usecase.attachment.ObserveTaskImageSummariesU
 import com.udnahc.opentasks.domain.usecase.task.ObserveTasksByPriorityUseCase
 import com.udnahc.opentasks.domain.usecase.task.PlainTaskDueTextProvider
 import com.udnahc.opentasks.domain.usecase.task.TaskDueTextProvider
-import com.udnahc.opentasks.domain.usecase.task.taskPreviewTexts
-import com.udnahc.opentasks.domain.usecase.task.distinctDueTextInputs
+import com.udnahc.opentasks.domain.usecase.task.TaskDueStyle
+import com.udnahc.opentasks.domain.usecase.task.TaskRowProjector
 import com.udnahc.opentasks.domain.time.LocalDaySignal
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.IO
-import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.SharingStarted
-import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.flow.combine
-import kotlinx.coroutines.flow.emitAll
-import kotlinx.coroutines.flow.flow
-import kotlinx.coroutines.flow.flowOf
-import kotlinx.coroutines.flow.flowOn
-import kotlinx.coroutines.flow.map
-import kotlinx.coroutines.flow.stateIn
-import kotlinx.coroutines.launch
+import kotlinx.coroutines.flow.*
 import kotlinx.datetime.DateTimeUnit
 import kotlinx.datetime.LocalDate
 import kotlinx.datetime.plus
 
-enum class MatrixLoadState { LOADING, READY, ERROR }
-
+@OptIn(ExperimentalCoroutinesApi::class)
 class MatrixViewModel(
-    observeTasksByPriority: ObserveTasksByPriorityUseCase,
-    observeAllCategories: ObserveAllCategoriesUseCase,
+    private val observeTasksByPriority: ObserveTasksByPriorityUseCase,
+    private val observeAllCategories: ObserveAllCategoriesUseCase,
     toggleTaskCompleteAction: ToggleTaskCompleteAction,
     private val toggleTaskStarredAction: ToggleTaskStarredAction,
     private val updateTaskStatusAction: UpdateTaskStatusAction,
-    observeTaskImageSummaries: ObserveTaskImageSummariesUseCase,
-    localDaySignal: LocalDaySignal,
+    private val observeTaskImageSummaries: ObserveTaskImageSummariesUseCase,
+    private val localDaySignal: LocalDaySignal,
     private val taskDueTextProvider: TaskDueTextProvider = PlainTaskDueTextProvider,
     accountBoundaryExecutor: AccountBoundaryExecutor? = null,
 ) : ViewModel() {
@@ -65,55 +48,16 @@ class MatrixViewModel(
         val tasks: List<Task>
     )
 
-    class PriorityProjection(
-        tasks: List<Task> = emptyList(),
+    data class PriorityProjection(
         val visibleTasks: List<Task> = emptyList(),
-        val totalCount: Int = tasks.size,
+        val totalCount: Int = visibleTasks.size,
     ) {
-        @Deprecated("Compatibility only; production consumers use visibleTasks or selected-priority flows")
-        val tasks: List<Task> = tasks
-
         val hasMore: Boolean get() = totalCount > visibleTasks.size
-
-        override fun equals(other: Any?): Boolean =
-            other is PriorityProjection &&
-                visibleTasks == other.visibleTasks &&
-                totalCount == other.totalCount
-
-        override fun hashCode(): Int = 31 * visibleTasks.hashCode() + totalCount
     }
-
-    data class ReimaginedState(
-        val projections: Map<TaskPriority, PriorityProjection> = emptyMap(),
-        val dueText: Map<String, String> = emptyMap(),
-        val totalCount: Int = 0,
-    )
 
     private val readGeneration = MutableStateFlow(0L)
-    private val _loadState = MutableStateFlow(MatrixLoadState.LOADING)
-    // The filter-free overview needs only the task source; category names are used by Classic detail/creation.
-    val loadState: StateFlow<MatrixLoadState> = _loadState
-
-    private val _categoryNamesReadFailed = MutableStateFlow(false)
-    val categoryNamesReadFailed: StateFlow<Boolean> = _categoryNamesReadFailed
-    private val categoryLoadState = MutableStateFlow(MatrixLoadState.LOADING)
-    val classicQuadrantListLoadState: StateFlow<MatrixLoadState> = combine(_loadState, categoryLoadState) { tasks, categories ->
-        when {
-            tasks == MatrixLoadState.ERROR || categories == MatrixLoadState.ERROR -> MatrixLoadState.ERROR
-            tasks == MatrixLoadState.LOADING || categories == MatrixLoadState.LOADING -> MatrixLoadState.LOADING
-            else -> MatrixLoadState.READY
-        }
-    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), MatrixLoadState.LOADING)
-
-    fun retryLoad() {
-        _loadState.value = MatrixLoadState.LOADING
-        _categoryNamesReadFailed.value = false
-        categoryLoadState.value = MatrixLoadState.LOADING
-        readGeneration.value += 1L
-    }
-
-    private val _selectedPriority = MutableStateFlow(TaskPriority.HIGH)
-    private val _viewMode = MutableStateFlow(TaskListViewMode.LIST)
+    private val selectedPriority = MutableStateFlow(TaskPriority.HIGH)
+    private val viewMode = MutableStateFlow(TaskListViewMode.LIST)
     private val taskMutationFailureEvents = TaskMutationFailureEventStore()
     val taskMutationFailureEvent = taskMutationFailureEvents.event
     private val mutationLauncher = ForegroundMutationLauncher(
@@ -136,159 +80,110 @@ class MatrixViewModel(
         },
     )
     val taskPendingSeriesChoice = completionHandler.taskPendingSeriesChoice
-    val viewMode: StateFlow<TaskListViewMode> = _viewMode
-
-    val taskImageSummaries: StateFlow<Map<String, AttachmentSummary>> = observeTaskImageSummaries()
-        .flowOn(Dispatchers.Default)
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyMap())
-
-    @OptIn(ExperimentalCoroutinesApi::class)
-    val categoryNames: StateFlow<Map<String, String>> = readGeneration.flatMapLatest {
-        observeAllCategories().map { cats -> cats.associate { it.id to it.name } }
-            .onStart {
-                _categoryNamesReadFailed.value = false
-                categoryLoadState.value = MatrixLoadState.LOADING
-            }
-            .onEach { categoryLoadState.value = MatrixLoadState.READY }
-            .catch { error ->
-                if (error is CancellationException) throw error
-                _categoryNamesReadFailed.value = true
-                categoryLoadState.value = MatrixLoadState.ERROR
-            }
-    }
-        .flowOn(Dispatchers.Default)
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyMap())
-
-    @OptIn(ExperimentalCoroutinesApi::class)
-    val tasksByPriority: StateFlow<Map<TaskPriority, List<Task>>> = readGeneration.flatMapLatest {
-        observeTasksByPriority()
-            .onEach { _loadState.value = MatrixLoadState.READY }
-            .catch { error ->
-                if (error is CancellationException) throw error
-                _loadState.value = MatrixLoadState.ERROR
-            }
-    }
-        .flowOn(Dispatchers.Default)
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyMap())
 
     private val formattingContexts = localDaySignal.formattingContexts { taskDueTextProvider.formattingContextKey }
 
-    val reimaginedState = flow {
-        var previousInputs: Map<String, Long?>? = null
-        var previousContext: String? = null
-        var dueText = emptyMap<String, String>()
-        emitAll(combine(tasksByPriority, formattingContexts) { groups, context ->
-            val projections = groups.mapValues { (_, tasks) -> PriorityProjection(visibleTasks = tasks.take(7), totalCount = tasks.size) }
-            val visibleTasks = projections.values.flatMap(PriorityProjection::visibleTasks)
-            val inputs = visibleTasks.associate { it.id to it.deadline }
-            if (inputs != previousInputs || context != previousContext) {
-                dueText = visibleTasks.associate { it.id to taskDueTextProvider.matrixDueText(it) }
-                previousInputs = inputs
-                previousContext = context
-            }
-            // Publish current callback entities and their matching labels in the same snapshot.
-            ReimaginedState(
-                totalCount = groups.values.sumOf { it.size },
-                projections = projections,
-                dueText = dueText,
-            )
-        })
-    }.flowOn(Dispatchers.Default).stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), ReimaginedState())
+    val classicState = overview(MATRIX_VISIBLE_TASK_LIMIT)
+    val reimaginedState = overview(7)
+    val classicDetailState = detail(reimagined = false)
+    val reimaginedDetailState = detail(reimagined = true)
 
-    private val tasksForSelectedPriority: StateFlow<List<Task>> =
-        combine(tasksByPriority, _selectedPriority) { tasks, priority -> tasks[priority].orEmpty() }
-            .flowOn(Dispatchers.Default)
-            .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
-
-    val priorityProjections: StateFlow<Map<TaskPriority, PriorityProjection>> = tasksByPriority
-        .map { tasksByPriority ->
-            TaskPriority.entries.associateWith { priority ->
-                val tasks = tasksByPriority[priority].orEmpty()
-                PriorityProjection(
-                    tasks = tasks,
-                    visibleTasks = tasks.take(MATRIX_VISIBLE_TASK_LIMIT),
-                    totalCount = tasks.size,
+    private fun overview(limit: Int): StateFlow<MatrixState> = readGeneration.flatMapLatest {
+        flow {
+            emit(MatrixState())
+            val projector = TaskRowProjector(taskDueTextProvider)
+            val groups = observeTasksByPriority.displayRows(includeContent = false)
+            val rows = combine(groups, formattingContexts) { tasks, context ->
+                val projections = TaskPriority.entries.associateWith { priority ->
+                    val items = tasks[priority].orEmpty()
+                    PriorityProjection(items.take(limit), items.size)
+                }
+                val visible = projections.values.flatMap { it.visibleTasks }
+                val labels = projector.project(visible, TaskDueStyle.MATRIX, context, includePreviews = false)
+                MatrixState(
+                    loadState = MatrixLoadState.READY,
+                    projections = projections,
+                    dueText = labels.dueTexts,
+                    totalCount = projections.values.sumOf { it.totalCount },
                 )
             }
+            emitAll(rows.withTaskImages(observeTaskImageSummaries, { it.dueText.keys }) { state, summaries ->
+                state.copy(images = summaries)
+            })
+        }.catch { error ->
+            if (error is CancellationException) throw error
+            emit(MatrixState(loadState = MatrixLoadState.ERROR))
         }
-        .flowOn(Dispatchers.Default)
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyMap())
+    }.flowOn(Dispatchers.Default)
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000, 0), MatrixState())
 
-    val taskContentPreviews: StateFlow<Map<String, String>> = tasksForSelectedPriority
-        .taskPreviewTexts()
-        .flowOn(Dispatchers.Default)
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyMap())
-
-    val taskDueTextById: StateFlow<Map<String, String>> = combine(
-        priorityProjections.map { it.values.flatMap(PriorityProjection::visibleTasks) }.distinctDueTextInputs(),
-        formattingContexts,
-    ) { tasks, _ ->
-        tasks.associate { task -> task.id to taskDueTextProvider.matrixDueText(task) }
-    }
-        .flowOn(Dispatchers.Default)
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyMap())
-
-    val selectedPriorityTaskDueTextById: StateFlow<Map<String, String>> = combine(
-        tasksForSelectedPriority.distinctDueTextInputs(),
-        formattingContexts,
-    ) { tasks, _ ->
-        tasks.associate { task -> task.id to taskDueTextProvider.matrixDueText(task) }
-    }
-        .flowOn(Dispatchers.Default)
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyMap())
-
-    @OptIn(ExperimentalCoroutinesApi::class)
-    val categorizedTasks: StateFlow<List<TaskCategoryGroup>> = _viewMode
-        .flatMapLatest { mode ->
-            if (mode == TaskListViewMode.LIST) {
-                combine(tasksForSelectedPriority, localDaySignal.dates) { tasks, today ->
-                    categorize(tasks, today)
-                }
-            } else {
-                flowOf(emptyList())
+    private fun detail(reimagined: Boolean): StateFlow<QuadrantState> {
+        val modes = if (reimagined) flowOf(TaskListViewMode.LIST) else viewMode
+        return combine(selectedPriority, modes, readGeneration) { priority, mode, _ ->
+            QuadrantState(priority, mode)
+        }.flatMapLatest { loading ->
+            flow {
+                emit(loading)
+                emitAll(projectDetail(loading, reimagined))
+            }.catch { error ->
+                if (error is CancellationException) throw error
+                emit(loading.copy(loadState = MatrixLoadState.ERROR))
             }
-        }
-        .flowOn(Dispatchers.Default)
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+        }.buffer(0)
+            .runningFold(QuadrantState()) { previous, next -> previous.retainDuringRetry(next) }
+            .flowOn(Dispatchers.Default)
+            .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000, 0), QuadrantState())
+    }
 
-    @OptIn(ExperimentalCoroutinesApi::class)
-    val tasksByStatus: StateFlow<Map<TaskStatus, List<Task>>> = _viewMode
-        .flatMapLatest { mode ->
-            if (mode == TaskListViewMode.BOARD) {
-                tasksForSelectedPriority.map { tasks ->
-                    TaskStatus.entries.associateWith { status ->
-                        tasks.filter { it.status == status }
-                    }
-                }
-            } else {
-                flowOf(emptyMap())
+    private fun projectDetail(selection: QuadrantState, reimagined: Boolean): Flow<QuadrantState> {
+        val classicList = !reimagined && selection.viewMode == TaskListViewMode.LIST
+        val tasks = observeTasksByPriority.displayRows(includeContent = classicList)
+            .map { it[selection.priority].orEmpty() }
+            .distinctUntilChanged()
+        val projector = TaskRowProjector(taskDueTextProvider)
+        val rows = combine(tasks, formattingContexts) { items, context ->
+            val texts = projector.project(items, TaskDueStyle.MATRIX, context, includePreviews = classicList)
+            selection.copy(
+                loadState = MatrixLoadState.READY,
+                tasks = items,
+                dueText = texts.dueTexts,
+                previews = texts.previews,
+            )
+        }
+        return when {
+            reimagined -> rows.withTaskImages(observeTaskImageSummaries, { it.dueText.keys }) { state, summaries ->
+                state.copy(images = summaries)
             }
+            classicList -> {
+                val names = observeAllCategories().map { categories -> categories.associate { it.id to it.name } }
+                val grouped = combine(rows, localDaySignal.dates) { state, today ->
+                    state.copy(categorizedTasks = categorize(state.tasks, today))
+                }
+                combine(grouped, names) { state, categories -> state.copy(categoryNames = categories) }
+            }
+            else -> rows.map { it.copy(tasksByStatus = boardColumns(it.tasks)) }
         }
-        .flowOn(Dispatchers.Default)
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyMap())
-
-    fun selectPriority(priority: TaskPriority) {
-        _selectedPriority.value = priority
     }
 
-    fun setViewMode(mode: TaskListViewMode) {
-        _viewMode.value = mode
+    fun onIntent(intent: MatrixIntent): Boolean {
+        when (intent) {
+            MatrixIntent.Retry -> readGeneration.update { it + 1 }
+            is MatrixIntent.SelectPriority -> selectedPriority.value = intent.priority
+            is MatrixIntent.SetViewMode -> viewMode.value = intent.mode
+            is MatrixIntent.ToggleComplete -> toggleComplete(intent.task)
+            is MatrixIntent.ToggleStar -> toggleStar(intent.task)
+            is MatrixIntent.MoveToStatus -> moveTaskToStatus(intent.task, intent.status)
+            is MatrixIntent.ResolveSeries -> completionHandler.resolve(intent.response)
+            is MatrixIntent.ConsumeFailure -> return taskMutationFailureEvents.consume(intent.event)
+        }
+        return true
     }
 
-    fun toggleComplete(task: Task) = completionHandler.toggleComplete(
-        task.id,
-        task.status,
-        task.recurrenceType,
-        task.deadline,
+    private fun toggleComplete(task: Task) = completionHandler.toggleComplete(
+        task.id, task.status, task.recurrenceType, task.deadline,
     )
-    fun completeOccurrence() = completionHandler.completeOccurrence()
-    fun completeSeries() = completionHandler.completeSeries()
-    fun dismissSeriesChoice() = completionHandler.dismissSeriesChoice()
 
-    fun consumeTaskMutationFailureEvent(event: TaskMutationFailureEvent): Boolean =
-        taskMutationFailureEvents.consume(event)
-
-    fun moveTaskToStatus(
+    private fun moveTaskToStatus(
         task: Task,
         targetStatus: TaskStatus
     ) {
@@ -316,7 +211,7 @@ class MatrixViewModel(
         }
     }
 
-    fun toggleStar(task: Task) {
+    private fun toggleStar(task: Task) {
         val starred = !task.isStarred
         mutationLauncher.launch(
             onBoundaryRejected = {

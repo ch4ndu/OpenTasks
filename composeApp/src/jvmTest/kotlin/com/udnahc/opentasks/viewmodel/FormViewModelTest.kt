@@ -1,5 +1,8 @@
 package com.udnahc.opentasks.viewmodel
 
+import com.udnahc.opentasks.data.model.TaskCompletion
+import com.udnahc.opentasks.data.repository.TaskMutationResult
+import com.udnahc.opentasks.domain.action.task.FormCompletionScope
 import androidx.compose.ui.ImageComposeScene
 import androidx.compose.ui.use
 import androidx.lifecycle.viewModelScope
@@ -69,7 +72,6 @@ import com.udnahc.opentasks.domain.action.task.DeleteTaskAction
 import com.udnahc.opentasks.domain.action.task.ScheduleTaskRemindersAction
 import com.udnahc.opentasks.domain.action.task.SetTaskShortlistedAction
 import com.udnahc.opentasks.domain.action.task.TaskReviewRequiredException
-import com.udnahc.opentasks.domain.action.task.TaskWriteResult
 import com.udnahc.opentasks.domain.action.task.UpdateTaskAction
 import com.udnahc.opentasks.domain.attachment.PendingTaskImageHandoff
 import com.udnahc.opentasks.domain.time.LocalDaySignal
@@ -106,6 +108,7 @@ import kotlinx.coroutines.test.runTest
 import kotlinx.datetime.LocalDate
 import kotlin.coroutines.cancellation.CancellationException
 import kotlin.test.Test
+import kotlin.test.assertIs
 import kotlin.test.assertEquals
 import kotlin.test.assertNotNull
 import kotlin.test.assertFalse
@@ -132,10 +135,10 @@ class FormViewModelTest : MainDispatcherRule() {
         repository.replaceTasks(listOf(synced))
         val warning = IllegalStateException("post-commit sync")
         repository.mutationPostCommitWarning = warning
-        viewModel.saveExistingTask(original.id, draft)
+        viewModel.onIntent(TaskFormIntent.SaveExistingTask(original.id, draft))
         advanceUntilIdle()
 
-        val event = viewModel.saveEvent.value as TaskFormSaveEvent.Saved
+        val event = viewModel.uiState.value.saveEvent as TaskFormSaveEvent.Saved
         val committed = assertNotNull(event.committedTask)
         assertEquals(repository.tasks.single(), committed)
         assertEquals(warning, event.postCommitWarning?.cause)
@@ -144,12 +147,15 @@ class FormViewModelTest : MainDispatcherRule() {
         nowUtc--
         assertTrue(eligibility(committed.id))
 
+        assertTrue(viewModel.onIntent(TaskFormIntent.ConsumeSaveEvent(event)))
         val changed = draft.copy(dateReminders = "5", reminderDays = 0, remindersEdited = true)
-        viewModel.saveExistingTask(original.id, changed)
+        viewModel.onIntent(TaskFormIntent.SaveExistingTask(original.id, changed))
         advanceUntilIdle()
         assertEquals("5", repository.tasks.single().dateReminders)
         assertEquals(NotifyBeforeUnit.NONE, repository.tasks.single().notifyBeforeUnit)
-        viewModel.saveExistingTask(original.id, changed.copy(dateReminders = ""))
+        val edited = assertIs<TaskFormSaveEvent.Saved>(viewModel.uiState.value.saveEvent)
+        assertTrue(viewModel.onIntent(TaskFormIntent.ConsumeSaveEvent(edited)))
+        viewModel.onIntent(TaskFormIntent.SaveExistingTask(original.id, changed.copy(dateReminders = "")))
         advanceUntilIdle()
         assertEquals("", repository.tasks.single().dateReminders)
         assertEquals(0, repository.tasks.single().notifyBeforeValue)
@@ -181,7 +187,7 @@ class FormViewModelTest : MainDispatcherRule() {
             setTaskShortlistedAction = SetTaskShortlistedAction(taskRepository),
         )
 
-        viewModel.setTaskId("task")
+        viewModel.onIntent(TaskFormIntent.OpenTask("task"))
         viewModel.destinationState.map { (it as? TaskFormDestinationState.Ready)?.task }.test {
             assertEquals("task", awaitMatching { it?.id == "task" }?.id)
             cancelAndIgnoreRemainingEvents()
@@ -194,9 +200,10 @@ class FormViewModelTest : MainDispatcherRule() {
             categoryId = "inbox",
             status = TaskStatus.IN_PROGRESS,
         )
-        viewModel.saveEvent.test {
+        val create = taskFormViewModel(taskRepository = taskRepository, categoryRepository = categoryRepository)
+        create.saveEvent.test {
             assertEquals(null, awaitItem())
-            viewModel.saveNewTask(formData)
+            create.onIntent(TaskFormIntent.SaveNewTask(formData))
             advanceUntilIdle()
             assertEquals(formData, (awaitItem() as TaskFormSaveEvent.Saved).formData)
             cancelAndIgnoreRemainingEvents()
@@ -206,18 +213,19 @@ class FormViewModelTest : MainDispatcherRule() {
         assertEquals(null, taskRepository.inserted.single().completedAt)
 
         viewModel.categories.test {
-            viewModel.addCategory("Projects")
+            viewModel.onIntent(TaskFormIntent.AddCategory("Projects"))
             awaitMatching { categories -> categories.any { it.name == "Projects" } }
             cancelAndIgnoreRemainingEvents()
         }
-        viewModel.deleteTask("task")
+        viewModel.onIntent(TaskFormIntent.DeleteTask("task"))
         advanceUntilIdle()
         assertEquals("Projects", categoryRepository.inserted.single().name)
         assertTrue(taskRepository.updated.last().isDeleted)
 
-        viewModel.setCategorySearchQuery("wo")
-        viewModel.filteredCategories.test {
-            assertEquals(listOf("work"), awaitMatching { it.map { category -> category.id } == listOf("work") }.map { it.id })
+        viewModel.onIntent(TaskFormIntent.CategorySearchChanged("wo"))
+        viewModel.categoryPickerState.test {
+            val picker = awaitMatching { it.query == "wo" && it.loadState == EditorLoadState.READY }
+            assertEquals(listOf("work"), picker.categories.map { it.id })
             cancelAndIgnoreRemainingEvents()
         }
     }
@@ -246,9 +254,9 @@ class FormViewModelTest : MainDispatcherRule() {
             }
         }
         val model = taskFormViewModel(categoryRepository = lists, attachmentRepository = images)
-        model.setTaskId(image.ownerId)
+        model.onIntent(TaskFormIntent.OpenTask(image.ownerId))
         assertEquals(EditorLoadState.LOADING, model.categoryLoadState.value)
-        assertEquals(EditorLoadState.LOADING, model.imageLoadState.value)
+        assertEquals(EditorLoadState.LOADING, model.images.value.loadState)
         // Sample at publication, before the scheduler can drain any queued row updates.
         val observer = UnconfinedTestDispatcher(testScheduler)
         backgroundScope.launch(observer) {
@@ -259,27 +267,27 @@ class FormViewModelTest : MainDispatcherRule() {
             }
         }
         backgroundScope.launch(observer) {
-            model.imageLoadState.collect { state ->
-                if (state != EditorLoadState.LOADING) {
-                    assertEquals(if (fail) listOf(image) else emptyList(), model.editTaskImages.value)
+            model.images.collect { state ->
+                if (state.loadState != EditorLoadState.LOADING) {
+                    assertEquals(if (fail) listOf(image) else emptyList(), model.images.value.rows)
                 }
             }
         }
         backgroundScope.launch { model.categories.collect() }
-        backgroundScope.launch { model.editTaskImages.collect() }
+        backgroundScope.launch { model.images.collect() }
         runCurrent()
         assertEquals(EditorLoadState.ERROR, model.categoryLoadState.value)
-        assertEquals(EditorLoadState.ERROR, model.imageLoadState.value)
+        assertEquals(EditorLoadState.ERROR, model.images.value.loadState)
         assertEquals(listOf(category), model.categories.value)
-        assertEquals(listOf(image), model.editTaskImages.value)
+        assertEquals(listOf(image), model.images.value.rows)
         fail = false
-        model.retryCategories()
-        model.retryImages()
+        model.onIntent(TaskFormIntent.RetryCategories)
+        model.onIntent(TaskFormIntent.RetryImages)
         runCurrent()
         assertEquals(EditorLoadState.READY, model.categoryLoadState.value)
-        assertEquals(EditorLoadState.READY, model.imageLoadState.value)
+        assertEquals(EditorLoadState.READY, model.images.value.loadState)
         assertTrue(model.categories.value.isEmpty())
-        assertTrue(model.editTaskImages.value.isEmpty())
+        assertTrue(model.images.value.rows.isEmpty())
     }
 
     @Test
@@ -298,18 +306,18 @@ class FormViewModelTest : MainDispatcherRule() {
                 }
             }
             val model = taskFormViewModel(categoryRepository = lists)
-            model.addCategory("Work")
+            model.onIntent(TaskFormIntent.AddCategory("Work"))
             runCurrent()
             assertEquals(CategoryCreationState.IDLE, model.categoryCreationState.value)
-            model.addCategory("Work")
-            model.addCategory("Work")
+            model.onIntent(TaskFormIntent.AddCategory("Work"))
+            model.onIntent(TaskFormIntent.AddCategory("Work"))
             assertEquals(CategoryCreationState.SAVING, model.categoryCreationState.value)
             runCurrent()
             assertEquals(CategoryCreationState.FAILED, model.categoryCreationState.value)
-            model.addCategory("Work")
+            model.onIntent(TaskFormIntent.AddCategory("Work"))
             assertEquals(CategoryCreationState.CREATED, model.categoryCreationState.first { it != CategoryCreationState.SAVING })
             assertEquals(1, db.categoryDao().getAllCategoriesOnce().count { it.name == "Work" })
-            model.acknowledgeCategoryCreation()
+            model.onIntent(TaskFormIntent.AcknowledgeCategoryCreation(model.categoryCreation.first().revision))
             assertEquals(CategoryCreationState.IDLE, model.categoryCreationState.value)
         }
     }
@@ -329,14 +337,19 @@ class FormViewModelTest : MainDispatcherRule() {
             override suspend fun delete(path: String): Unit = error("after commit")
         }
         val model = taskFormViewModel(attachmentRepository = images, attachmentFileStorage = files)
-        model.removeTaskImage(image)
+        model.onIntent(TaskFormIntent.OpenTask(image.ownerId))
+        model.images.first { it.loadState == EditorLoadState.READY }
+        model.onIntent(TaskFormIntent.RemoveTaskImage(image.copy(id = "stale")))
+        runCurrent()
+        assertEquals(null, model.taskMutationFailureEvent.value)
+        model.onIntent(TaskFormIntent.RemoveTaskImage(image))
         runCurrent()
         val failure = assertNotNull(model.taskMutationFailureEvent.value)
         assertEquals(TaskMutationFailureReason.OPERATION_FAILED, failure.reason)
-        assertTrue(model.consumeTaskMutationFailureEvent(failure))
+        assertTrue(model.onIntent(TaskFormIntent.ConsumeTaskMutationFailure(failure)))
         assertEquals(image, stored.getByIdAnyState(image.id))
         reject = false
-        model.removeTaskImage(image)
+        model.onIntent(TaskFormIntent.RemoveTaskImage(image))
         runCurrent()
         assertTrue(stored.updated.single().isDeleted)
         assertEquals(null, model.taskMutationFailureEvent.value)
@@ -407,12 +420,12 @@ class FormViewModelTest : MainDispatcherRule() {
             ByteArray(AttachmentFilePolicy.MAX_UPLOAD_BYTES.toInt() + 1),
             id = "large",
         )
-        viewModel.addPendingImage(goodImage)
-        viewModel.addPendingImage(largeImage)
+        viewModel.onIntent(TaskFormIntent.AddPendingImage(goodImage))
+        viewModel.onIntent(TaskFormIntent.AddPendingImage(largeImage))
 
         viewModel.saveEvent.test {
             assertEquals(null, awaitItem())
-            viewModel.saveNewTask(TaskFormData(title = "New", content = ""))
+            viewModel.onIntent(TaskFormIntent.SaveNewTask(TaskFormData(title = "New", content = "")))
             advanceUntilIdle()
 
             val event = awaitItem()
@@ -421,8 +434,8 @@ class FormViewModelTest : MainDispatcherRule() {
             assertEquals(taskRepository.inserted.single(), event.committedTask)
             assertEquals(listOf("large"), event.failedImages.map { it.id })
             assertEquals(1, attachmentRepository.inserted.size)
-            assertEquals(listOf("large"), viewModel.pendingImages.value.map { it.id })
-            assertFalse(viewModel.isSaving.value)
+            assertEquals(listOf("large"), viewModel.uiState.value.pendingImages.map { it.id })
+            assertFalse(viewModel.uiState.value.isSaving)
             cancelAndIgnoreRemainingEvents()
         }
     }
@@ -442,12 +455,12 @@ class FormViewModelTest : MainDispatcherRule() {
             ByteArray(AttachmentFilePolicy.MAX_UPLOAD_BYTES.toInt() + 1),
             id = "large",
         )
-        createViewModel.addPendingImage(failedImage)
+        createViewModel.onIntent(TaskFormIntent.AddPendingImage(failedImage))
 
         lateinit var taskId: String
         createViewModel.saveEvent.test {
             assertEquals(null, awaitItem())
-            createViewModel.saveNewTask(TaskFormData(title = "New", content = ""))
+            createViewModel.onIntent(TaskFormIntent.SaveNewTask(TaskFormData(title = "New", content = "")))
             advanceUntilIdle()
 
             val event = awaitItem()
@@ -461,20 +474,20 @@ class FormViewModelTest : MainDispatcherRule() {
             attachmentRepository = attachmentRepository,
             pendingTaskImageHandoff = handoff,
         )
-        firstEditViewModel.setTaskId(taskId)
+        firstEditViewModel.onIntent(TaskFormIntent.OpenTask(taskId))
         advanceUntilIdle()
 
-        assertEquals(listOf("large"), firstEditViewModel.pendingImages.value.map { it.id })
+        assertEquals(listOf("large"), firstEditViewModel.uiState.value.pendingImages.map { it.id })
 
         val secondEditViewModel = taskFormViewModel(
             taskRepository = taskRepository,
             attachmentRepository = attachmentRepository,
             pendingTaskImageHandoff = handoff,
         )
-        secondEditViewModel.setTaskId(taskId)
+        secondEditViewModel.onIntent(TaskFormIntent.OpenTask(taskId))
         advanceUntilIdle()
 
-        assertTrue(secondEditViewModel.pendingImages.value.isEmpty())
+        assertTrue(secondEditViewModel.uiState.value.pendingImages.isEmpty())
     }
 
     @Test
@@ -492,12 +505,12 @@ class FormViewModelTest : MainDispatcherRule() {
             ByteArray(AttachmentFilePolicy.MAX_UPLOAD_BYTES.toInt() + 1),
             id = "large",
         )
-        viewModel.addPendingImage(goodImage)
-        viewModel.addPendingImage(largeImage)
+        viewModel.onIntent(TaskFormIntent.AddPendingImage(goodImage))
+        viewModel.onIntent(TaskFormIntent.AddPendingImage(largeImage))
 
         viewModel.saveEvent.test {
             assertEquals(null, awaitItem())
-            viewModel.saveExistingTask(existingTask.id, TaskFormData(title = "Updated", content = ""))
+            viewModel.onIntent(TaskFormIntent.SaveExistingTask(existingTask.id, TaskFormData(title = "Updated", content = "")))
             advanceUntilIdle()
 
             val event = awaitItem()
@@ -506,8 +519,8 @@ class FormViewModelTest : MainDispatcherRule() {
             assertEquals(listOf("large"), event.failedImages.map { it.id })
             assertEquals("Updated", taskRepository.updated.single().title)
             assertEquals(1, attachmentRepository.inserted.size)
-            assertEquals(listOf("large"), viewModel.pendingImages.value.map { it.id })
-            assertFalse(viewModel.isSaving.value)
+            assertEquals(listOf("large"), viewModel.uiState.value.pendingImages.map { it.id })
+            assertFalse(viewModel.uiState.value.isSaving)
             cancelAndIgnoreRemainingEvents()
         }
     }
@@ -520,13 +533,13 @@ class FormViewModelTest : MainDispatcherRule() {
 
         createViewModel.saveEvent.test {
             assertEquals(null, awaitItem())
-            createViewModel.saveNewTask(createFormData)
-            createViewModel.saveNewTask(createFormData)
-            assertTrue(createViewModel.isSaving.value)
+            createViewModel.onIntent(TaskFormIntent.SaveNewTask(createFormData))
+            createViewModel.onIntent(TaskFormIntent.SaveNewTask(createFormData))
+            assertTrue(createViewModel.uiState.value.isSaving)
             advanceUntilIdle()
 
             assertEquals(1, createTaskRepository.inserted.size)
-            assertFalse(createViewModel.isSaving.value)
+            assertFalse(createViewModel.uiState.value.isSaving)
             assertTrue(awaitItem() is TaskFormSaveEvent.Saved)
             cancelAndIgnoreRemainingEvents()
         }
@@ -538,13 +551,13 @@ class FormViewModelTest : MainDispatcherRule() {
 
         editViewModel.saveEvent.test {
             assertEquals(null, awaitItem())
-            editViewModel.saveExistingTask(existingTask.id, editFormData)
-            editViewModel.saveExistingTask(existingTask.id, editFormData)
-            assertTrue(editViewModel.isSaving.value)
+            editViewModel.onIntent(TaskFormIntent.SaveExistingTask(existingTask.id, editFormData))
+            editViewModel.onIntent(TaskFormIntent.SaveExistingTask(existingTask.id, editFormData))
+            assertTrue(editViewModel.uiState.value.isSaving)
             advanceUntilIdle()
 
             assertEquals(1, editTaskRepository.updated.size)
-            assertFalse(editViewModel.isSaving.value)
+            assertFalse(editViewModel.uiState.value.isSaving)
             assertTrue(awaitItem() is TaskFormSaveEvent.Saved)
             cancelAndIgnoreRemainingEvents()
         }
@@ -557,10 +570,10 @@ class FormViewModelTest : MainDispatcherRule() {
         repository.insertPostCommitWarning = warning
         val viewModel = taskFormViewModel(taskRepository = repository)
 
-        viewModel.saveNewTask(TaskFormData(title = "Warning", content = ""))
+        viewModel.onIntent(TaskFormIntent.SaveNewTask(TaskFormData(title = "Warning", content = "")))
         advanceUntilIdle()
 
-        val event = viewModel.saveEvent.value as TaskFormSaveEvent.Saved
+        val event = viewModel.uiState.value.saveEvent as TaskFormSaveEvent.Saved
         assertEquals(warning, event.postCommitWarning?.cause)
     }
 
@@ -569,7 +582,7 @@ class FormViewModelTest : MainDispatcherRule() {
         val viewModel = taskFormViewModel()
         val form = TaskFormData(title = "Durable", content = "")
 
-        viewModel.saveNewTask(form)
+        viewModel.onIntent(TaskFormIntent.SaveNewTask(form))
         advanceUntilIdle()
 
         viewModel.saveEvent.test {
@@ -581,11 +594,11 @@ class FormViewModelTest : MainDispatcherRule() {
             cancelAndIgnoreRemainingEvents()
         }
 
-        val event = viewModel.saveEvent.value
+        val event = viewModel.uiState.value.saveEvent
         assertTrue(event is TaskFormSaveEvent.Saved)
-        assertTrue(viewModel.consumeSaveEvent(event))
-        assertFalse(viewModel.consumeSaveEvent(event))
-        assertEquals(null, viewModel.saveEvent.value)
+        assertTrue(viewModel.onIntent(TaskFormIntent.ConsumeSaveEvent(event)))
+        assertFalse(viewModel.onIntent(TaskFormIntent.ConsumeSaveEvent(event)))
+        assertEquals(null, viewModel.uiState.value.saveEvent)
 
         viewModel.saveEvent.test {
             assertEquals(null, awaitItem())
@@ -599,31 +612,32 @@ class FormViewModelTest : MainDispatcherRule() {
         val first = PickedImage("same.jpg", ByteArray(8), id = "first")
         val second = PickedImage("same.jpg", ByteArray(8), id = "second")
 
-        viewModel.addPendingImage(first)
-        viewModel.addPendingImage(first.copy(fileName = "duplicate.jpg"))
-        assertEquals(listOf(first), viewModel.pendingImages.value)
-        viewModel.addPendingImage(second, limit = 15)
-        assertTrue(viewModel.pendingImageLimitReached.value)
-        assertEquals(listOf(first), viewModel.pendingImages.value)
-        viewModel.dismissPendingImageLimit()
-        viewModel.addPendingImage(second, limit = 16)
-        assertFalse(viewModel.pendingImageLimitReached.value)
-        assertEquals(listOf(first, second), viewModel.pendingImages.value)
-        viewModel.removePendingImage(first)
-        assertEquals(listOf(second), viewModel.pendingImages.value)
-        viewModel.addPendingImage(first, limit = 16)
-        assertEquals(listOf(second, first), viewModel.pendingImages.value)
+        viewModel.onIntent(TaskFormIntent.AddPendingImage(first))
+        viewModel.onIntent(TaskFormIntent.AddPendingImage(first.copy(fileName = "duplicate.jpg")))
+        assertEquals(listOf(first), viewModel.uiState.value.pendingImages)
+        val rejected = viewModel.uiState.value.addImage(second, limit = 15)
+        assertTrue(rejected.pendingImageLimitReached)
+        assertEquals(listOf(first), rejected.pendingImages)
+        val accepted = viewModel.uiState.value.addImage(second, limit = 16)
+        assertEquals(listOf(first, second), accepted.pendingImages)
+        viewModel.onIntent(TaskFormIntent.AddPendingImage(second))
+        assertFalse(viewModel.uiState.value.pendingImageLimitReached)
+        assertEquals(listOf(first, second), viewModel.uiState.value.pendingImages)
+        viewModel.onIntent(TaskFormIntent.RemovePendingImage(first))
+        assertEquals(listOf(second), viewModel.uiState.value.pendingImages)
+        viewModel.onIntent(TaskFormIntent.AddPendingImage(first))
+        assertEquals(listOf(second, first), viewModel.uiState.value.pendingImages)
     }
 
     @Test
     fun taskFormViewModelDiscardsPendingImages() = runTest(dispatcher) {
         val viewModel = taskFormViewModel()
-        viewModel.addPendingImage(PickedImage("first.jpg", ByteArray(8), id = "first"))
-        viewModel.addPendingImage(PickedImage("second.jpg", ByteArray(8), id = "second"))
+        viewModel.onIntent(TaskFormIntent.AddPendingImage(PickedImage("first.jpg", ByteArray(8), id = "first")))
+        viewModel.onIntent(TaskFormIntent.AddPendingImage(PickedImage("second.jpg", ByteArray(8), id = "second")))
 
-        viewModel.discardPendingImages()
+        viewModel.onIntent(TaskFormIntent.DiscardPendingImages)
 
-        assertTrue(viewModel.pendingImages.value.isEmpty())
+        assertTrue(viewModel.uiState.value.pendingImages.isEmpty())
     }
 
     @Test
@@ -631,13 +645,13 @@ class FormViewModelTest : MainDispatcherRule() {
         val task = testTask(id = "task")
         val taskRepository = FakeTaskRepository(listOf(task))
         val viewModel = taskFormViewModel(taskRepository = taskRepository)
-        viewModel.addPendingImage(PickedImage("first.jpg", ByteArray(8), id = "first"))
-        viewModel.addPendingImage(PickedImage("second.jpg", ByteArray(8), id = "second"))
+        viewModel.onIntent(TaskFormIntent.AddPendingImage(PickedImage("first.jpg", ByteArray(8), id = "first")))
+        viewModel.onIntent(TaskFormIntent.AddPendingImage(PickedImage("second.jpg", ByteArray(8), id = "second")))
 
-        viewModel.deleteTask(task.id)
+        viewModel.onIntent(TaskFormIntent.DeleteTask(task.id))
         advanceUntilIdle()
 
-        assertTrue(viewModel.pendingImages.value.isEmpty())
+        assertTrue(viewModel.uiState.value.pendingImages.isEmpty())
         assertTrue(taskRepository.updated.single().isDeleted)
     }
 
@@ -659,26 +673,28 @@ class FormViewModelTest : MainDispatcherRule() {
             status = TaskStatus.DONE,
         )
         val image = PickedImage("pending.jpg", ByteArray(8), id = "pending")
-        viewModel.addPendingImage(image)
-        viewModel.saveExistingTask(task.id, form)
+        viewModel.onIntent(TaskFormIntent.AddPendingImage(image))
+        viewModel.onIntent(TaskFormIntent.SaveExistingTask(task.id, form))
         advanceUntilIdle()
-        val expectedChoice = PendingFormCompletion(task.id, form, deadline)
-        assertEquals(expectedChoice, viewModel.pendingFormCompletion.value)
+        val expectedChoice = assertNotNull(viewModel.uiState.value.pendingFormCompletion)
+        assertEquals(task.id, expectedChoice.taskId)
+        assertEquals(form, expectedChoice.formData)
+        assertEquals(deadline, expectedChoice.expectedOccurrence)
 
         val error = IllegalStateException("delete failed")
         taskRepository.graphDeletionError = error
         viewModel.saveEvent.test {
             assertEquals(null, awaitItem())
-            viewModel.deleteTask(task.id)
+            viewModel.onIntent(TaskFormIntent.DeleteTask(task.id))
             advanceUntilIdle()
 
             val event = awaitItem()
             assertTrue(event is TaskFormSaveEvent.DeleteError)
             assertEquals(error.message, event.error.message)
-            assertFalse(viewModel.isSaving.value)
-            assertEquals(listOf(image), viewModel.pendingImages.value)
-            assertEquals(form, viewModel.retainedFormDraft.value)
-            assertEquals(expectedChoice, viewModel.pendingFormCompletion.value)
+            assertFalse(viewModel.uiState.value.isSaving)
+            assertEquals(listOf(image), viewModel.uiState.value.pendingImages)
+            assertEquals(form, viewModel.uiState.value.retainedFormDraft)
+            assertEquals(expectedChoice, viewModel.uiState.value.pendingFormCompletion)
             cancelAndIgnoreRemainingEvents()
         }
     }
@@ -701,32 +717,42 @@ class FormViewModelTest : MainDispatcherRule() {
             status = TaskStatus.DONE,
         )
 
-        viewModel.saveExistingTask(task.id, form)
+        viewModel.onIntent(TaskFormIntent.SaveExistingTask(task.id, form))
         advanceUntilIdle()
-        assertEquals(PendingFormCompletion(task.id, form, deadline), viewModel.pendingFormCompletion.value)
-        assertEquals(form, viewModel.retainedFormDraft.value)
-        assertEquals(null, viewModel.saveEvent.value)
+        val dismissed = assertNotNull(viewModel.uiState.value.pendingFormCompletion)
+        assertEquals(task.id, dismissed.taskId)
+        assertEquals(form, dismissed.formData)
+        assertEquals(deadline, dismissed.expectedOccurrence)
+        assertEquals(form, viewModel.uiState.value.retainedFormDraft)
+        assertEquals(null, viewModel.uiState.value.saveEvent)
         assertTrue(repository.updated.isEmpty())
 
-        viewModel.dismissPendingFormCompletion()
-        assertEquals(null, viewModel.pendingFormCompletion.value)
-        assertEquals(form, viewModel.retainedFormDraft.value)
+        viewModel.onIntent(TaskFormIntent.DismissCompletion(dismissed))
+        assertEquals(null, viewModel.uiState.value.pendingFormCompletion)
+        assertEquals(form, viewModel.uiState.value.retainedFormDraft)
 
-        viewModel.saveExistingTask(task.id, form)
+        viewModel.onIntent(TaskFormIntent.SaveExistingTask(task.id, form))
         advanceUntilIdle()
+        val current = assertNotNull(viewModel.uiState.value.pendingFormCompletion)
+        viewModel.onIntent(TaskFormIntent.ConfirmCompletion(dismissed, FormCompletionScope.SERIES))
+        viewModel.onIntent(TaskFormIntent.DismissCompletion(dismissed))
+        assertTrue(current === viewModel.uiState.value.pendingFormCompletion)
+        assertFalse(viewModel.uiState.value.isSaving)
         repository.mutationError = IllegalStateException("temporary database failure")
-        viewModel.confirmPendingFormOccurrence()
+        viewModel.onIntent(TaskFormIntent.ConfirmCompletion(assertNotNull(viewModel.uiState.value.pendingFormCompletion), FormCompletionScope.OCCURRENCE))
         advanceUntilIdle()
-        assertEquals(PendingFormCompletion(task.id, form, deadline), viewModel.pendingFormCompletion.value)
-        assertEquals(form, viewModel.retainedFormDraft.value)
+        assertEquals(current, viewModel.uiState.value.pendingFormCompletion)
+        assertEquals(form, viewModel.uiState.value.retainedFormDraft)
         assertTrue(repository.updated.isEmpty())
 
+        val failed = assertIs<TaskFormSaveEvent.Error>(viewModel.uiState.value.saveEvent)
+        assertTrue(viewModel.onIntent(TaskFormIntent.ConsumeSaveEvent(failed)))
         repository.mutationError = null
-        viewModel.confirmPendingFormOccurrence()
-        viewModel.confirmPendingFormOccurrence()
+        viewModel.onIntent(TaskFormIntent.ConfirmCompletion(assertNotNull(viewModel.uiState.value.pendingFormCompletion), FormCompletionScope.OCCURRENCE))
+        viewModel.onIntent(TaskFormIntent.ConfirmCompletion(assertNotNull(viewModel.uiState.value.pendingFormCompletion), FormCompletionScope.OCCURRENCE))
         advanceUntilIdle()
-        assertEquals(null, viewModel.pendingFormCompletion.value)
-        assertEquals(null, viewModel.retainedFormDraft.value)
+        assertEquals(null, viewModel.uiState.value.pendingFormCompletion)
+        assertEquals(null, viewModel.uiState.value.retainedFormDraft)
         assertEquals(1, repository.updated.size)
         assertEquals(deadline + MILLIS_PER_DAY, repository.tasks.single().deadline)
     }
@@ -750,21 +776,100 @@ class FormViewModelTest : MainDispatcherRule() {
             remindersEdited = false,
         )
         val image = PickedImage("retry.jpg", ByteArray(16), id = "retry")
-        viewModel.addPendingImage(image)
+        viewModel.onIntent(TaskFormIntent.AddPendingImage(image))
 
-        viewModel.saveExistingTask(task.id, form)
+        viewModel.onIntent(TaskFormIntent.SaveExistingTask(task.id, form))
         advanceUntilIdle()
-        viewModel.confirmPendingFormOccurrence()
+        viewModel.onIntent(TaskFormIntent.ConfirmCompletion(assertNotNull(viewModel.uiState.value.pendingFormCompletion), FormCompletionScope.OCCURRENCE))
         advanceUntilIdle()
 
-        val committed = assertNotNull((viewModel.saveEvent.value as TaskFormSaveEvent.ImagesFailed).committedTask)
+        val failed = assertIs<TaskFormSaveEvent.ImagesFailed>(viewModel.uiState.value.saveEvent)
+        val committed = failed.committedTask
         assertEquals(repository.tasks.single(), committed)
         assertEquals(task.dateReminders, committed.dateReminders)
         assertEquals(task.notifyBeforeUnit, committed.notifyBeforeUnit)
-        assertEquals(null, viewModel.pendingFormCompletion.value)
-        assertEquals(form, viewModel.retainedFormDraft.value)
-        assertEquals(listOf(image), viewModel.pendingImages.value)
+        assertEquals(null, viewModel.uiState.value.pendingFormCompletion)
+        assertEquals(form, viewModel.uiState.value.retainedFormDraft)
+        assertEquals(listOf(image), viewModel.uiState.value.pendingImages)
         assertEquals(deadline + MILLIS_PER_DAY, repository.tasks.single().deadline)
+        assertTrue(viewModel.onIntent(TaskFormIntent.ConsumeSaveEvent(failed)))
+        val writes = repository.mutateExistingCalls
+        viewModel.onIntent(TaskFormIntent.SaveExistingTask(task.id, form))
+        advanceUntilIdle()
+        assertEquals(writes, repository.mutateExistingCalls)
+        val retried = assertIs<TaskFormSaveEvent.ImagesFailed>(viewModel.uiState.value.saveEvent)
+        assertFalse(viewModel.onIntent(TaskFormIntent.ConsumeSaveEvent(failed)))
+        assertTrue(viewModel.onIntent(TaskFormIntent.ConsumeSaveEvent(retried)))
+        storage.storePickedImageError = null
+        viewModel.onIntent(TaskFormIntent.SaveExistingTask(task.id, form.copy(title = "After completion")))
+        advanceUntilIdle()
+        assertIs<TaskFormSaveEvent.Saved>(viewModel.uiState.value.saveEvent)
+        assertTrue(viewModel.uiState.value.pendingImages.isEmpty())
+        assertEquals("After completion", repository.tasks.single().title)
+        assertEquals(TaskStatus.TODO, repository.tasks.single().status)
+        assertEquals(deadline + MILLIS_PER_DAY, repository.tasks.single().deadline)
+    }
+
+    @Test
+    fun seriesCompletionWithFailedImageStaysCompleteAfterDateEditAndRetry() = runTest(dispatcher) {
+        withRecords { db ->
+            val start = computeLocalMillis(2026, 5, 4, 9)
+            val task = testTask(
+                id = "series-image", deadline = localToUtc(start),
+                recurrenceType = RecurrenceType.DAILY, recurrenceInterval = 1,
+            )
+            db.receiveTask(task.toTaskRecord(), 1)
+            val tasks = db.taskWriter()
+            val opening = assertNotNull(tasks.getTaskById(task.id))
+            val attachments = FakeAttachmentRepository()
+            val files = FakeAttachmentFileStorage().apply {
+                storePickedImageError = IllegalStateException("Image storage unavailable")
+            }
+            val model = taskFormViewModel(
+                taskRepository = tasks, attachmentRepository = attachments, attachmentFileStorage = files,
+            )
+            try {
+                val image = PickedImage("retry.jpg", ByteArray(16), id = "retry")
+                val form = opening.toTaskFormData().copy(status = TaskStatus.DONE, pendingImages = listOf(image))
+                model.onIntent(TaskFormIntent.OpenTask(task.id))
+                model.onIntent(TaskFormIntent.AddPendingImage(image))
+                model.onIntent(TaskFormIntent.SaveExistingTask(task.id, form))
+                val choice = assertNotNull(model.uiState.first { !it.isSaving }.pendingFormCompletion)
+                model.onIntent(TaskFormIntent.ConfirmCompletion(choice, FormCompletionScope.SERIES))
+
+                val failed = model.uiState.first { !it.isSaving }
+                val event = assertIs<TaskFormSaveEvent.ImagesFailed>(failed.saveEvent)
+                assertEquals(TaskStatus.DONE, event.committedTask.status)
+                assertEquals(RecurrenceType.NONE, event.committedTask.recurrenceType)
+                assertEquals(listOf(image), failed.pendingImages)
+                val credit = db.taskCompletionDao().getAllTaskCompletionsOnce().single()
+                assertEquals(task.id, credit.taskId)
+                assertEquals(task.deadline, credit.occurrenceAt)
+                val draft = assertNotNull(failed.retainedFormDraft)
+                assertEquals(RecurrenceType.DAILY, draft.recurrence)
+                val explicit = assertNotNull(failed.imageRetry)
+                    .updateAfterCommit(draft.copy(recurrence = RecurrenceType.WEEKLY))
+                assertEquals(RecurrenceType.WEEKLY, explicit.recurrence)
+                assertEquals(RecurrenceType.NONE, explicit.openingTask?.recurrenceType)
+
+                assertTrue(model.onIntent(TaskFormIntent.ConsumeSaveEvent(event)))
+                files.storePickedImageError = null
+                model.onIntent(TaskFormIntent.SaveExistingTask(task.id, draft.copy(deadline = start + MILLIS_PER_DAY)))
+                val retried = model.uiState.first { !it.isSaving }
+                assertIs<TaskFormSaveEvent.Saved>(retried.saveEvent)
+                val saved = assertNotNull(tasks.getTaskById(task.id))
+                assertEquals(start + MILLIS_PER_DAY, saved.deadline)
+                assertEquals(TaskStatus.DONE, saved.status)
+                assertEquals(RecurrenceType.NONE, saved.recurrenceType)
+                assertEquals(0, saved.recurrenceInterval)
+                assertEquals(null, saved.recurrenceAnchorDay)
+                assertEquals(listOf(credit), db.taskCompletionDao().getAllTaskCompletionsOnce())
+                assertTrue(retried.pendingImages.isEmpty())
+                assertEquals(task.id, attachments.inserted.single().ownerId)
+            } finally {
+                model.viewModelScope.coroutineContext.job.cancelAndJoin()
+            }
+        }
     }
 
     @Test
@@ -774,18 +879,19 @@ class FormViewModelTest : MainDispatcherRule() {
         repository.mutationError = TaskReviewRequiredException(task.id)
         val model = taskFormViewModel(taskRepository = repository)
         val image = PickedImage("new.jpg", ByteArray(8), id = "pending")
-        model.addPendingImage(image)
+        model.onIntent(TaskFormIntent.AddPendingImage(image))
         val draft = task.toTaskFormData().copy(title = "New title", pendingImages = listOf(image))
-        model.saveExistingTask(task.id, draft)
+        model.onIntent(TaskFormIntent.SaveExistingTask(task.id, draft))
         advanceUntilIdle()
 
-        val event = TaskFormSaveEvent.ReviewRequired(task.id)
-        assertEquals(event, model.saveEvent.value)
-        assertTrue(model.consumeSaveEvent(event))
-        assertFalse(model.consumeSaveEvent(event))
-        assertEquals(draft, model.retainedFormDraft.value)
-        assertEquals(listOf(image), model.pendingImages.value)
-        assertFalse(model.isSaving.value)
+        val event = assertIs<TaskFormSaveEvent.ReviewRequired>(model.uiState.value.saveEvent)
+        assertEquals(task.id, event.taskId)
+        assertFalse(model.onIntent(TaskFormIntent.ConsumeSaveEvent(TaskFormSaveEvent.ReviewRequired(task.id))))
+        assertTrue(model.onIntent(TaskFormIntent.ConsumeSaveEvent(event)))
+        assertFalse(model.onIntent(TaskFormIntent.ConsumeSaveEvent(event)))
+        assertEquals(draft, model.uiState.value.retainedFormDraft)
+        assertEquals(listOf(image), model.uiState.value.pendingImages)
+        assertFalse(model.uiState.value.isSaving)
         assertTrue(repository.updated.isEmpty())
     }
 
@@ -794,9 +900,17 @@ class FormViewModelTest : MainDispatcherRule() {
         for (experience in UiExperience.entries) {
             val original = testTask(id = "deleted", title = "Original")
             val draft = original.toTaskFormData().copy(title = "Proposed")
-            val model = taskFormViewModel()
+            val repository = object : TaskRepository by FakeTaskRepository(listOf(original)) {
+                override suspend fun mutateFromEditor(
+                    id: String,
+                    form: TaskFormData?,
+                    completion: ((Task, Task) -> TaskCompletion?)?,
+                    transform: (Task) -> Task?,
+                ): CommittedMutation<TaskMutationResult> = CommittedMutation(TaskMutationResult.DraftRetained)
+            }
+            val model = taskFormViewModel(taskRepository = repository)
             val image = PickedImage("new.jpg", ByteArray(8), id = "new")
-            model.addPendingImage(image)
+            model.onIntent(TaskFormIntent.AddPendingImage(image))
             var submission: TaskFormData? = null
             val save = if (experience == UiExperience.CLASSIC) "Done" else "Save"
             ImageComposeScene(width = 480, height = 900) {
@@ -805,7 +919,7 @@ class FormViewModelTest : MainDispatcherRule() {
                         currentDate = LocalDate(2026, 12, 11),
                         editTask = original.copy(isDeleted = true),
                         retainedFormData = draft,
-                        pendingImages = model.pendingImages.value,
+                        pendingImages = model.uiState.value.pendingImages,
                         onBack = {}, onSave = { submission = it },
                     )
                 }
@@ -821,13 +935,14 @@ class FormViewModelTest : MainDispatcherRule() {
             assertEquals(original, form.openingTask)
             assertEquals("Proposed", form.title)
             assertTrue(form.pendingImages.isEmpty())
-            assertEquals(listOf(image), model.pendingImages.value)
-            model.handleFormWrite(original.id, form, CommittedMutation(TaskWriteResult.DraftRetained))
-            assertTrue(model.pendingImages.value.isEmpty())
-            assertEquals(null, model.retainedFormDraft.value)
-            assertEquals(TaskFormSaveEvent.DraftRetained, model.saveEvent.value)
-            assertTrue(model.consumeSaveEvent(TaskFormSaveEvent.DraftRetained))
-            assertFalse(model.consumeSaveEvent(TaskFormSaveEvent.DraftRetained))
+            assertEquals(listOf(image), model.uiState.value.pendingImages)
+            model.onIntent(TaskFormIntent.SaveExistingTask(original.id, form))
+            advanceUntilIdle()
+            assertTrue(model.uiState.value.pendingImages.isEmpty())
+            assertEquals(null, model.uiState.value.retainedFormDraft)
+            val retained = assertIs<TaskFormSaveEvent.DraftRetained>(model.uiState.value.saveEvent)
+            assertTrue(model.onIntent(TaskFormIntent.ConsumeSaveEvent(retained)))
+            assertFalse(model.onIntent(TaskFormIntent.ConsumeSaveEvent(retained)))
         }
     }
 
@@ -836,17 +951,18 @@ class FormViewModelTest : MainDispatcherRule() {
         val original = testTask(id = "series", deadline = 1_778_918_400_000L, recurrenceType = RecurrenceType.DAILY)
         val model = taskFormViewModel(taskRepository = FakeTaskRepository(listOf(original)))
         val image = PickedImage("pending.jpg", ByteArray(8), id = "pending")
-        model.addPendingImage(image)
+        model.onIntent(TaskFormIntent.AddPendingImage(image))
         val form = original.toTaskFormData().copy(status = TaskStatus.DONE, pendingImages = listOf(image))
-        model.saveExistingTask(original.id, form)
+        model.onIntent(TaskFormIntent.SaveExistingTask(original.id, form))
         advanceUntilIdle()
-        assertNotNull(model.pendingFormCompletion.value)
-        assertEquals(null, model.saveEvent.value)
-        model.handleFormWrite(original.id, form, CommittedMutation(TaskWriteResult.DraftRetained))
-        assertEquals(null, model.pendingFormCompletion.value)
-        assertEquals(null, model.retainedFormDraft.value)
-        assertEquals(listOf(image), model.pendingImages.value)
-        assertEquals(TaskFormSaveEvent.DraftRetained, model.saveEvent.value)
+        assertNotNull(model.uiState.value.pendingFormCompletion)
+        assertEquals(null, model.uiState.value.saveEvent)
+        val retained = TaskFormSaveEvent.DraftRetained()
+        val finished = model.uiState.value.finish(retained)
+        assertEquals(null, finished.pendingFormCompletion)
+        assertEquals(null, finished.retainedFormDraft)
+        assertEquals(listOf(image), finished.pendingImages)
+        assertEquals(retained, finished.saveEvent)
     }
 
     @Test
@@ -860,13 +976,13 @@ class FormViewModelTest : MainDispatcherRule() {
             status = TaskStatus.DONE,
         )
 
-        viewModel.saveExistingTask("missing", form)
+        viewModel.onIntent(TaskFormIntent.SaveExistingTask("missing", form))
         advanceUntilIdle()
 
-        assertEquals(TaskFormSaveEvent.Missing, viewModel.saveEvent.value)
-        assertEquals(form, viewModel.retainedFormDraft.value)
-        assertEquals(null, viewModel.pendingFormCompletion.value)
-        assertFalse(viewModel.isSaving.value)
+        assertIs<TaskFormSaveEvent.Missing>(viewModel.uiState.value.saveEvent)
+        assertEquals(form, viewModel.uiState.value.retainedFormDraft)
+        assertEquals(null, viewModel.uiState.value.pendingFormCompletion)
+        assertFalse(viewModel.uiState.value.isSaving)
     }
 
     @Test
@@ -884,26 +1000,33 @@ class FormViewModelTest : MainDispatcherRule() {
             status = TaskStatus.DONE,
             remindersEdited = false,
         )
-        val expected = PendingFormCompletion(task.id, form, deadline)
 
-        viewModel.saveExistingTask(task.id, form)
+        viewModel.onIntent(TaskFormIntent.SaveExistingTask(task.id, form))
         advanceUntilIdle()
 
-        viewModel.pendingFormCompletion.test {
-            assertEquals(expected, awaitItem())
+        val expected = assertNotNull(viewModel.uiState.value.pendingFormCompletion)
+        assertEquals(task.id, expected.taskId)
+        assertEquals(form, expected.formData)
+        assertEquals(deadline, expected.expectedOccurrence)
+        viewModel.completionDialog.test {
+            val dialog = assertNotNull(awaitItem())
+            assertTrue(dialog.enabled)
+            assertEquals(expected, dialog.choice)
             cancelAndIgnoreRemainingEvents()
         }
-        viewModel.pendingFormCompletion.test {
-            assertEquals(expected, awaitItem())
+        viewModel.completionDialog.test {
+            val dialog = assertNotNull(awaitItem())
+            assertTrue(dialog.enabled)
+            assertEquals(expected, dialog.choice)
             cancelAndIgnoreRemainingEvents()
         }
 
-        viewModel.confirmPendingFormSeries()
-        viewModel.confirmPendingFormSeries()
+        viewModel.onIntent(TaskFormIntent.ConfirmCompletion(expected, FormCompletionScope.SERIES))
+        viewModel.onIntent(TaskFormIntent.ConfirmCompletion(expected, FormCompletionScope.SERIES))
         advanceUntilIdle()
 
-        assertEquals(null, viewModel.pendingFormCompletion.value)
-        val committed = assertNotNull((viewModel.saveEvent.value as TaskFormSaveEvent.Saved).committedTask)
+        assertEquals(null, viewModel.uiState.value.pendingFormCompletion)
+        val committed = assertNotNull((viewModel.uiState.value.saveEvent as TaskFormSaveEvent.Saved).committedTask)
         assertEquals(repository.tasks.single(), committed)
         assertEquals(task.durationReminders, committed.durationReminders)
         assertEquals(task.notifyBeforeValue, committed.notifyBeforeValue)
@@ -926,20 +1049,20 @@ class FormViewModelTest : MainDispatcherRule() {
             status = TaskStatus.DONE,
         )
 
-        viewModel.saveExistingTask(task.id, form)
+        viewModel.onIntent(TaskFormIntent.SaveExistingTask(task.id, form))
         advanceUntilIdle()
         repository.replaceTasks(listOf(task.copy(deadline = deadline + MILLIS_PER_DAY)))
 
-        viewModel.confirmPendingFormOccurrence()
+        viewModel.onIntent(TaskFormIntent.ConfirmCompletion(assertNotNull(viewModel.uiState.value.pendingFormCompletion), FormCompletionScope.OCCURRENCE))
         advanceUntilIdle()
 
-        assertEquals(null, viewModel.pendingFormCompletion.value)
-        assertEquals(form, viewModel.retainedFormDraft.value)
-        val event = viewModel.saveEvent.value
+        assertEquals(null, viewModel.uiState.value.pendingFormCompletion)
+        assertEquals(form, viewModel.uiState.value.retainedFormDraft)
+        val event = viewModel.uiState.value.saveEvent
         assertTrue(event is TaskFormSaveEvent.StaleOccurrence)
         assertEquals(form, event.formData)
-        viewModel.consumeSaveEvent(event)
-        assertEquals(null, viewModel.saveEvent.value)
+        viewModel.onIntent(TaskFormIntent.ConsumeSaveEvent(event))
+        assertEquals(null, viewModel.uiState.value.saveEvent)
     }
 
     @Test
@@ -954,19 +1077,27 @@ class FormViewModelTest : MainDispatcherRule() {
             observeCountdownByIdUseCase = ObserveCountdownByIdUseCase(repository),
             localDaySignal = LocalDaySignal(),
             ioDispatcher = dispatcher,
+            projectionDispatcher = dispatcher,
         )
 
-        viewModel.setCountdownId("countdown")
-        viewModel.destinationState.map { (it as? CountdownDestinationState.Ready)?.countdown }.test {
+        viewModel.onIntent(CountdownFormIntent.Add(testCountdown(id = "new")))
+        advanceUntilIdle()
+        val added = assertIs<CountdownMutationEvent.Saved>(viewModel.mutation.value.event)
+        assertFalse(viewModel.onIntent(CountdownFormIntent.Open(countdown.id)))
+        assertTrue(viewModel.onIntent(CountdownFormIntent.Consume(added)))
+        viewModel.onIntent(CountdownFormIntent.Open("countdown"))
+        viewModel.state.map { (it.destination as? CountdownDestinationState.Ready)?.countdown }.test {
             assertEquals("Launch", awaitMatching { it?.id == "countdown" }?.title)
             cancelAndIgnoreRemainingEvents()
         }
 
-        viewModel.addCountdown(testCountdown(id = "new"))
+        assertFalse(viewModel.onIntent(CountdownFormIntent.Update(countdown.copy(id = "wrong"))))
+        assertTrue(viewModel.onIntent(CountdownFormIntent.Update(countdown.copy(title = "Updated"))))
         advanceUntilIdle()
-        viewModel.updateCountdown(countdown.copy(title = "Updated"))
-        advanceUntilIdle()
-        viewModel.deleteCountdown(countdown)
+        val updated = assertIs<CountdownMutationEvent.Saved>(viewModel.mutation.value.event)
+        assertFalse(viewModel.onIntent(CountdownFormIntent.Consume(added)))
+        assertTrue(viewModel.onIntent(CountdownFormIntent.Consume(updated)))
+        viewModel.onIntent(CountdownFormIntent.Delete(countdown))
         advanceUntilIdle()
 
         assertEquals("new", repository.inserted.single().id)
@@ -999,7 +1130,7 @@ class FormViewModelTest : MainDispatcherRule() {
             BoundaryAccountRepository(session, gate), AccountBoundaryGuard(WidgetFakeAccountStateStore(binding)), gate,
         )
         val model = taskFormViewModel(taskRepository = repository, accountBoundaryExecutor = boundary)
-        model.setTaskId(task.id)
+        model.onIntent(TaskFormIntent.OpenTask(task.id))
         runCurrent()
         assertEquals(0, starts)
         val editor = backgroundScope.launch { model.destinationState.collect() }
@@ -1042,16 +1173,16 @@ class FormViewModelTest : MainDispatcherRule() {
             val executor = AccountBoundaryExecutor(account, AccountBoundaryGuard(store), gate)
             val model = taskFormViewModel(taskRepository = db.taskWriter(gate), accountBoundaryExecutor = executor)
             try {
-                model.setTaskId(task.id)
+                model.onIntent(TaskFormIntent.OpenTask(task.id))
                 val opening = model.destinationState.first { it !is TaskFormDestinationState.Loading }
                 assertTrue(opening is TaskFormDestinationState.Ready)
                 val form = opening.task.toTaskFormData().copy(title = "Local draft", openingTask = opening.task)
                 db.receiveTask(task.copy(isDeleted = true).toTaskRecord(), 2, owner = owner)
                 assertEquals(opening.afterDeletion(), model.destinationState.first { it != opening })
-                model.saveExistingTask(task.id, form)
+                model.onIntent(TaskFormIntent.SaveExistingTask(task.id, form))
                 val saved = model.saveEvent.filterNotNull().first()
-                assertEquals(TaskFormSaveEvent.DraftRetained, saved)
-                assertTrue(model.consumeSaveEvent(saved))
+                assertIs<TaskFormSaveEvent.DraftRetained>(saved)
+                assertTrue(model.onIntent(TaskFormIntent.ConsumeSaveEvent(saved)))
                 val draft = db.syncStateDao().conflicts(owner, task.id).single().review()
                 assertTrue(draft.conflict.deleted)
                 assertEquals("Local draft", draft.conflict.mine.title)
@@ -1061,13 +1192,13 @@ class FormViewModelTest : MainDispatcherRule() {
                 val replacement = binding.copy(serverInstanceId = "instance-b")
                 account.publishState(session.copy(binding = replacement))
                 store.setBinding(replacement)
-                model.addCategory("Stale")
+                model.onIntent(TaskFormIntent.AddCategory("Stale"))
                 runCurrent()
                 assertEquals(CategoryCreationState.FAILED, model.categoryCreationState.value)
-                model.removeTaskImage(testAttachment())
+                model.onIntent(TaskFormIntent.RemoveTaskImage(testAttachment()))
                 runCurrent()
                 assertEquals(TaskMutationFailureReason.BOUNDARY_CHANGED, model.taskMutationFailureEvent.value?.reason)
-                model.saveExistingTask(task.id, form.copy(title = "Stale callback"))
+                model.onIntent(TaskFormIntent.SaveExistingTask(task.id, form.copy(title = "Stale callback")))
                 val rejected = model.saveEvent.filterNotNull().first()
                 assertTrue(rejected is TaskFormSaveEvent.Error && rejected.error is AccountBoundaryRejectedException)
                 assertEquals(draft, db.syncStateDao().conflicts(owner, task.id).single().review())
@@ -1093,12 +1224,12 @@ class FormViewModelTest : MainDispatcherRule() {
         }
         val model = taskFormViewModel(taskRepository = repository)
         backgroundScope.launch { model.destinationState.collect() }
-        model.setTaskId(task.id)
+        model.onIntent(TaskFormIntent.OpenTask(task.id))
         runCurrent()
         reads.emit(Result.failure(IllegalStateException("first read")))
         runCurrent()
         assertEquals(TaskFormDestinationState.ReadError, model.destinationState.value)
-        model.retryLoad()
+        model.onIntent(TaskFormIntent.RetryLoad)
         runCurrent()
         reads.emit(Result.success(task))
         runCurrent()
@@ -1106,14 +1237,14 @@ class FormViewModelTest : MainDispatcherRule() {
         reads.emit(Result.failure(IllegalStateException("refresh")))
         runCurrent()
         assertEquals(ready.copy(readFailed = true), model.destinationState.value)
-        model.retryLoad()
+        model.onIntent(TaskFormIntent.RetryLoad)
         runCurrent()
         assertEquals(ready, model.destinationState.value)
         reads.emit(Result.success(null))
         runCurrent()
         assertEquals(TaskFormDestinationState.Missing, model.destinationState.value)
 
-        model.setTaskId("next")
+        model.onIntent(TaskFormIntent.OpenTask("next"))
         runCurrent()
         assertEquals(0, reads.subscriptionCount.value)
         reads.emit(Result.success(task))
@@ -1122,7 +1253,7 @@ class FormViewModelTest : MainDispatcherRule() {
         runCurrent()
         assertEquals(TaskFormDestinationState.Loading, model.destinationState.value)
         assertEquals(0, nextReads.subscriptionCount.value)
-        model.setTaskId(task.id)
+        model.onIntent(TaskFormIntent.OpenTask(task.id))
         runCurrent()
         reads.emit(Result.success(task))
         runCurrent()
@@ -1153,59 +1284,60 @@ class FormViewModelTest : MainDispatcherRule() {
             observeCountdownByIdUseCase = ObserveCountdownByIdUseCase(repository),
             localDaySignal = LocalDaySignal(),
             ioDispatcher = dispatcher,
+            projectionDispatcher = dispatcher,
         )
-        viewModel.setCountdownId(countdown.id)
-        viewModel.destinationState.test {
+        viewModel.onIntent(CountdownFormIntent.Open(countdown.id))
+        viewModel.state.map { it.destination }.test {
             assertEquals(CountdownDestinationState.Loading, awaitItem())
             runCurrent()
-            assertEquals(CountdownLoadState.LOADING, viewModel.loadState.value)
+            assertEquals(CountdownLoadState.LOADING, viewModel.state.value.loadState)
             reads.emit(Result.success(countdown))
             val ready = awaitMatching { it is CountdownDestinationState.Ready }
             assertEquals(countdown, (ready as CountdownDestinationState.Ready).countdown)
-            assertEquals(CountdownLoadState.READY, viewModel.loadState.value)
+            assertEquals(CountdownLoadState.READY, viewModel.state.value.loadState)
 
             reads.emit(Result.failure(IllegalStateException("read failed")))
             runCurrent()
-            assertEquals(CountdownLoadState.ERROR, viewModel.loadState.value)
-            assertEquals(ready, viewModel.destinationState.value)
-            assertFalse(viewModel.isSaving.value)
-            assertEquals(null, viewModel.mutationEvent.value)
+            assertEquals(CountdownLoadState.ERROR, viewModel.state.value.loadState)
+            assertEquals(ready, viewModel.state.value.destination)
+            assertFalse(viewModel.mutation.value.isSaving)
+            assertEquals(null, viewModel.mutation.value.event)
 
-            viewModel.retryLoad()
+            viewModel.onIntent(CountdownFormIntent.Retry)
             runCurrent()
-            assertEquals(CountdownLoadState.LOADING, viewModel.loadState.value)
-            assertEquals(ready, viewModel.destinationState.value)
+            assertEquals(CountdownLoadState.LOADING, viewModel.state.value.loadState)
+            assertEquals(ready, viewModel.state.value.destination)
             reads.emit(Result.success(countdown.copy(title = "Reloaded")))
             assertEquals("Reloaded", (awaitMatching {
                 it is CountdownDestinationState.Ready && it.countdown.title == "Reloaded"
             } as CountdownDestinationState.Ready).countdown.title)
-            assertEquals(CountdownLoadState.READY, viewModel.loadState.value)
+            assertEquals(CountdownLoadState.READY, viewModel.state.value.loadState)
 
             reads.emit(Result.success(null))
             assertEquals(CountdownDestinationState.Missing, awaitMatching { it == CountdownDestinationState.Missing })
-            assertEquals(CountdownLoadState.READY, viewModel.loadState.value)
+            assertEquals(CountdownLoadState.READY, viewModel.state.value.loadState)
             reads.emit(Result.failure(IllegalStateException("read failed after missing")))
             runCurrent()
-            assertEquals(CountdownDestinationState.Missing, viewModel.destinationState.value)
-            assertEquals(CountdownLoadState.ERROR, viewModel.loadState.value)
+            assertEquals(CountdownDestinationState.Missing, viewModel.state.value.destination)
+            assertEquals(CountdownLoadState.ERROR, viewModel.state.value.loadState)
 
-            viewModel.retryLoad()
+            viewModel.onIntent(CountdownFormIntent.Retry)
             runCurrent()
-            assertEquals(CountdownLoadState.LOADING, viewModel.loadState.value)
+            assertEquals(CountdownLoadState.LOADING, viewModel.state.value.loadState)
             reads.emit(Result.success(countdown))
             assertEquals(countdown, (awaitMatching {
                 it is CountdownDestinationState.Ready
             } as CountdownDestinationState.Ready).countdown)
-            assertEquals(CountdownLoadState.READY, viewModel.loadState.value)
+            assertEquals(CountdownLoadState.READY, viewModel.state.value.loadState)
 
             cancelledIds.clear()
-            viewModel.setCountdownId("next")
+            viewModel.onIntent(CountdownFormIntent.Open("next"))
             assertEquals(CountdownDestinationState.Loading, awaitMatching { it == CountdownDestinationState.Loading })
             assertTrue(countdown.id in cancelledIds)
             runCurrent()
             nextReads.emit(Result.success(null))
             assertEquals(CountdownDestinationState.Missing, awaitMatching { it == CountdownDestinationState.Missing })
-            assertEquals(CountdownLoadState.READY, viewModel.loadState.value)
+            assertEquals(CountdownLoadState.READY, viewModel.state.value.loadState)
             cancelAndIgnoreRemainingEvents()
         }
     }
@@ -1225,22 +1357,23 @@ class FormViewModelTest : MainDispatcherRule() {
             observeCountdownByIdUseCase = ObserveCountdownByIdUseCase(repository),
             localDaySignal = LocalDaySignal(),
             ioDispatcher = dispatcher,
+            projectionDispatcher = dispatcher,
         )
-        viewModel.setCountdownId("unresolved")
-        viewModel.destinationState.test {
+        viewModel.onIntent(CountdownFormIntent.Open("unresolved"))
+        viewModel.state.map { it.destination }.test {
             assertEquals(CountdownDestinationState.Loading, awaitItem())
             runCurrent()
             reads.emit(Result.failure(IllegalStateException("initial read failed")))
             runCurrent()
-            assertEquals(CountdownLoadState.ERROR, viewModel.loadState.value)
-            assertEquals(CountdownDestinationState.Loading, viewModel.destinationState.value)
-            viewModel.retryLoad()
+            assertEquals(CountdownLoadState.ERROR, viewModel.state.value.loadState)
+            assertEquals(CountdownDestinationState.Loading, viewModel.state.value.destination)
+            viewModel.onIntent(CountdownFormIntent.Retry)
             runCurrent()
             reads.emit(Result.failure(CancellationException("read cancelled")))
             runCurrent()
-            assertEquals(CountdownLoadState.LOADING, viewModel.loadState.value)
-            assertEquals(CountdownDestinationState.Loading, viewModel.destinationState.value)
-            assertEquals(null, viewModel.mutationEvent.value)
+            assertEquals(CountdownLoadState.LOADING, viewModel.state.value.loadState)
+            assertEquals(CountdownDestinationState.Loading, viewModel.state.value.destination)
+            assertEquals(null, viewModel.mutation.value.event)
             cancelAndIgnoreRemainingEvents()
         }
     }
@@ -1258,17 +1391,18 @@ class FormViewModelTest : MainDispatcherRule() {
             observeCountdownByIdUseCase = ObserveCountdownByIdUseCase(repository),
             localDaySignal = LocalDaySignal(),
             ioDispatcher = dispatcher,
+            projectionDispatcher = dispatcher,
         )
 
-        viewModel.addCountdown(testCountdown(id = "countdown"))
-        viewModel.addCountdown(testCountdown(id = "duplicate"))
+        viewModel.onIntent(CountdownFormIntent.Add(testCountdown(id = "countdown")))
+        viewModel.onIntent(CountdownFormIntent.Add(testCountdown(id = "duplicate")))
         advanceUntilIdle()
 
         assertEquals(1, repository.inserted.size)
-        val event = viewModel.mutationEvent.value as CountdownMutationEvent.Saved
+        val event = viewModel.mutation.value.event as CountdownMutationEvent.Saved
         assertEquals(warning, event.postCommitWarning?.cause)
-        assertTrue(viewModel.consumeMutationEvent(event))
-        assertFalse(viewModel.consumeMutationEvent(event))
+        assertTrue(viewModel.onIntent(CountdownFormIntent.Consume(event)))
+        assertFalse(viewModel.onIntent(CountdownFormIntent.Consume(event)))
     }
 
     @Test
@@ -1283,29 +1417,31 @@ class FormViewModelTest : MainDispatcherRule() {
             observeCountdownByIdUseCase = ObserveCountdownByIdUseCase(repository),
             localDaySignal = LocalDaySignal(),
             ioDispatcher = dispatcher,
+            projectionDispatcher = dispatcher,
         )
-        viewModel.setCountdownId(countdown.id)
+        viewModel.onIntent(CountdownFormIntent.Open(countdown.id))
+        viewModel.state.first { it.loadState == CountdownLoadState.READY }
         val error = IllegalStateException("update failed")
         repository.updateError = error
 
-        viewModel.updateCountdown(countdown.copy(title = "Changed"))
+        viewModel.onIntent(CountdownFormIntent.Update(countdown.copy(title = "Changed")))
         advanceUntilIdle()
 
-        val failed = viewModel.mutationEvent.value
+        val failed = viewModel.mutation.value.event
         assertTrue(failed is CountdownMutationEvent.Failed)
         assertEquals(error, failed.error)
-        assertFalse(viewModel.isSaving.value)
-        assertTrue(viewModel.consumeMutationEvent(failed))
+        assertFalse(viewModel.mutation.value.isSaving)
+        assertTrue(viewModel.onIntent(CountdownFormIntent.Consume(failed)))
         assertEquals(emptyList(), repository.updated)
 
         repository.updateError = null
-        viewModel.updateCountdown(countdown.copy(title = "Retried"))
+        viewModel.onIntent(CountdownFormIntent.Update(countdown.copy(title = "Retried")))
         advanceUntilIdle()
 
-        val saved = viewModel.mutationEvent.value
+        val saved = viewModel.mutation.value.event
         assertTrue(saved is CountdownMutationEvent.Saved)
         assertEquals("Retried", saved.countdown.title)
-        assertFalse(viewModel.isSaving.value)
+        assertFalse(viewModel.mutation.value.isSaving)
     }
 
     @Test
@@ -1320,24 +1456,27 @@ class FormViewModelTest : MainDispatcherRule() {
             observeCountdownByIdUseCase = ObserveCountdownByIdUseCase(repository),
             localDaySignal = LocalDaySignal(),
             ioDispatcher = dispatcher,
+            projectionDispatcher = dispatcher,
         )
+        viewModel.onIntent(CountdownFormIntent.Open(countdown.id))
+        viewModel.state.first { it.loadState == CountdownLoadState.READY }
         val cancellation = CancellationException("cancelled")
         repository.updateError = cancellation
 
-        viewModel.updateCountdown(countdown.copy(title = "Cancelled"))
+        viewModel.onIntent(CountdownFormIntent.Update(countdown.copy(title = "Cancelled")))
         advanceUntilIdle()
 
-        assertFalse(viewModel.isSaving.value)
-        assertEquals(null, viewModel.mutationEvent.value)
+        assertFalse(viewModel.mutation.value.isSaving)
+        assertEquals(null, viewModel.mutation.value.event)
 
         repository.updateError = null
-        viewModel.updateCountdown(countdown.copy(title = "Retried"))
+        viewModel.onIntent(CountdownFormIntent.Update(countdown.copy(title = "Retried")))
         advanceUntilIdle()
 
-        val saved = viewModel.mutationEvent.value
+        val saved = viewModel.mutation.value.event
         assertTrue(saved is CountdownMutationEvent.Saved)
         assertEquals("Retried", saved.countdown.title)
-        assertFalse(viewModel.isSaving.value)
+        assertFalse(viewModel.mutation.value.isSaving)
     }
 
     @Test
@@ -1354,18 +1493,21 @@ class FormViewModelTest : MainDispatcherRule() {
             observeCountdownByIdUseCase = ObserveCountdownByIdUseCase(repository),
             localDaySignal = LocalDaySignal(),
             ioDispatcher = dispatcher,
+            projectionDispatcher = dispatcher,
         )
 
-        viewModel.deleteCountdown(countdown)
+        viewModel.onIntent(CountdownFormIntent.Open(countdown.id))
+        viewModel.state.first { it.loadState == CountdownLoadState.READY }
+        viewModel.onIntent(CountdownFormIntent.Delete(countdown))
         advanceUntilIdle()
 
-        val event = viewModel.mutationEvent.value
+        val event = viewModel.mutation.value.event
         assertTrue(event is CountdownMutationEvent.Deleted)
         assertEquals(warning, event.postCommitWarning?.cause)
-        assertTrue(viewModel.consumeMutationEvent(event))
-        assertFalse(viewModel.consumeMutationEvent(event))
+        assertTrue(viewModel.onIntent(CountdownFormIntent.Consume(event)))
+        assertFalse(viewModel.onIntent(CountdownFormIntent.Consume(event)))
         assertTrue(repository.deleted.single().isDeleted)
-        assertFalse(viewModel.isSaving.value)
+        assertFalse(viewModel.mutation.value.isSaving)
     }
 
     @Test
@@ -1380,34 +1522,35 @@ class FormViewModelTest : MainDispatcherRule() {
             observeCountdownByIdUseCase = ObserveCountdownByIdUseCase(repository),
             localDaySignal = LocalDaySignal(checkInterval = Duration.INFINITE),
             ioDispatcher = dispatcher,
+            projectionDispatcher = dispatcher,
         )
-        viewModel.setCountdownId(countdown.id)
-        viewModel.destinationState.map { (it as? CountdownDestinationState.Ready)?.countdown }.test {
+        viewModel.onIntent(CountdownFormIntent.Open(countdown.id))
+        viewModel.state.map { (it.destination as? CountdownDestinationState.Ready)?.countdown }.test {
             assertEquals(countdown.id, awaitMatching { it?.id == countdown.id }?.id)
             val error = IllegalStateException("delete failed")
             repository.deleteError = error
 
-            viewModel.deleteCountdown(countdown)
+            viewModel.onIntent(CountdownFormIntent.Delete(countdown))
             advanceUntilIdle()
 
-            val failed = viewModel.mutationEvent.value
+            val failed = viewModel.mutation.value.event
             assertTrue(failed is CountdownMutationEvent.Failed)
             assertEquals(error, failed.error)
-            assertFalse(viewModel.isSaving.value)
-            assertEquals(countdown.id, (viewModel.destinationState.value as? CountdownDestinationState.Ready)?.countdown?.id)
+            assertFalse(viewModel.mutation.value.isSaving)
+            assertEquals(countdown.id, (viewModel.state.value.destination as? CountdownDestinationState.Ready)?.countdown?.id)
             assertTrue(repository.deleted.isEmpty())
-            assertTrue(viewModel.consumeMutationEvent(failed))
+            assertTrue(viewModel.onIntent(CountdownFormIntent.Consume(failed)))
             cancelAndIgnoreRemainingEvents()
 
             repository.deleteError = null
-            viewModel.deleteCountdown(countdown)
+            viewModel.onIntent(CountdownFormIntent.Delete(countdown))
             advanceUntilIdle()
         }
 
-        val deleted = viewModel.mutationEvent.value
+        val deleted = viewModel.mutation.value.event
         assertTrue(deleted is CountdownMutationEvent.Deleted)
         assertTrue(repository.deleted.single().isDeleted)
-        assertFalse(viewModel.isSaving.value)
+        assertFalse(viewModel.mutation.value.isSaving)
     }
 
     private suspend fun <T> app.cash.turbine.ReceiveTurbine<T>.awaitMatching(predicate: (T) -> Boolean): T {

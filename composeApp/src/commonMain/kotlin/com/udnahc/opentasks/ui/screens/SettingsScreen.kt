@@ -69,6 +69,7 @@ import com.udnahc.opentasks.viewmodel.ConflictReviewViewModel
 import com.udnahc.opentasks.data.calendar.CsvReminderOmission
 import com.udnahc.opentasks.viewmodel.ExportNotification
 import com.udnahc.opentasks.viewmodel.ExportResult
+import com.udnahc.opentasks.viewmodel.SettingsIntent
 import com.udnahc.opentasks.viewmodel.SettingsViewModel
 import com.udnahc.opentasks.viewmodel.SettingsLaunchFailureEvent
 import com.udnahc.opentasks.viewmodel.SettingsLaunchTarget
@@ -112,28 +113,25 @@ internal fun SettingsScreen(
     val uiExperience by viewModel.uiExperience.collectAsState()
     val themePreference by viewModel.themePreference.collectAsState()
     val textSizePreference by viewModel.textSizePreference.collectAsState()
-    val notificationGranted by viewModel.notificationGranted.collectAsState()
-    val exactReminderStatus by viewModel.exactReminderStatus.collectAsState()
-    val calendarGranted by viewModel.calendarGranted.collectAsState()
+    val permissions by viewModel.permissions.collectAsState()
     val settingsLaunchFailure by viewModel.settingsLaunchFailure.collectAsState()
     val notificationCapability = viewModel.notificationCapability
 
-    val pendingExports by viewModel.pendingExportNotifications.collectAsState()
-    val exportInProgress by viewModel.exportInProgress.collectAsState()
+    val exportState by viewModel.exportState.collectAsState()
 
     val requestNotification = rememberNotificationPermissionLauncher {
-        viewModel.recheckPermissions()
+        viewModel.onIntent(SettingsIntent.RecheckPermissions)
     }
     val requestCalendar = rememberCalendarPermissionLauncher { granted ->
-        viewModel.onCalendarPermissionResult(granted)
+        viewModel.onIntent(SettingsIntent.CalendarPermissionResult(granted))
     }
     val exportFile = rememberFileExportLauncher(
-        onResult = viewModel::onExportResult,
-        onAbandoned = viewModel::abandonExport,
+        onResult = { viewModel.onIntent(SettingsIntent.ExportFinished(it)) },
+        onAbandoned = { viewModel.onIntent(SettingsIntent.AbandonExport) },
     )
 
     LifecycleResumeEffect(Unit) {
-        viewModel.recheckPermissions()
+        viewModel.onIntent(SettingsIntent.RecheckPermissions)
         onPauseOrDispose { }
     }
 
@@ -145,48 +143,45 @@ internal fun SettingsScreen(
         conflictReview = conflictReview,
         syncStatus = syncStatus,
         uiExperience = uiExperience,
-        onUiExperienceChanged = viewModel::saveUiExperience,
+        onUiExperienceChanged = { viewModel.onIntent(SettingsIntent.SaveUiExperience(it)) },
         themePreference = themePreference,
         textSizePreference = textSizePreference,
-        notificationGranted = notificationGranted,
+        notificationGranted = permissions.notificationGranted,
         notificationCapability = notificationCapability,
-        exactReminderStatus = exactReminderStatus,
-        calendarGranted = calendarGranted,
+        exactReminderStatus = permissions.exactReminderStatus,
+        calendarGranted = permissions.calendarGranted,
         settingsLaunchFailure = settingsLaunchFailure,
-        exportNotification = pendingExports.firstOrNull(),
-        exportInProgress = exportInProgress || exportFile.isBusy,
+        exportNotification = exportState.pendingNotifications.firstOrNull(),
+        exportInProgress = exportState.inProgress || exportFile.isBusy,
         currentAccount = currentAccount,
         isLocalOnly = isLocalOnly,
         accountOperation = accountOperation,
         accountError = accountError,
         onBack = onBack,
-        onSyncNow = { viewModel.triggerSync() },
-        onThemeChanged = { viewModel.saveThemePreference(it) },
-        onTextSizeChanged = { viewModel.saveTextSizePreference(it) },
+        onSyncNow = { viewModel.onIntent(SettingsIntent.TriggerSync) },
+        onThemeChanged = { viewModel.onIntent(SettingsIntent.SaveThemePreference(it)) },
+        onTextSizeChanged = { viewModel.onIntent(SettingsIntent.SaveTextSizePreference(it)) },
         onRequestNotificationPermission = {
             if (notificationCapability == NotificationCapability.SUPPORTED) {
                 requestNotification()
             }
         },
-        onRequestExactReminderSettings = { viewModel.openExactReminderSettings() },
-        onSettingsLaunchFailureConsumed = viewModel::consumeSettingsLaunchFailure,
-        onRetrySettingsLaunch = { target ->
-            when (target) {
-                SettingsLaunchTarget.NOTIFICATION_SETTINGS -> viewModel.openNotificationSettings()
-                SettingsLaunchTarget.EXACT_REMINDER_SETTINGS -> viewModel.openExactReminderSettings()
-            }
+        onRequestExactReminderSettings = {
+            viewModel.onIntent(SettingsIntent.OpenSettings(SettingsLaunchTarget.EXACT_REMINDER_SETTINGS))
         },
+        onSettingsLaunchFailureConsumed = { viewModel.onIntent(SettingsIntent.ConsumeSettingsLaunchFailure(it)) },
+        onRetrySettingsLaunch = { viewModel.onIntent(SettingsIntent.OpenSettings(it)) },
         onRequestCalendarPermission = requestCalendar,
         onImportCalendar = onImportCalendar,
         onImportIcs = onImportIcs,
         onImportCsv = onImportCsv,
         onExportCsv = {
-            viewModel.prepareCsvExport(exportFile)
+            viewModel.onIntent(SettingsIntent.PrepareCsvExport(exportFile))
         },
         onExportIcs = {
-            viewModel.prepareIcsExport(exportFile)
+            viewModel.onIntent(SettingsIntent.PrepareIcsExport(exportFile))
         },
-        onExportNotificationConsumed = viewModel::consumeExportNotification,
+        onExportNotificationConsumed = { viewModel.onIntent(SettingsIntent.ConsumeExportNotification(it)) },
         onClearLocalData = onClearLocalData,
         onSwitchAccount = onSwitchAccount,
         onClearAccountError = onClearAccountError,

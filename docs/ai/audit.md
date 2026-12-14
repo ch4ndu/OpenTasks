@@ -14,6 +14,8 @@ For any UI, Compose, or screen audit, also load `docs/ai/ui.md` and apply its Co
 - Flow transforms use `.flowOn(Dispatchers.Default)` where appropriate.
 - UI state flows use `WhileSubscribed(5000)`.
 
+- Trace each user action through its intent to the owning state transition and rendered outcome. Check for exposed mutable flows, bypass paths and stale result acknowledgements. Verify DI resolution for changed ViewModel constructors.
+
 ## UI Checks
 
 - One composable represents one UI component.

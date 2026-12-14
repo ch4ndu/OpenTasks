@@ -20,6 +20,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.Saver
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -48,7 +49,9 @@ import com.udnahc.opentasks.ui.util.ImportFileType
 import com.udnahc.opentasks.ui.util.PlatformBackHandler
 import com.udnahc.opentasks.ui.util.rememberFileImportLauncher
 import com.udnahc.opentasks.viewmodel.AccountUiError
-import com.udnahc.opentasks.viewmodel.accountUiError
+import com.udnahc.opentasks.viewmodel.AuthIntent
+import com.udnahc.opentasks.viewmodel.BackendSetupState
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -70,54 +73,65 @@ internal fun BackendSetup(
     retryConfig: BackendConfig? = null,
 ) {
     val pin = reauthentication?.binding
-    var choice by rememberSaveable { mutableStateOf(retryConfig?.mode) }
-    val provider = pin?.mode ?: choice
-    var saved by remember { mutableStateOf(retryConfig) }
-    var draft by remember { mutableStateOf(retryConfig) }
-    var selected by remember { mutableStateOf(retryConfig) }
-    var loading by remember { mutableStateOf(retryConfig == null) }
-    var loadError by remember { mutableStateOf<AccountUiError?>(null) }
-
-    LaunchedEffect(loading) {
-        if (!loading) return@LaunchedEffect
+    var setup by rememberSaveable(
+        pin, retryConfig,
+        stateSaver = Saver<BackendSetupState, String>(
+            save = { it.choice?.name },
+            restore = { BackendSetupState(pin, choice = CacheMode.valueOf(it)) },
+        ),
+    ) {
+        mutableStateOf(
+            if (retryConfig == null) BackendSetupState(pin)
+            else BackendSetupState(
+                pin = pin,
+                choice = retryConfig.mode,
+                saved = retryConfig,
+                draft = retryConfig,
+                selected = retryConfig,
+                request = null,
+                configLoaded = true,
+            )
+        )
+    }
+    val provider = setup.provider
+    val request = setup.request
+    LaunchedEffect(request) {
+        if (request == null || setup.request !== request) return@LaunchedEffect
         try {
-            val settings = loadConfig()
-            if (pin != null && settings != null && !settings.matches(pin)) {
-                loadError = AccountUiError.DESTINATION_CHANGED
-            } else {
-                saved = settings
+            when (request) {
+                is AuthIntent.LoadBackendConfig -> {
+                    val loaded = loadConfig()
+                    setup = setup.loaded(request, loaded)
+                }
+                is AuthIntent.TestBackend -> {
+                    val tested = testBackend(request.origin)
+                    setup = setup.tested(request, tested)
+                }
             }
+        } catch (cancelled: CancellationException) {
+            setup = setup.cancelled(request)
+            throw cancelled
         } catch (failure: Exception) {
-            loadError = failure.accountUiError()
-        } finally {
-            loading = false
+            setup = setup.failed(request, failure)
         }
     }
 
     fun cancel() {
         if (isBusy) return
+        setup = setup.copy(request = null)
         onClearError()
         onCancel()
     }
 
     fun back() {
         if (isBusy) return
+        val previous = setup.back() ?: return cancel()
         onClearError()
-        when {
-            selected != null -> selected = null
-            pin == null && choice != null -> choice = null
-            else -> onCancel()
-        }
-    }
-
-    fun review(config: BackendConfig) {
-        if ((pin?.mode ?: choice) != config.mode) return
-        draft = config
-        selected = config
+        setup = previous
     }
 
     val content: @Composable () -> Unit = {
-        val config = selected
+        val config = setup.selected
         if (config != null) {
             AccountCredentials(
                 mode = when {
@@ -145,40 +159,38 @@ internal fun BackendSetup(
                         else -> Res.string.connect_backend
                     }
                     Text(stringResource(title), Modifier.semantics { heading() }, style = MaterialTheme.typography.headlineSmall)
-                    val failure = loadError
                     when {
-                        loading -> SetupProgress()
-                        failure != null -> {
-                            AccountErrorMessage(failure, onClear = null)
-                            Button(onClick = {
-                                loadError = null
-                                loading = true
-                            }) {
+                        request is AuthIntent.LoadBackendConfig -> SetupProgress()
+                        !setup.configLoaded -> {
+                            setup.loadError?.let { AccountErrorMessage(it, onClear = null) }
+                            Button(onClick = { setup = setup.retry() }) {
                                 Text(stringResource(Res.string.retry))
                             }
                         }
                         provider == CacheMode.FIREBASE -> FirebaseSettings(
-                            saved = saved as? BackendConfig.Firebase,
-                            draft = draft as? BackendConfig.Firebase,
+                            saved = setup.saved as? BackendConfig.Firebase,
+                            draft = setup.draft as? BackendConfig.Firebase,
                             pin = pin,
                             busy = isBusy,
-                            onContinue = ::review,
+                            onContinue = { setup = setup.reviewFirebase(it) },
                         )
                         provider == CacheMode.POCKETBASE_V1 -> PocketBaseSettings(
-                            saved = saved as? BackendConfig.PocketBase,
-                            draft = draft as? BackendConfig.PocketBase,
+                            saved = setup.saved as? BackendConfig.PocketBase,
+                            draft = setup.draft as? BackendConfig.PocketBase,
                             pin = pin,
                             busy = isBusy,
-                            testBackend = testBackend,
-                            onTested = ::review,
+                            testing = request is AuthIntent.TestBackend,
+                            failure = setup.testError,
+                            onClearFailure = { setup = setup.clearTest() },
+                            onTest = { setup = setup.test(it) },
                         )
                         else -> {
                             Text(stringResource(Res.string.backend_choice_help))
                             val button = Modifier.fillMaxWidth().heightIn(min = OpenTasksTheme.dimens.minimumInteractiveTargetSize)
-                            OutlinedButton(onClick = { choice = CacheMode.FIREBASE }, enabled = !isBusy, modifier = button) {
+                            OutlinedButton(onClick = { setup = setup.choose(CacheMode.FIREBASE) }, enabled = !isBusy, modifier = button) {
                                 Text(stringResource(Res.string.backend_firebase))
                             }
-                            OutlinedButton(onClick = { choice = CacheMode.POCKETBASE_V1 }, enabled = !isBusy, modifier = button) {
+                            OutlinedButton(onClick = { setup = setup.choose(CacheMode.POCKETBASE_V1) }, enabled = !isBusy, modifier = button) {
                                 Text(stringResource(Res.string.backend_pocketbase))
                             }
                         }
@@ -285,14 +297,13 @@ private fun PocketBaseSettings(
     draft: BackendConfig.PocketBase?,
     pin: CacheBinding?,
     busy: Boolean,
-    testBackend: suspend (String) -> BackendConfig.PocketBase,
-    onTested: (BackendConfig.PocketBase) -> Unit,
+    testing: Boolean,
+    failure: AccountUiError?,
+    onClearFailure: () -> Unit,
+    onTest: (String?) -> Unit,
 ) {
-    val scope = rememberCoroutineScope()
     var origin by remember { mutableStateOf(pin?.canonicalEndpoint ?: draft?.origin ?: saved?.origin.orEmpty()) }
     var allowedHttpOrigin by remember { mutableStateOf<String?>(null) }
-    var testing by remember { mutableStateOf(false) }
-    var failure by remember { mutableStateOf<AccountUiError?>(null) }
     val input = origin
     val canonical = remember(input) { runCatching { canonicalPocketBaseOrigin(input) }.getOrNull() }
     val http = (canonical ?: input.trimStart()).startsWith("http://", ignoreCase = true)
@@ -305,7 +316,7 @@ private fun PocketBaseSettings(
     SettingsField(input, stringResource(Res.string.pocketbase_server), enabled, readOnly = pin != null) {
         origin = it
         allowedHttpOrigin = null
-        failure = null
+        onClearFailure()
     }
     if (http && canonical == null) {
         AccountErrorMessage(AccountUiError.INVALID_ORIGIN, onClear = null)
@@ -317,7 +328,10 @@ private fun PocketBaseSettings(
                 value = checked,
                 enabled = enabled,
                 role = Role.Checkbox,
-                onValueChange = { allowedHttpOrigin = if (it) canonical else null },
+                onValueChange = {
+                    allowedHttpOrigin = if (it) canonical else null
+                    if (!it) onClearFailure()
+                },
             ).minimumInteractiveTargetSize(),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(OpenTasksTheme.dimens.spacerSmall),
@@ -326,36 +340,9 @@ private fun PocketBaseSettings(
             Text(stringResource(Res.string.pocketbase_allow_http))
         }
     }
-    failure?.let { AccountErrorMessage(it) { failure = null } }
+    failure?.let { AccountErrorMessage(it, onClearFailure) }
     Button(
-        onClick = {
-            if (!canTest()) return@Button
-            if (canonical == null) {
-                failure = AccountUiError.INVALID_ORIGIN
-                return@Button
-            }
-            testing = true
-            failure = null
-            scope.launch {
-                try {
-                    val tested = testBackend(canonical)
-                    val known = if (saved?.origin == tested.origin) saved else draft
-                    if (tested.origin != canonical || (pin != null && !tested.matches(pin)) ||
-                        (known != null && known.origin == tested.origin && known.instanceId != tested.instanceId)
-                    ) {
-                        failure = AccountUiError.DESTINATION_CHANGED
-                    } else {
-                        onTested(tested)
-                    }
-                } catch (_: IllegalArgumentException) {
-                    failure = AccountUiError.INVALID_ORIGIN
-                } catch (problem: Exception) {
-                    failure = problem.accountUiError()
-                } finally {
-                    testing = false
-                }
-            }
-        },
+        onClick = { if (canTest()) onTest(canonical) },
         enabled = canTest(),
         modifier = Modifier.fillMaxWidth().heightIn(min = OpenTasksTheme.dimens.minimumInteractiveTargetSize),
     ) {

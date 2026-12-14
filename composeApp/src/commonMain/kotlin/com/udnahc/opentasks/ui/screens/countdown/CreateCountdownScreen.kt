@@ -36,12 +36,10 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.MutableState
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.saveable.Saver
+import androidx.compose.runtime.saveable.listSaver
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -50,9 +48,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.text.font.FontWeight
 import com.udnahc.opentasks.data.extensions.computeLocalMillis
 import com.udnahc.opentasks.data.extensions.dayKey
-import com.udnahc.opentasks.data.extensions.extractDay
-import com.udnahc.opentasks.data.extensions.extractMonth
-import com.udnahc.opentasks.data.extensions.extractYear
+import com.udnahc.opentasks.data.extensions.localMillisToLocalDate
 import com.udnahc.opentasks.data.model.Countdown
 import com.udnahc.opentasks.data.model.CountdownType
 import com.udnahc.opentasks.data.model.CountingMode
@@ -133,19 +129,79 @@ internal fun String.toCountdownReminderSet(): Set<CountdownReminderOption> {
         .toSet()
 }
 
-private fun <T : Enum<T>> enumStateSaver(
-    entries: List<T>,
-    fallback: T,
-): Saver<MutableState<T>, String> = Saver(
-    save = { state -> state.value.name },
-    restore = { name ->
-        mutableStateOf(entries.firstOrNull { it.name == name } ?: fallback)
-    },
-)
+private enum class CountdownPicker { DATE, REMINDER, REPEAT, TYPE, COUNTING_MODE, SMART_LIST }
 
-private val reminderStateSaver: Saver<MutableState<Set<CountdownReminderOption>>, String> = Saver(
-    save = { state -> state.value.toRemindersString() },
-    restore = { serialized -> mutableStateOf(serialized.toCountdownReminderSet()) },
+private sealed interface DraftIntent {
+    data class Name(val value: String) : DraftIntent
+    data class Date(val value: LocalDate) : DraftIntent
+    data class Type(val value: CountdownType) : DraftIntent
+    data class Reminders(val value: Set<CountdownReminderOption>) : DraftIntent
+    data class Repeat(val value: RecurrenceType) : DraftIntent
+    data class Mode(val value: CountingMode) : DraftIntent
+    data class Visibility(val value: SmartListVisibility) : DraftIntent
+    data object Validate : DraftIntent
+}
+
+private data class CountdownDraft(
+    val name: String,
+    val date: LocalDate,
+    val type: CountdownType,
+    val reminders: Set<CountdownReminderOption>,
+    val recurrence: RecurrenceType,
+    val mode: CountingMode,
+    val visibility: SmartListVisibility,
+    val nameError: Boolean = false,
+) {
+    fun reduce(intent: DraftIntent): CountdownDraft = when (intent) {
+        is DraftIntent.Name -> copy(name = intent.value, nameError = false)
+        is DraftIntent.Date -> copy(date = intent.value)
+        is DraftIntent.Type -> {
+            val annual = intent.value == CountdownType.BIRTHDAY || intent.value == CountdownType.ANNIVERSARY
+            copy(
+                type = intent.value,
+                recurrence = if (annual && recurrence == RecurrenceType.NONE) RecurrenceType.YEARLY else recurrence,
+            )
+        }
+        is DraftIntent.Reminders -> copy(reminders = intent.value)
+        is DraftIntent.Repeat -> copy(recurrence = intent.value)
+        is DraftIntent.Mode -> copy(mode = intent.value)
+        is DraftIntent.Visibility -> copy(visibility = intent.value)
+        DraftIntent.Validate -> copy(nameError = name.isBlank())
+    }
+
+    fun toCountdown(existing: Countdown?): Countdown {
+        val target = computeLocalMillis(date.year, date.monthNumber, date.dayOfMonth, 0, 0)
+        return (existing ?: Countdown(title = name, targetDate = target)).copy(
+            title = name,
+            targetDate = target,
+            countdownType = type,
+            countingMode = mode,
+            reminders = reminders.toRemindersString(),
+            recurrenceType = recurrence,
+            smartListVisibility = visibility,
+        )
+    }
+}
+
+private val countdownDraftSaver = listSaver<CountdownDraft, Any>(
+    save = {
+        listOf(
+            it.name, it.date.toString(), it.type.name, it.reminders.toRemindersString(),
+            it.recurrence.name, it.mode.name, it.visibility.name, it.nameError,
+        )
+    },
+    restore = {
+        CountdownDraft(
+            name = it[0] as String,
+            date = LocalDate.parse(it[1] as String),
+            type = CountdownType.valueOf(it[2] as String),
+            reminders = (it[3] as String).toCountdownReminderSet(),
+            recurrence = RecurrenceType.valueOf(it[4] as String),
+            mode = CountingMode.valueOf(it[5] as String),
+            visibility = SmartListVisibility.valueOf(it[6] as String),
+            nameError = it[7] as Boolean,
+        )
+    },
 )
 
 @Composable
@@ -241,102 +297,40 @@ internal fun CreateCountdownContent(
     val dimens = OpenTasksTheme.dimens
     val reimagined = isReimagined
     val accent = if (reimagined) MaterialTheme.colorScheme.primary else PrimaryBlue
-    var showNameError by rememberSaveable { mutableStateOf(false) }
     val stateKey = editCountdown?.id ?: ""
-    val initialRecurrenceValue = editCountdown?.recurrenceType ?: RecurrenceType.NONE
-    val initialTypeValue = editCountdown?.countdownType ?: initialType
-    val initialCountingModeValue = editCountdown?.countingMode ?: CountingMode.COUNTDOWN
-    val initialSmartListValue =
-        editCountdown?.smartListVisibility ?: SmartListVisibility.ON_THE_DAY
+    var draft by rememberSaveable(stateKey, stateSaver = countdownDraftSaver) {
+        mutableStateOf(
+            CountdownDraft(
+                name = editCountdown?.title.orEmpty(),
+                date = editCountdown?.targetDate?.let(::localMillisToLocalDate) ?: currentDate,
+                type = editCountdown?.countdownType ?: initialType,
+                reminders = editCountdown?.reminders?.toCountdownReminderSet().orEmpty(),
+                recurrence = editCountdown?.recurrenceType ?: RecurrenceType.NONE,
+                mode = editCountdown?.countingMode ?: CountingMode.COUNTDOWN,
+                visibility = editCountdown?.smartListVisibility ?: SmartListVisibility.ON_THE_DAY,
+            ),
+        )
+    }
+    var picker by remember(stateKey) { mutableStateOf<CountdownPicker?>(null) }
+    val selectedDay = draft.date.dayOfMonth
+    val selectedMonth = draft.date.monthNumber
+    val selectedYear = draft.date.year
+    val typeColor = countdownTypeColor(draft.type)
+    val saveEnabled = !isSaving && canMutate && readStatus == CountdownLoadState.READY
 
-    var name by rememberSaveable(stateKey) { mutableStateOf(editCountdown?.title ?: "") }
-    var selectedDay by rememberSaveable(stateKey) {
-        mutableIntStateOf(editCountdown?.targetDate?.let { extractDay(it) } ?: currentDate.dayOfMonth)
+    fun onIntent(intent: DraftIntent) {
+        if (!isSaving) draft = draft.reduce(intent)
     }
-    var selectedMonth by rememberSaveable(stateKey) {
-        mutableIntStateOf(editCountdown?.targetDate?.let { extractMonth(it) } ?: currentDate.monthNumber)
-    }
-    var selectedYear by rememberSaveable(stateKey) {
-        mutableIntStateOf(editCountdown?.targetDate?.let { extractYear(it) } ?: currentDate.year)
-    }
-    var selectedReminders by rememberSaveable(stateKey, saver = reminderStateSaver) {
-        mutableStateOf(editCountdown?.reminders?.toCountdownReminderSet() ?: emptySet())
-    }
-    var selectedRecurrence by rememberSaveable(
-        stateKey,
-        saver = enumStateSaver(RecurrenceType.entries, initialRecurrenceValue),
-    ) {
-        mutableStateOf(initialRecurrenceValue)
-    }
-    var selectedType by rememberSaveable(
-        stateKey,
-        saver = enumStateSaver(CountdownType.entries, initialTypeValue),
-    ) {
-        mutableStateOf(initialTypeValue)
-    }
-    var selectedCountingMode by rememberSaveable(
-        stateKey,
-        saver = enumStateSaver(CountingMode.entries, initialCountingModeValue),
-    ) {
-        mutableStateOf(initialCountingModeValue)
-    }
-    var selectedSmartList by rememberSaveable(
-        stateKey,
-        saver = enumStateSaver(SmartListVisibility.entries, initialSmartListValue),
-    ) {
-        mutableStateOf(initialSmartListValue)
-    }
-
-    // Dialog visibility
-    var showDatePicker by remember { mutableStateOf(false) }
-    var showReminderPicker by remember { mutableStateOf(false) }
-    var showRepeatPicker by remember { mutableStateOf(false) }
-    var showTypePicker by remember { mutableStateOf(false) }
-    var showCountingModePicker by remember { mutableStateOf(false) }
-    var showSmartListPicker by remember { mutableStateOf(false) }
-
-    val onTypeSelected: (CountdownType) -> Unit = { type ->
-        selectedType = type
-        if ((type == CountdownType.BIRTHDAY || type == CountdownType.ANNIVERSARY) &&
-            selectedRecurrence == RecurrenceType.NONE
-        ) {
-            selectedRecurrence = RecurrenceType.YEARLY
-        }
-    }
-    val typeColor = countdownTypeColor(selectedType)
 
     fun saveCountdown() {
-        if (isSaving || !canMutate || readStatus != CountdownLoadState.READY) return
-        if (name.isBlank()) { showNameError = true; return }
-        val targetDateMillis =
-            computeLocalMillis(selectedYear, selectedMonth, selectedDay, 0, 0)
-        val countdown = if (editCountdown != null) {
-            editCountdown.copy(
-                title = name,
-                targetDate = targetDateMillis,
-                countdownType = selectedType,
-                countingMode = selectedCountingMode,
-                reminders = selectedReminders.toRemindersString(),
-                recurrenceType = selectedRecurrence,
-                smartListVisibility = selectedSmartList,
-            )
-        } else {
-            Countdown(
-                title = name,
-                targetDate = targetDateMillis,
-                countdownType = selectedType,
-                countingMode = selectedCountingMode,
-                reminders = selectedReminders.toRemindersString(),
-                recurrenceType = selectedRecurrence,
-                smartListVisibility = selectedSmartList,
-            )
-        }
-        onSave(countdown)
+        if (!saveEnabled) return
+        onIntent(DraftIntent.Validate)
+        if (!draft.nameError) onSave(draft.toCountdown(editCountdown))
     }
 
     Column(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background).then(if (reimagined) Modifier.navigationBarsPadding().imePadding() else Modifier)) {
         if (reimagined) ReimaginedScreenHeader(stringResource(if (editCountdown != null) Res.string.edit else Res.string.countdown_new), { if (!isSaving) onBack() }) {
-            TextButton(onClick = ::saveCountdown, enabled = !isSaving && canMutate && readStatus == CountdownLoadState.READY) { Text(stringResource(Res.string.save)) }
+            TextButton(onClick = ::saveCountdown, enabled = saveEnabled) { Text(stringResource(Res.string.save)) }
         }
     Box(
         modifier = Modifier
@@ -366,7 +360,7 @@ internal fun CreateCountdownContent(
 
             if (reimagined) Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = dimens.paddingXLarge), horizontalArrangement = Arrangement.spacedBy(dimens.paddingSmall)) {
                 CountdownType.entries.forEach { type ->
-                    FilterChip(selected = selectedType == type, onClick = { onTypeSelected(type) }, enabled = !isSaving, modifier = Modifier.heightIn(min = dimens.minimumInteractiveTargetSize), label = { Text(stringResource(countdownTypeLabelRes(type))) })
+                    FilterChip(selected = draft.type == type, onClick = { onIntent(DraftIntent.Type(type)) }, enabled = !isSaving, modifier = Modifier.heightIn(min = dimens.minimumInteractiveTargetSize), label = { Text(stringResource(countdownTypeLabelRes(type))) })
                 }
             }
 
@@ -384,7 +378,7 @@ internal fun CreateCountdownContent(
                     contentAlignment = Alignment.Center,
                 ) {
                     Text(
-                        text = countdownTypeInitial(selectedType),
+                        text = countdownTypeInitial(draft.type),
                         style = MaterialTheme.typography.headlineMedium,
                         fontWeight = FontWeight.Bold,
                         color = typeColor,
@@ -403,11 +397,11 @@ internal fun CreateCountdownContent(
                 ),
             ) {
                 OutlinedTextField(
-                    value = name,
-                    onValueChange = { name = it; showNameError = false },
+                    value = draft.name,
+                    onValueChange = { onIntent(DraftIntent.Name(it)) },
                     enabled = !isSaving,
-                    isError = showNameError,
-                    supportingText = if (showNameError) ({ Text(stringResource(Res.string.countdown_name_required)) }) else null,
+                    isError = draft.nameError,
+                    supportingText = if (draft.nameError) ({ Text(stringResource(Res.string.countdown_name_required)) }) else null,
                     label = { Text(stringResource(Res.string.name_label)) },
                     singleLine = true,
                     modifier = Modifier
@@ -438,47 +432,47 @@ internal fun CreateCountdownContent(
                     NoIconLabelValueNavigationRow(
                         label = stringResource(Res.string.date),
                         value = "${monthNameShort(selectedMonth)} $selectedDay, $selectedYear",
-                        onClick = { if (!isSaving) showDatePicker = true },
+                        onClick = { if (!isSaving) picker = CountdownPicker.DATE },
                         enabled = !isSaving,
                     )
 
                     // Reminder row
                     NoIconLabelValueNavigationRow(
                         label = stringResource(Res.string.reminder),
-                        value = selectedReminders.displayText(),
-                        onClick = { if (!isSaving) showReminderPicker = true },
+                        value = draft.reminders.displayText(),
+                        onClick = { if (!isSaving) picker = CountdownPicker.REMINDER },
                         enabled = !isSaving,
                     )
 
                     // Repeat row
                     NoIconLabelValueNavigationRow(
                         label = stringResource(Res.string.repeat),
-                        value = stringResource(recurrenceLabelRes(selectedRecurrence)),
-                        onClick = { if (!isSaving) showRepeatPicker = true },
+                        value = stringResource(recurrenceLabelRes(draft.recurrence)),
+                        onClick = { if (!isSaving) picker = CountdownPicker.REPEAT },
                         enabled = !isSaving,
                     )
 
-                    // Type row (modern type chips use the same selectedType state).
+                    // Type row (modern type chips use the same draft.type state).
                     if (!reimagined) NoIconLabelValueNavigationRow(
                         label = stringResource(Res.string.countdown_type),
-                        value = stringResource(countdownTypeLabelRes(selectedType)),
-                        onClick = { if (!isSaving) showTypePicker = true },
+                        value = stringResource(countdownTypeLabelRes(draft.type)),
+                        onClick = { if (!isSaving) picker = CountdownPicker.TYPE },
                         enabled = !isSaving,
                     )
 
                     // Counting Mode row
                     NoIconLabelValueNavigationRow(
                         label = stringResource(Res.string.countdown_counting_mode),
-                        value = stringResource(countingModeLabelRes(selectedCountingMode)),
-                        onClick = { if (!isSaving) showCountingModePicker = true },
+                        value = stringResource(countingModeLabelRes(draft.mode)),
+                        onClick = { if (!isSaving) picker = CountdownPicker.COUNTING_MODE },
                         enabled = !isSaving,
                     )
 
                     // Smart List row
                     NoIconLabelValueNavigationRow(
                         label = stringResource(Res.string.countdown_smart_list),
-                        value = stringResource(smartListLabelRes(selectedSmartList)),
-                        onClick = { if (!isSaving) showSmartListPicker = true },
+                        value = stringResource(smartListLabelRes(draft.visibility)),
+                        onClick = { if (!isSaving) picker = CountdownPicker.SMART_LIST },
                         enabled = !isSaving,
                     )
                 }
@@ -488,7 +482,7 @@ internal fun CreateCountdownContent(
 
             // Classic save position is retained; modern Save stays above the scrolling form.
             if (!reimagined) Button(
-                enabled = !isSaving && canMutate && readStatus == CountdownLoadState.READY,
+                enabled = saveEnabled,
                 onClick = ::saveCountdown,
                 modifier = Modifier
                     .fillMaxWidth()
@@ -509,18 +503,16 @@ internal fun CreateCountdownContent(
 
     // ---- Dialogs ----
 
-    if (showDatePicker && !isSaving) {
+    if (picker == CountdownPicker.DATE && !isSaving) {
         CalendarDatePickerDialog(
             currentDate = currentDate,
             selectedDay = selectedDay,
             selectedMonth = selectedMonth,
             selectedYear = selectedYear,
             onDaySelected = { day, month, year ->
-                selectedDay = day
-                selectedMonth = month
-                selectedYear = year
+                onIntent(DraftIntent.Date(LocalDate(year, month, day)))
             },
-            onDismiss = { showDatePicker = false },
+            onDismiss = { picker = null },
             initialPage = monthYearToPage(selectedMonth, selectedYear, currentDate),
             pageCount = PAGER_MONTH_RANGE * 2,
             useLargeCells = true,
@@ -528,49 +520,49 @@ internal fun CreateCountdownContent(
         )
     }
 
-    if (showReminderPicker && !isSaving) {
+    if (picker == CountdownPicker.REMINDER && !isSaving) {
         MultiSelectReminderDialog(
-            selected = selectedReminders,
+            selected = draft.reminders,
             options = CountdownReminderOption.entries,
             noneOption = CountdownReminderOption.NONE,
             optionLabel = { option -> stringResource(option.labelRes) },
             onConfirm = {
-                selectedReminders = it
-                showReminderPicker = false
+                onIntent(DraftIntent.Reminders(it))
+                picker = null
             },
-            onDismiss = { showReminderPicker = false },
+            onDismiss = { picker = null },
         )
     }
 
-    if (showRepeatPicker && !isSaving) {
+    if (picker == CountdownPicker.REPEAT && !isSaving) {
         CountdownRepeatPickerDialog(
-            selected = selectedRecurrence,
-            onSelected = { selectedRecurrence = it },
-            onDismiss = { showRepeatPicker = false },
+            selected = draft.recurrence,
+            onSelected = { onIntent(DraftIntent.Repeat(it)) },
+            onDismiss = { picker = null },
         )
     }
 
-    if (showTypePicker && !isSaving) {
+    if (picker == CountdownPicker.TYPE && !isSaving) {
         CountdownTypePickerDialog(
-            selected = selectedType,
-            onSelected = onTypeSelected,
-            onDismiss = { showTypePicker = false },
+            selected = draft.type,
+            onSelected = { onIntent(DraftIntent.Type(it)) },
+            onDismiss = { picker = null },
         )
     }
 
-    if (showCountingModePicker && !isSaving) {
+    if (picker == CountdownPicker.COUNTING_MODE && !isSaving) {
         CountingModePickerDialog(
-            selected = selectedCountingMode,
-            onSelected = { selectedCountingMode = it },
-            onDismiss = { showCountingModePicker = false },
+            selected = draft.mode,
+            onSelected = { onIntent(DraftIntent.Mode(it)) },
+            onDismiss = { picker = null },
         )
     }
 
-    if (showSmartListPicker && !isSaving) {
+    if (picker == CountdownPicker.SMART_LIST && !isSaving) {
         SmartListPickerDialog(
-            selected = selectedSmartList,
-            onSelected = { selectedSmartList = it },
-            onDismiss = { showSmartListPicker = false },
+            selected = draft.visibility,
+            onSelected = { onIntent(DraftIntent.Visibility(it)) },
+            onDismiss = { picker = null },
         )
     }
 }

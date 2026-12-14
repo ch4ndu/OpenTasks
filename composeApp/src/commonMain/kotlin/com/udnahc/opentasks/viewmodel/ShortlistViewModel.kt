@@ -27,15 +27,25 @@ import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.emitAll
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOn
+import kotlinx.coroutines.flow.getAndUpdate
 import kotlinx.coroutines.flow.runningFold
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
+
+sealed interface ShortlistIntent {
+    data object Retry : ShortlistIntent
+    data class ToggleComplete(val task: Task) : ShortlistIntent
+    data class SetShortlisted(val taskId: String, val shortlisted: Boolean) : ShortlistIntent
+    data class ResolveSeries(val response: TaskSeriesResponse) : ShortlistIntent
+    data class ConsumeFailure(val event: TaskMutationFailureEvent) : ShortlistIntent
+}
 
 data class ShortlistRow(
     val task: Task,
@@ -95,7 +105,7 @@ class ShortlistViewModel(
     val taskPendingSeriesChoice = completionHandler.taskPendingSeriesChoice
 
     private val _pendingTaskIds = MutableStateFlow<Set<String>>(emptySet())
-    val pendingTaskIds: StateFlow<Set<String>> = _pendingTaskIds
+    val pendingTaskIds = _pendingTaskIds.asStateFlow()
 
     private data class CachedDueText(val deadline: Long?, val text: String)
 
@@ -128,8 +138,22 @@ class ShortlistViewModel(
     }.flowOn(Dispatchers.Default)
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000, 0), Read(EditorLoadState.LOADING))
 
-    fun retryLoad() {
-        generation.update { it + 1 }
+    fun onIntent(intent: ShortlistIntent): Boolean {
+        when (intent) {
+            ShortlistIntent.Retry -> generation.update { it + 1 }
+            is ShortlistIntent.ConsumeFailure -> return taskMutationFailureEvents.consume(intent.event)
+            is ShortlistIntent.ToggleComplete -> {
+                if (sources.value.state != EditorLoadState.READY) return false
+                val task = intent.task
+                completionHandler.toggleComplete(task.id, task.status, task.recurrenceType, task.deadline)
+            }
+            is ShortlistIntent.ResolveSeries -> {
+                if (sources.value.state != EditorLoadState.READY) return false
+                completionHandler.resolve(intent.response)
+            }
+            is ShortlistIntent.SetShortlisted -> setShortlisted(intent.taskId, intent.shortlisted)
+        }
+        return true
     }
 
     private suspend fun updateCache(source: RowSources) {
@@ -195,27 +219,9 @@ class ShortlistViewModel(
         taskDueTextProvider.matrixDueText(task).also { dueTexts[task.id] = CachedDueText(task.deadline, it) }
     }
 
-    fun toggleComplete(task: Task) {
+    private fun setShortlisted(taskId: String, shortlisted: Boolean) {
         if (sources.value.state != EditorLoadState.READY) return
-        completionHandler.toggleComplete(task.id, task.status, task.recurrenceType, task.deadline)
-    }
-
-    fun completeOccurrence() {
-        if (sources.value.state == EditorLoadState.READY) completionHandler.completeOccurrence()
-    }
-
-    fun completeSeries() {
-        if (sources.value.state == EditorLoadState.READY) completionHandler.completeSeries()
-    }
-
-    fun dismissSeriesChoice() = completionHandler.dismissSeriesChoice()
-
-    fun consumeTaskMutationFailureEvent(event: TaskMutationFailureEvent): Boolean =
-        taskMutationFailureEvents.consume(event)
-
-    fun setShortlisted(taskId: String, shortlisted: Boolean) {
-        if (sources.value.state != EditorLoadState.READY || taskId in _pendingTaskIds.value) return
-        _pendingTaskIds.update { it + taskId }
+        if (taskId in _pendingTaskIds.getAndUpdate { it + taskId }) return
         val release = { _pendingTaskIds.update { it - taskId } }
         mutationLauncher.launch(
             onBoundaryRejected = {
