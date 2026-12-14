@@ -97,3 +97,10 @@ Load this for Compose UI, screens, bottom sheets, previews, theme work, or recom
 
 - Both Notes experiences use the same full-content search/filter projections. HTML decoding, excerpts, tag names, note relationships, sorting, and civil-day filters belong outside composition. The card preview must never be the search corpus.
 - Note organization belongs to the request-owned saveable draft and its successful-save baseline. Save, Save and open linked tasks, and Save as new carry the same organization. Following a note link uses the dirty/busy guard. Relationship data is collected only while its dialog is visible; focus mode and covered libraries do not observe hidden panels.
+
+## Editor and library recovery
+
+- Preserve checklist identity, completion and the rich draft through unchanged mode switches. Escape plain shared text and checklist lines once. Existing rich descriptions remain HTML.
+- Keep the picker busy through result delivery. Guard Save and Delete, and let Back explicitly discard outstanding work. Limit pending images to 64 MiB per draft. Failed create-to-edit transfers belong to the opening account epoch and task and are consumed once.
+- Observe category search only in the open picker. Keep a failed New List submission editable until successful creation or dismissal.
+- Notes, Overview, Shortlist and editor supporting reads distinguish initial loading, local failure and confirmed empty results. Keep drafts during local retry and disable stale row actions. Project note task counts and unfinished membership before combining with library data.

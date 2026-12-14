@@ -7,6 +7,72 @@ import kotlin.test.assertTrue
 
 class SubtaskItemTest {
     @Test
+    fun deletingEitherDuplicatePreservesTheOtherIdentityAndCheck() {
+        val first = SubtaskItem("A", "Repeat", true)
+        val middle = SubtaskItem("B", "Keep", false)
+        val last = SubtaskItem("C", "Repeat", false)
+        val rows = listOf(first, middle, last)
+
+        assertEquals(listOf(middle, last), rows.reconcileChecklist("Keep\nRepeat"))
+        assertEquals(listOf(first, middle), rows.reconcileChecklist("Repeat\nKeep"))
+
+        for (blank in listOf("", " \t ")) {
+            for (index in 0..rows.size) {
+                val draft = rows.toMutableList().apply { add(index, SubtaskItem("D", blank)) }
+                assertEquals(rows.checklistText(), draft.checklistText())
+                assertEquals(listOf(middle, last), draft.reconcileChecklist("Keep\nRepeat"))
+                assertEquals(listOf(first, middle), draft.reconcileChecklist("Repeat\nKeep"))
+            }
+        }
+    }
+
+    @Test
+    fun editingTheFirstDuplicateAndAppendingKeepsTheUncheckedThirdRow() {
+        val rows = listOf(
+            SubtaskItem("A", "Repeat", true),
+            SubtaskItem("B", "Keep", false),
+            SubtaskItem("C", "Repeat", false),
+        )
+
+        val changed = rows.reconcileChecklist("Edited\nKeep\nRepeat\nNew")
+
+        assertEquals("C", changed[2].id)
+        assertFalse(changed[2].isChecked)
+    }
+
+    @Test
+    fun prependingRowsAndEditingTheEndPreservesDuplicateOrderAndChecks() {
+        val rows = listOf(
+            SubtaskItem("A", "Repeat", true),
+            SubtaskItem("B", "Keep", false),
+            SubtaskItem("C", "Repeat", false),
+            SubtaskItem("D", "End", false),
+        )
+
+        val changed = rows.reconcileChecklist("First\nSecond\nRepeat\nKeep\nRepeat\nEdited")
+        val surviving = changed.subList(2, 5)
+
+        assertEquals(listOf("A", "B", "C"), surviving.map { it.id })
+        assertEquals(listOf(true, false, false), surviving.map { it.isChecked })
+    }
+
+    @Test
+    fun switchingModesPreservesDuplicateRowsAndDropsOnlyRemovedOrReplacedLines() {
+        val first = SubtaskItem("first", "Repeat", true)
+        val second = SubtaskItem("second", "Repeat")
+        val keep = SubtaskItem("keep", "Keep", true)
+        val original = listOf(first, SubtaskItem("remove", "Old", true), second, keep)
+        assertEquals(original, original.reconcileChecklist(original.checklistText()))
+
+        val changed = original.reconcileChecklist("Keep\nRepeat\nNew\nRepeat")
+        assertEquals(listOf(keep, first, second), changed.filter { it.text != "New" })
+        assertEquals(second, listOf(first, second).reconcileChecklist("Edited\nRepeat").last())
+        assertFalse(changed[2].isChecked)
+        assertTrue(changed[2].id !in original.map { it.id })
+        assertEquals("", changed.reconcileChecklist("").toSubtasksJson())
+    }
+
+    @Test
     fun codecUsesStableSchemaOrderAndDefaults() {
         val item = SubtaskItem(id = "subtask-id", text = "Keep")
 

@@ -9,6 +9,7 @@ import com.udnahc.opentasks.data.extensions.utcToLocal
 import com.udnahc.opentasks.data.model.Category
 import com.udnahc.opentasks.data.auth.AccountMutationGate
 import com.udnahc.opentasks.data.sync.SyncTrigger
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.IO
@@ -17,6 +18,9 @@ import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.withContext
+import org.lighthousegames.logging.logging
+
+private val log = logging("CategoryRepository")
 
 class CategoryRepositoryImpl(
     private val categoryDao: CategoryDao,
@@ -44,7 +48,13 @@ class CategoryRepositoryImpl(
                 categoryDao.insert(category.withDefaultTimestamps().withUtcTimestamps().copy(isSynced = false))
             }
         }
-        syncTrigger.triggerSync()
+        try {
+            syncTrigger.triggerSync()
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            log.w { "Category saved but sync could not be triggered" }
+        }
         result
     }
 

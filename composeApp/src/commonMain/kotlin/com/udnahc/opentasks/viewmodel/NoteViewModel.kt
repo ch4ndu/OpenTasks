@@ -8,6 +8,9 @@ import com.udnahc.opentasks.data.auth.AccountBoundaryExecutor
 import com.udnahc.opentasks.data.auth.AccountBoundaryRejectedException
 import com.udnahc.opentasks.data.auth.withForegroundActionBoundary
 import com.udnahc.opentasks.data.model.NoteOrganization
+import com.udnahc.opentasks.data.model.RecurrenceType
+import com.udnahc.opentasks.data.model.TaskStatus
+import com.udnahc.opentasks.data.model.Tag
 import com.udnahc.opentasks.domain.usecase.tag.ObserveAllTagsUseCase
 import com.udnahc.opentasks.domain.action.note.GetOrCreateNoteTagAction
 import kotlinx.coroutines.withContext
@@ -27,6 +30,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.IO
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -38,6 +42,8 @@ import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.onCompletion
+import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.flow.onStart
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.update
@@ -46,6 +52,25 @@ import kotlinx.coroutines.launch
 import org.lighthousegames.logging.logging
 
 private val log = logging("NoteViewModel")
+
+internal enum class NoteLoadState { LOADING, READY, ERROR }
+
+internal data class NoteRead<T>(
+    val value: T? = null,
+    val state: NoteLoadState = NoteLoadState.LOADING,
+)
+
+internal data class LinkedNoteTasks(val noteId: String?, val tasks: List<Task>) {
+    val preview = tasks.take(2)
+}
+
+// A hidden panel must not replay actionable rows before a fresh observation starts.
+private val whileVisible = SharingStarted.WhileSubscribed(replayExpirationMillis = 0)
+
+internal fun noteLibraryLinks(tasks: Flow<NoteRead<List<Task>>>): Flow<NoteRead<NoteTaskLinks>> =
+    tasks.map { read -> NoteRead(read.value?.let(::noteTaskLinks), read.state) }
+        .distinctUntilChanged()
+        .flowOn(Dispatchers.Default)
 
 data class NoteListItem(
     val note: Note,
@@ -147,14 +172,37 @@ class NoteViewModel(
     )
     val taskPendingSeriesChoice = completionHandler.taskPendingSeriesChoice
 
-    fun toggleLinkedTaskComplete(task: Task) = completionHandler.toggleComplete(
-        task.id,
-        task.status,
-        task.recurrenceType,
-        task.deadline,
-    )
-    fun completeLinkedTaskOccurrence() = completionHandler.completeOccurrence()
-    fun completeLinkedTaskSeries() = completionHandler.completeSeries()
+    fun toggleLinkedTaskComplete(task: Task) {
+        val linked = linkedTaskRead.value
+        if (task.sourceNoteId == null || task.sourceNoteId != _selectedNoteId.value ||
+            linked.state != NoteLoadState.READY || linked.value?.noteId != task.sourceNoteId ||
+            taskRead.value.state != NoteLoadState.READY
+        ) return
+        completionHandler.toggleComplete(task.id, task.status, task.recurrenceType, task.deadline)
+    }
+
+    private fun validateLinkedChoice(linked: NoteRead<LinkedNoteTasks>): Boolean {
+        val choice = taskPendingSeriesChoice.value ?: return false
+        val noteId = _selectedNoteId.value
+        // The footer projection can lag behind a failed read or a changed occurrence.
+        val latest = taskRead.value
+        val valid = noteId != null && linked.state == NoteLoadState.READY && linked.value?.noteId == noteId &&
+            latest.state == NoteLoadState.READY && latest.value.orEmpty().any { task ->
+                task.id == choice.taskId && task.sourceNoteId == noteId && !task.isDeleted &&
+                    task.status != TaskStatus.DONE && task.recurrenceType != RecurrenceType.NONE &&
+                    task.deadline == choice.expectedOccurrence
+            }
+        if (!valid) dismissLinkedTaskSeriesChoice()
+        return valid
+    }
+
+    fun completeLinkedTaskOccurrence() {
+        if (validateLinkedChoice(linkedTaskRead.value)) completionHandler.completeOccurrence()
+    }
+
+    fun completeLinkedTaskSeries() {
+        if (validateLinkedChoice(linkedTaskRead.value)) completionHandler.completeSeries()
+    }
     fun dismissLinkedTaskSeriesChoice() = completionHandler.dismissSeriesChoice()
 
     fun consumeTaskMutationFailureEvent(event: TaskMutationFailureEvent): Boolean =
@@ -166,22 +214,53 @@ class NoteViewModel(
 
     val searchQuery = MutableStateFlow("")
 
-    val noteListItems: StateFlow<List<NoteListItem>> = flow {
+    private val noteRetry = MutableStateFlow(0L)
+    private val taskRetry = MutableStateFlow(0L)
+    private val tagRetry = MutableStateFlow(0L)
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    private fun <T> observeRows(
+        retry: StateFlow<Long>,
+        observe: () -> Flow<List<T>>,
+    ): StateFlow<NoteRead<List<T>>> = flow {
+        var retained: List<T>? = null
+        emitAll(retry.flatMapLatest {
+            flow { emitAll(observe()) }
+                .map { rows ->
+                    retained = rows
+                    NoteRead(rows, NoteLoadState.READY)
+                }
+                .onStart { emit(NoteRead(retained)) }
+                .catch { error ->
+                    if (error is CancellationException) throw error
+                    emit(NoteRead(retained, NoteLoadState.ERROR))
+                }
+        })
+    }.flowOn(Dispatchers.Default)
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000, replayExpirationMillis = 0), NoteRead())
+
+    private val noteRead = observeRows(noteRetry) {
         val projections = NoteListProjectionCache(dateTimeFormatter)
-        emitAll(combine(
+        combine(
             observeAllNotes(),
             localDaySignal.formattingContexts { dateTimeFormatter.formattingContextKey },
-        ) { notes, context -> projections.project(notes, context) })
+        ) { notes, context -> projections.project(notes, context) }
     }
-        .flowOn(Dispatchers.Default)
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+    private val taskRead = observeRows(taskRetry) { observeAllTasks?.invoke() ?: flowOf(emptyList()) }
+    internal val tagRead = observeRows<Tag>(tagRetry) { observeAllTags?.invoke() ?: flowOf(emptyList()) }
 
-    private val allTasks: StateFlow<List<Task>> = (observeAllTasks?.invoke() ?: flowOf(emptyList()))
-        .flowOn(Dispatchers.Default)
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+    internal fun retryLibrary() {
+        if (noteRead.value.state == NoteLoadState.ERROR) retryRelations()
+        if (taskRead.value.state == NoteLoadState.ERROR) retryLinkedTasks()
+        if (tagRead.value.state == NoteLoadState.ERROR) retryTags()
+    }
 
-    val tags = (observeAllTags?.invoke() ?: flowOf(emptyList()))
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+    internal fun retryRelations() = noteRetry.update { it + 1 }
+    internal fun retryLinkedTasks() = taskRetry.update { it + 1 }
+    internal fun retryTags() = tagRetry.update { it + 1 }
+
+    val noteListItems = noteRead.map { it.value.orEmpty() }.stateIn(viewModelScope, whileVisible, emptyList())
+    val tags = tagRead.map { it.value.orEmpty() }.stateIn(viewModelScope, whileVisible, emptyList())
     val libraryFilter = MutableStateFlow(NoteLibraryFilter())
     @OptIn(ExperimentalCoroutinesApi::class)
     val selectedTagName = libraryFilter.map { it.tagId }
@@ -191,20 +270,34 @@ class NoteViewModel(
             else tags.map { list -> list.firstOrNull { it.id == tagId }?.name }
         }
         .flowOn(Dispatchers.Default)
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), null)
+        .stateIn(viewModelScope, whileVisible, null)
     private val editorContext = MutableStateFlow(NoteEditorContext())
 
-    private val librarySource = combine(noteListItems, allTasks, tags) { items, tasks, tags ->
-        noteLibrarySource(items, tasks, tags)
-    }.flowOn(Dispatchers.Default).stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), NoteLibrarySource())
+    private val librarySource = combine(noteRead, noteLibraryLinks(taskRead), tagRead) { notes, links, tags ->
+        val states = listOf(notes.state, links.state, tags.state)
+        val state = when {
+            NoteLoadState.ERROR in states -> NoteLoadState.ERROR
+            NoteLoadState.LOADING in states -> NoteLoadState.LOADING
+            else -> NoteLoadState.READY
+        }
+        val source = if (notes.value != null && links.value != null && tags.value != null) {
+            noteLibrarySource(notes.value, links.value, tags.value)
+        } else null
+        NoteRead(source, state)
+    }
 
-    val libraryItems = combine(librarySource, searchQuery, libraryFilter, localDaySignal.dates) { source, query, filter, today ->
-        filterNoteLibrary(source, query, filter, today)
-    }.flowOn(Dispatchers.Default).stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+    internal val libraryRead = combine(librarySource, searchQuery, libraryFilter, localDaySignal.dates) { source, query, filter, today ->
+        NoteRead(source.value?.let { filterNoteLibrary(it, query, filter, today) }, source.state)
+    }.flowOn(Dispatchers.Default).stateIn(viewModelScope, whileVisible, NoteRead())
 
-    val editorRelations = combine(noteListItems, editorContext) { notes, context ->
-        projectNoteRelations(notes, context)
-    }.flowOn(Dispatchers.Default).stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), NoteRelations())
+    val libraryItems = libraryRead.map { it.value.orEmpty() }.stateIn(viewModelScope, whileVisible, emptyList())
+
+    internal val relationRead = combine(noteRead, editorContext) { notes, context ->
+        NoteRead(notes.value?.let { projectNoteRelations(it, context) }, notes.state)
+    }.flowOn(Dispatchers.Default).stateIn(viewModelScope, whileVisible, NoteRead())
+
+    val editorRelations = relationRead.map { it.value ?: NoteRelations() }
+        .stateIn(viewModelScope, whileVisible, NoteRelations())
 
     fun setEditorContext(noteId: String?, organization: NoteOrganization) {
         editorContext.value = NoteEditorContext(noteId, organization)
@@ -253,14 +346,23 @@ class NoteViewModel(
         readGeneration.update { it + 1 }
     }
 
-    val linkedTasks = combine(_selectedNoteId, allTasks) { id, tasks ->
-        if (id == null) emptyList() else tasks.filter { it.sourceNoteId == id }
-    }.flowOn(Dispatchers.Default).stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+    @OptIn(ExperimentalCoroutinesApi::class)
+    internal val linkedTaskRead = _selectedNoteId.flatMapLatest { id ->
+        if (id == null) flowOf(NoteRead(LinkedNoteTasks(null, emptyList()), NoteLoadState.READY))
+        else taskRead.map { read ->
+            val linked = read.value?.filter { !it.isDeleted && it.sourceNoteId == id }
+            NoteRead(linked?.let { LinkedNoteTasks(id, it) }, read.state)
+        }
+    }.flowOn(Dispatchers.Default)
+        .onEach { validateLinkedChoice(it) }
+        .onCompletion { dismissLinkedTaskSeriesChoice() }
+        .stateIn(viewModelScope, whileVisible, NoteRead())
 
-    val linkedTaskPreview = linkedTasks.map { it.take(2) }
-        .flowOn(Dispatchers.Default).stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+    val linkedTasks = linkedTaskRead.map { it.value?.tasks.orEmpty() }.stateIn(viewModelScope, whileVisible, emptyList())
+    val linkedTaskPreview = linkedTaskRead.map { it.value?.preview.orEmpty() }.stateIn(viewModelScope, whileVisible, emptyList())
 
     fun selectNote(noteId: String?) {
+        if (noteId != _selectedNoteId.value) dismissLinkedTaskSeriesChoice()
         _selectedNoteId.value = noteId
     }
 

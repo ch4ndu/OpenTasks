@@ -24,9 +24,11 @@ import androidx.compose.material3.SheetState
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.remember
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -35,6 +37,13 @@ import androidx.compose.ui.text.font.FontWeight
 import com.udnahc.opentasks.data.model.Category
 import com.udnahc.opentasks.ui.theme.OpenTasksTheme
 import com.udnahc.opentasks.ui.theme.PrimaryBlue
+import com.udnahc.opentasks.viewmodel.CategoryCreationState
+import com.udnahc.opentasks.viewmodel.EditorLoadState
+import com.udnahc.opentasks.viewmodel.TaskFormViewModel
+import opentasks.composeapp.generated.resources.category_create_failed
+import opentasks.composeapp.generated.resources.loading
+import opentasks.composeapp.generated.resources.retry
+import opentasks.composeapp.generated.resources.saved_items_load_failed
 import opentasks.composeapp.generated.resources.Res
 import opentasks.composeapp.generated.resources.add_list
 import opentasks.composeapp.generated.resources.cancel
@@ -64,8 +73,9 @@ fun CategoryPickerBottomSheet(
     onDismiss: () -> Unit,
     searchQuery: String = "",
     onSearchQueryChange: (String) -> Unit = {},
+    formModel: TaskFormViewModel? = null,
 ) {
-    var showAddDialog by remember { mutableStateOf(false) }
+    var showAddDialog by rememberSaveable { mutableStateOf(false) }
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
@@ -74,12 +84,14 @@ fun CategoryPickerBottomSheet(
         dragHandle = null,
     ) {
         CategoryPickerContent(
-            categories = categories,
+            categories = formModel?.filteredCategories?.collectAsState()?.value ?: categories,
             selectedCategoryId = selectedCategoryId,
-            searchQuery = searchQuery,
+            searchQuery = formModel?.categorySearchQuery?.collectAsState()?.value ?: searchQuery,
             onSearchQueryChange = onSearchQueryChange,
             onCategorySelected = onCategorySelected,
             onAddCategoryClick = { showAddDialog = true },
+            loadState = formModel?.categoryLoadState?.collectAsState()?.value ?: EditorLoadState.READY,
+            onRetry = { formModel?.retryCategories() },
             onDismiss = onDismiss,
         )
     }
@@ -89,8 +101,10 @@ fun CategoryPickerBottomSheet(
             onDismiss = { showAddDialog = false },
             onConfirm = { name ->
                 onAddCategory(name)
-                showAddDialog = false
+                if (formModel == null) showAddDialog = false
             },
+            creationState = formModel?.categoryCreationState?.collectAsState()?.value ?: CategoryCreationState.IDLE,
+            onAcknowledge = { formModel?.acknowledgeCategoryCreation() },
         )
     }
 }
@@ -104,6 +118,8 @@ internal fun CategoryPickerContent(
     onCategorySelected: (Category) -> Unit,
     onAddCategoryClick: () -> Unit,
     onDismiss: () -> Unit,
+    loadState: EditorLoadState = EditorLoadState.READY,
+    onRetry: () -> Unit = {},
 ) {
     val dimens = OpenTasksTheme.dimens
     Column(
@@ -159,6 +175,11 @@ internal fun CategoryPickerContent(
         )
 
         Spacer(Modifier.height(dimens.spacerSmall))
+
+        if (loadState != EditorLoadState.READY) {
+            EditorReadStatus(loadState, onRetry)
+            return@Column
+        }
 
         // List items
         LazyColumn(
@@ -267,14 +288,39 @@ private fun SelectableIconRow(
 }
 
 @Composable
+internal fun EditorReadStatus(state: EditorLoadState, onRetry: () -> Unit) {
+    when (state) {
+        EditorLoadState.LOADING -> Text(stringResource(Res.string.loading))
+        EditorLoadState.ERROR -> Row(verticalAlignment = Alignment.CenterVertically) {
+            Text(stringResource(Res.string.saved_items_load_failed), modifier = Modifier.weight(1f))
+            TextButton(onClick = onRetry) { Text(stringResource(Res.string.retry)) }
+        }
+        EditorLoadState.READY -> Unit
+    }
+}
+
+@Composable
 internal fun AddCategoryDialog(
     onDismiss: () -> Unit,
     onConfirm: (String) -> Unit,
+    creationState: CategoryCreationState = CategoryCreationState.IDLE,
+    onAcknowledge: () -> Unit = {},
 ) {
-    var name by remember { mutableStateOf("") }
+    var name by rememberSaveable { mutableStateOf("") }
+    val busy = creationState == CategoryCreationState.SAVING
+    val failed = creationState == CategoryCreationState.FAILED
+    val dismiss = {
+        if (!busy) {
+            onAcknowledge()
+            onDismiss()
+        }
+    }
+    LaunchedEffect(creationState) {
+        if (creationState == CategoryCreationState.CREATED) dismiss()
+    }
 
     AlertDialog(
-        onDismissRequest = onDismiss,
+        onDismissRequest = dismiss,
         title = {
             Text(
                 text = stringResource(Res.string.add_list),
@@ -284,6 +330,11 @@ internal fun AddCategoryDialog(
         text = {
             OutlinedTextField(
                 value = name,
+                enabled = !busy,
+                isError = failed,
+                supportingText = if (failed) {
+                    { Text(stringResource(Res.string.category_create_failed)) }
+                } else null,
                 onValueChange = { name = it },
                 placeholder = {
                     Text(stringResource(Res.string.list_name))
@@ -294,16 +345,17 @@ internal fun AddCategoryDialog(
         },
         confirmButton = {
             TextButton(
-                onClick = { if (name.isNotBlank()) onConfirm(name.trim()) },
+                enabled = !busy && name.isNotBlank(),
+                onClick = { onConfirm(name.trim()) },
             ) {
                 Text(
-                    text = stringResource(Res.string.ok),
+                    text = stringResource(if (busy) Res.string.loading else Res.string.ok),
                     color = PrimaryBlue,
                 )
             }
         },
         dismissButton = {
-            TextButton(onClick = onDismiss) {
+            TextButton(onClick = dismiss, enabled = !busy) {
                 Text(
                     text = stringResource(Res.string.cancel),
                     color = MaterialTheme.colorScheme.onSurfaceVariant,

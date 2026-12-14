@@ -48,6 +48,7 @@ import com.udnahc.opentasks.data.model.Task
 import com.udnahc.opentasks.ui.theme.OpenTasksTheme
 import com.udnahc.opentasks.ui.theme.PrimaryBlue
 import com.udnahc.opentasks.ui.theme.priorityColor
+import com.udnahc.opentasks.viewmodel.EditorLoadState
 import com.udnahc.opentasks.viewmodel.ShortlistRow
 import com.udnahc.opentasks.viewmodel.ShortlistUiState
 import com.udnahc.opentasks.viewmodel.ShortlistViewModel
@@ -87,7 +88,8 @@ fun ShortlistScreen(
     val pendingTaskIds by viewModel.pendingTaskIds.collectAsState()
     val taskPendingSeriesChoice by viewModel.taskPendingSeriesChoice.collectAsState()
     var showChooser by rememberSaveable { mutableStateOf(false) }
-    ModalBusyEffect(taskPendingSeriesChoice != null || showChooser, onModalBusyChanged)
+    val showSeriesChoice = taskPendingSeriesChoice != null && state.loadState == EditorLoadState.READY
+    ModalBusyEffect(showSeriesChoice || showChooser, onModalBusyChanged)
 
     ShortlistContent(
         state = state,
@@ -99,6 +101,7 @@ fun ShortlistScreen(
         onTaskClick = onTaskClick,
         onToggleComplete = { viewModel.toggleComplete(it) },
         onRemove = { viewModel.setShortlisted(it.id, false) },
+        onRetry = viewModel::retryLoad,
         isRefreshing = isRefreshing,
         syncEnabled = syncEnabled,
         onRefresh = onRefresh,
@@ -113,7 +116,7 @@ fun ShortlistScreen(
         )
     }
 
-    if (taskPendingSeriesChoice != null) {
+    if (showSeriesChoice) {
         CompleteSeriesDialog(
             onCompleteOccurrence = { viewModel.completeOccurrence() },
             onCompleteSeries = { viewModel.completeSeries() },
@@ -142,18 +145,25 @@ internal fun ShortlistContent(
     isRefreshing: Boolean = false,
     syncEnabled: Boolean = true,
     onRefresh: () -> Unit = {},
+    onRetry: () -> Unit = {},
 ) {
     val dimens = OpenTasksTheme.dimens
+    val ready = state.loadState == EditorLoadState.READY
     val navBarHeight = with(LocalDensity.current) {
         WindowInsets.navigationBars.getBottom(this).toDp()
     }
     Column(modifier = Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background)) {
         ShortlistHeader(
-            remaining = state.toTackle.size,
+            remaining = state.toTackle.size.takeIf { ready || it > 0 },
             onAllViewsClick = onAllViewsClick,
-        onBulkTasks = onBulkTasks,
+            onBulkTasks = onBulkTasks,
             onChooseTasksClick = onChooseTasksClick,
         )
+        if (!ready) {
+            Box(Modifier.fillMaxWidth().padding(horizontal = dimens.paddingXLarge)) {
+                EditorReadStatus(state.loadState, onRetry)
+            }
+        }
         SyncPullToRefresh(
             isRefreshing = isRefreshing,
             enabled = syncEnabled,
@@ -168,7 +178,7 @@ internal fun ShortlistContent(
                     bottom = navBarHeight + dimens.fabAreaBottom + dimens.fabBottomPadding,
                 ),
             ) {
-                if (state.toTackle.isEmpty()) {
+                if (ready && state.toTackle.isEmpty()) {
                     item(key = "empty") {
                         Text(
                             text = stringResource(Res.string.shortlist_empty),
@@ -177,7 +187,7 @@ internal fun ShortlistContent(
                             modifier = Modifier.padding(dimens.paddingXLarge),
                         )
                     }
-                } else {
+                } else if (state.toTackle.isNotEmpty()) {
                     item(key = "to_tackle_header") {
                         Text(
                             text = stringResource(Res.string.shortlist_to_tackle, state.toTackle.size),
@@ -192,6 +202,7 @@ internal fun ShortlistContent(
                     items(state.toTackle, key = { it.task.id }) { row ->
                         ShortlistTaskRow(
                             row = row,
+                            enabled = ready,
                             isPending = row.task.id in pendingTaskIds,
                             onClick = { onTaskClick(row.task) },
                             onToggleComplete = { onToggleComplete(row.task) },
@@ -203,7 +214,7 @@ internal fun ShortlistContent(
                         )
                     }
                 }
-                if (state.dueOutsideCount > 0) {
+                if (ready && state.dueOutsideCount > 0) {
                     item(key = "due_outside") {
                         DueOutsideCard(
                             count = state.dueOutsideCount,
@@ -218,7 +229,7 @@ internal fun ShortlistContent(
 
 @Composable
 private fun ShortlistHeader(
-    remaining: Int,
+    remaining: Int?,
     onAllViewsClick: () -> Unit,
     onBulkTasks: (() -> Unit)? = null,
     onChooseTasksClick: () -> Unit,
@@ -228,7 +239,7 @@ private fun ShortlistHeader(
         Column {
             ReimaginedScreenHeader(stringResource(Res.string.shortlist), onAllViewsClick)
             Column(Modifier.padding(horizontal = dimens.paddingXLarge)) {
-                ReimaginedSectionLabel(stringResource(Res.string.shortlist_remaining, remaining))
+                if (remaining != null) ReimaginedSectionLabel(stringResource(Res.string.shortlist_remaining, remaining))
                 Text(stringResource(Res.string.shortlist_subtitle), style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 androidx.compose.foundation.layout.FlowRow(horizontalArrangement = androidx.compose.foundation.layout.Arrangement.spacedBy(dimens.paddingMedium)) {
                     OutlinedButton(onClick = onChooseTasksClick) { Text(stringResource(Res.string.shortlist_choose_tasks)) }
@@ -259,7 +270,7 @@ private fun ShortlistHeader(
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
-                Text(
+                if (remaining != null) Text(
                     text = stringResource(Res.string.shortlist_remaining, remaining),
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -283,21 +294,21 @@ private fun ShortlistHeader(
 @Composable
 private fun ShortlistTaskRow(
     row: ShortlistRow,
+    enabled: Boolean,
     isPending: Boolean,
     onClick: () -> Unit,
     onToggleComplete: () -> Unit,
     onRemove: () -> Unit,
 ) {
     val dimens = OpenTasksTheme.dimens
-    var showMenu by remember { mutableStateOf(false) }
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .clickable(onClick = onClick)
+            .clickable(enabled = enabled, onClick = onClick)
             .padding(start = dimens.paddingSmall, top = dimens.paddingSmall, bottom = dimens.paddingSmall),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        TaskCheckboxButton(
+        if (enabled) TaskCheckboxButton(
             isChecked = false,
             tint = priorityColor(row.task.priority),
             onClick = onToggleComplete,
@@ -307,7 +318,8 @@ private fun ShortlistTaskRow(
             TaskTitleText(title = row.task.title, isCompleted = false)
             ShortlistMetaText(row)
         }
-        Box {
+        if (enabled) Box {
+            var showMenu by remember { mutableStateOf(false) }
             val moreDescription = stringResource(Res.string.shortlist_more_options_description, row.task.title)
             IconButton(
                 onClick = { showMenu = true },

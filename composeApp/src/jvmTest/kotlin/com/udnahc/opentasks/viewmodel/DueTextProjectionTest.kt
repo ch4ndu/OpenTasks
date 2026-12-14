@@ -224,16 +224,18 @@ class DueTextProjectionTest : MainDispatcherRule() {
         )
         viewModel.uiState.test {
             val selected = this
-            awaitMatching { it.toTackle.singleOrNull()?.metaText == "first:100" }
+            val ready = awaitMatching { it.loadState == EditorLoadState.READY }
+            assertEquals("first:100", ready.toTackle.single().metaText)
             assertEquals(1, formatter.matrixCalls.get())
             viewModel.chooserState(showAllTasks = false).test {
-                val groups = awaitMatching { it.suggestions.isNotEmpty() }
+                val groups = awaitMatching { it.loadState == EditorLoadState.READY }
                 assertEquals(listOf(candidate), groups.suggestions.single().rows.map { it.task })
                 assertEquals(emptyList(), groups.allTasks)
                 cancelAndIgnoreRemainingEvents()
             }
             viewModel.chooserState(showAllTasks = true).test {
-                val all = awaitMatching { it.allTasks.singleOrNull()?.metaText == "first:100" }
+                val all = awaitMatching { it.loadState == EditorLoadState.READY }
+                assertEquals("first:100", all.allTasks.single().metaText)
                 assertEquals(emptyList(), all.suggestions)
                 assertEquals(1, tasks.allTasksSubscriptionCount)
                 assertEquals(2, formatter.matrixCalls.get())

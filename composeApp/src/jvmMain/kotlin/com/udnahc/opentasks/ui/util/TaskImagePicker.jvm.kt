@@ -8,6 +8,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
@@ -26,12 +27,13 @@ import java.io.File
 import java.io.FilenameFilter
 import java.io.InputStream
 import javax.swing.SwingUtilities
-import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
-import kotlinx.coroutines.launch
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
+import kotlin.coroutines.resume
+import kotlin.coroutines.resumeWithException
 
 @Composable
 actual fun rememberTaskImagePickerActions(
@@ -42,60 +44,54 @@ actual fun rememberTaskImagePickerActions(
     val currentOnImagePicked = rememberUpdatedState(onImagePicked)
     val currentOnError = rememberUpdatedState(onError)
     val dialogTitle = stringResource(Res.string.dialog_select_image)
-    return remember(dialogTitle) {
+    val read = remember(scope) { TaskImageRead(scope) }
+    DisposableEffect(read) { onDispose { read.cancel() } }
+    return remember(read, dialogTitle) {
         TaskImagePickerActions(
             pickFromGallery = {
-                SwingUtilities.invokeLater {
-                    var dialog: FileDialog? = null
-                    try {
-                        val activeDialog = FileDialog(
-                            null as java.awt.Frame?,
-                            dialogTitle,
-                            FileDialog.LOAD,
-                        )
-                        dialog = activeDialog
-                        activeDialog.filenameFilter = FilenameFilter { _, name ->
-                            name.endsWith(".jpg", true) ||
-                                    name.endsWith(".jpeg", true) ||
-                                    name.endsWith(".png", true) ||
-                                    name.endsWith(".webp", true)
+                read.start(
+                    onPicked = { currentOnImagePicked.value(it) },
+                    onError = { currentOnError.value("image_pick_failed") },
+                ) {
+                    val file = selectImageFile(dialogTitle) ?: return@start null
+                    val bytes = withContext(Dispatchers.IO) {
+                        if (file.length() > AttachmentFilePolicy.MAX_SOURCE_BYTES) {
+                            throw AttachmentFileTooLargeException(AttachmentFilePolicy.MAX_SOURCE_BYTES)
                         }
-                        activeDialog.isVisible = true
-                        val fileName = activeDialog.file
-                        val directory = activeDialog.directory
-                        if (fileName != null && directory != null) {
-                            val file = File(directory, fileName)
-                            scope.launch {
-                                try {
-                                    val bytes = withContext(Dispatchers.IO) {
-                                        if (file.length() > AttachmentFilePolicy.MAX_SOURCE_BYTES) {
-                                            throw AttachmentFileTooLargeException(
-                                                AttachmentFilePolicy.MAX_SOURCE_BYTES,
-                                            )
-                                        }
-                                        file.inputStream().use { input -> input.readBoundedImageBytes() }
-                                    }
-                                    currentCoroutineContext().ensureActive()
-                                    currentOnImagePicked.value(PickedImage(file.name, bytes))
-                                } catch (e: CancellationException) {
-                                    throw e
-                                } catch (_: Exception) {
-                                    currentCoroutineContext().ensureActive()
-                                    currentOnError.value("image_pick_failed")
-                                }
-                            }
-                        }
-                    } catch (error: CancellationException) {
-                        throw error
-                    } catch (_: Exception) {
-                        currentOnError.value("image_pick_failed")
-                    } finally {
-                        dialog?.dispose()
+                        file.inputStream().use { it.readBoundedImageBytes() }
                     }
+                    PickedImage(file.name, bytes)
                 }
             },
             captureFromCamera = { currentOnError.value("camera_unavailable") },
+            busy = { read.isBusy },
+            cancel = read::cancel,
         )
+    }
+}
+
+private suspend fun selectImageFile(title: String): File? = suspendCancellableCoroutine { continuation ->
+    SwingUtilities.invokeLater {
+        if (!continuation.isActive) return@invokeLater
+        try {
+            val dialog = FileDialog(null as java.awt.Frame?, title, FileDialog.LOAD)
+            try {
+                continuation.invokeOnCancellation { SwingUtilities.invokeLater { dialog.isVisible = false } }
+                dialog.filenameFilter = FilenameFilter { _, name ->
+                    name.endsWith(".jpg", true) || name.endsWith(".jpeg", true) ||
+                        name.endsWith(".png", true) || name.endsWith(".webp", true)
+                }
+                dialog.isVisible = true
+                val name = dialog.file
+                val directory = dialog.directory
+                val file = if (name != null && directory != null) File(directory, name) else null
+                if (continuation.isActive) continuation.resume(file)
+            } finally {
+                dialog.dispose()
+            }
+        } catch (error: Exception) {
+            if (continuation.isActive) continuation.resumeWithException(error)
+        }
     }
 }
 

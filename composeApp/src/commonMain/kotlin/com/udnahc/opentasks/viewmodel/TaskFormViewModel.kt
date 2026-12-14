@@ -5,7 +5,9 @@ import androidx.lifecycle.viewModelScope
 import com.udnahc.opentasks.data.auth.AccountBoundaryExecutor
 import com.udnahc.opentasks.data.auth.AccountBoundaryRejectedException
 import com.udnahc.opentasks.data.auth.isRemote
+import com.udnahc.opentasks.data.attachment.AttachmentFilePolicy
 import com.udnahc.opentasks.data.attachment.PickedImage
+import com.udnahc.opentasks.data.model.Attachment
 import com.udnahc.opentasks.data.model.NotifyBeforeUnit
 import com.udnahc.opentasks.data.model.Task
 import com.udnahc.opentasks.data.model.TaskEditorSnapshot
@@ -37,9 +39,10 @@ import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flowOf
-import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.emitAll
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.map
@@ -48,7 +51,6 @@ import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.ensureActive
-import kotlinx.coroutines.launch
 import org.lighthousegames.logging.logging
 
 private val log = logging("TaskFormViewModel")
@@ -173,7 +175,6 @@ class TaskFormViewModel(
         var retained: TaskFormDestinationState.Ready? = null
         readGeneration.flatMapLatest {
             flow { emitAll(observeTaskByIdUseCase.forEditor(id)) }
-                .flowOn(ioDispatcher)
                 .map<TaskEditorSnapshot?, TaskFormDestinationState> { snapshot ->
                     if (!isOpeningBoundaryCurrent()) return@map TaskFormDestinationState.Missing
                     val ready = snapshot?.let {
@@ -203,27 +204,39 @@ class TaskFormViewModel(
         readGeneration.update { it + 1 }
     }
 
-    @OptIn(ExperimentalCoroutinesApi::class)
-    val editTaskImages = _taskId
-        .flatMapLatest { id ->
-            if (id != null) observeTaskImagesUseCase(id) else flowOf(emptyList())
-        }
-        .flowOn(Dispatchers.Default)
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+    private val imageGeneration = MutableStateFlow(0L)
+    private val imageLoad = MutableStateFlow(EditorLoadState.LOADING)
+    val imageLoadState: StateFlow<EditorLoadState> = imageLoad
+    private val pendingLimit = MutableStateFlow(false)
+    val pendingImageLimitReached: StateFlow<Boolean> = pendingLimit
 
+    val editTaskImages: StateFlow<List<Attachment>> =
+        combine(_taskId.filterNotNull(), imageGeneration) { id, _ -> id }
+            .editorRows(viewModelScope, imageLoad) { id -> observeTaskImagesUseCase(id) }
+
+    fun retryImages() {
+        imageGeneration.update { it + 1 }
+    }
+
+    fun dismissPendingImageLimit() {
+        pendingLimit.value = false
+    }
+
+    val categoryLoadState = categoryPicker.loadState
+    val categoryCreationState = categoryPicker.creationState
+    fun retryCategories() = categoryPicker.retryLoad()
+    fun acknowledgeCategoryCreation() = categoryPicker.acknowledgeCreation()
     val categories = categoryPicker.categories
     val categorySearchQuery = categoryPicker.categorySearchQuery
     val filteredCategories = categoryPicker.filteredCategories
 
     fun setTaskId(taskId: String) {
         if (_taskId.value == taskId) return
+        imageLoad.value = EditorLoadState.LOADING
         _taskId.value = taskId
-        viewModelScope.launch {
-            val images = pendingTaskImageHandoff.take(taskId)
-            if (_taskId.value == taskId) {
-                _pendingImages.value = images
-            }
-        }
+        _pendingImages.value = if (isOpeningBoundaryCurrent()) {
+            pendingTaskImageHandoff.take(taskId, openingBoundary)
+        } else emptyList()
     }
 
     /** Claims and clears the current event so only one collector performs its effect. */
@@ -234,16 +247,31 @@ class TaskFormViewModel(
         categoryPicker.setCategorySearchQuery(query)
     }
 
-    fun addPendingImage(image: PickedImage) {
-        _pendingImages.update { images -> images + image }
+    fun addPendingImage(image: PickedImage) = addPendingImage(image, AttachmentFilePolicy.MAX_PENDING_BYTES)
+
+    internal fun addPendingImage(image: PickedImage, limit: Long) {
+        if (!isOpeningBoundaryCurrent()) return
+        while (true) {
+            val images = _pendingImages.value
+            if (images.any { it.id == image.id }) return
+            if (!AttachmentFilePolicy.fitsPendingBudget(images, image, limit)) {
+                pendingLimit.value = true
+                return
+            }
+            if (_pendingImages.compareAndSet(images, images + image)) return
+        }
     }
 
     fun removePendingImage(image: PickedImage) {
         _pendingImages.update { images -> images.filterNot { it.id == image.id } }
+        _retainedFormDraft.update { draft ->
+            draft?.copy(pendingImages = draft.pendingImages.filterNot { it.id == image.id })
+        }
     }
 
     fun discardPendingImages() {
         _pendingImages.value = emptyList()
+        _retainedFormDraft.update { it?.copy(pendingImages = emptyList()) }
     }
 
     fun saveNewTask(formData: TaskFormData, sourceNoteId: String? = null) {
@@ -281,7 +309,7 @@ class TaskFormViewModel(
                 if (imageResult.failedImages.isEmpty()) {
                     publishSaveEvent(TaskFormSaveEvent.Saved(formData, committed.postCommitWarning, task))
                 } else {
-                    pendingTaskImageHandoff.put(task.id, imageResult.failedImages)
+                    pendingTaskImageHandoff.put(task.id, imageResult.failedImages, openingBoundary)
                     publishSaveEvent(
                         TaskFormSaveEvent.TaskCreatedWithImageError(
                             taskId = task.id,
@@ -444,12 +472,15 @@ class TaskFormViewModel(
         }
     }
 
-    fun removeTaskImage(attachment: com.udnahc.opentasks.data.model.Attachment) {
-        launchEditorMutation { removeTaskImageAction(attachment) }
+    fun removeTaskImage(attachment: Attachment) {
+        launchEditorMutation(
+            onBoundaryRejected = { taskMutationFailureEvents.publish(TaskMutationFailureReason.BOUNDARY_CHANGED) },
+            onFailure = { taskMutationFailureEvents.publish(TaskMutationFailureReason.OPERATION_FAILED) },
+        ) { removeTaskImageAction(attachment) }
     }
 
     fun addCategory(name: String) {
-        if (isOpeningBoundaryCurrent()) categoryPicker.addCategory(name)
+        categoryPicker.addCategory(name)
     }
 
     private fun TaskFormData.notifyBeforeUnit(): NotifyBeforeUnit =
@@ -465,6 +496,7 @@ class TaskFormViewModel(
             currentCoroutineContext().ensureActive()
             try {
                 addTaskImageAction(taskId, image)
+                removePendingImage(image)
             } catch (error: CancellationException) {
                 throw error
             } catch (error: Exception) {
@@ -472,7 +504,6 @@ class TaskFormViewModel(
                 failed += image
             }
         }
-        _pendingImages.value = failed
         return ImageSaveResult(
             failedImages = failed,
             error = firstError ?: IllegalStateException("No image save failure"),

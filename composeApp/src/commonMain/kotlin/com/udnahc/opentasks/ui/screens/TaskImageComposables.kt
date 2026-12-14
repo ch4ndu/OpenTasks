@@ -71,20 +71,25 @@ internal fun TaskImageEditorStrip(
     onAddFromCamera: () -> Unit,
     onRemoveExisting: (Attachment) -> Unit,
     onRemovePending: (PickedImage) -> Unit,
+    enabled: Boolean = true,
+    existingEnabled: Boolean = true,
 ) {
     val dimens = OpenTasksTheme.dimens
-    var viewerImage by remember { mutableStateOf<Attachment?>(null) }
+    var viewerImageId by remember { mutableStateOf<String?>(null) }
+    val viewerImage = remember(existingImages, viewerImageId) {
+        viewerImageId?.let { id -> existingImages.find { it.id == id } }
+    }
 
     Column {
         Row(horizontalArrangement = Arrangement.spacedBy(dimens.spacerSmall)) {
-            IconButton(onClick = onAddFromGallery) {
+            IconButton(onClick = onAddFromGallery, enabled = enabled) {
                 Icon(
                     painter = painterResource(Res.drawable.ic_attach),
                     contentDescription = stringResource(Res.string.add_from_gallery),
                     tint = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
             }
-            IconButton(onClick = onAddFromCamera) {
+            IconButton(onClick = onAddFromCamera, enabled = enabled) {
                 Icon(
                     painter = painterResource(Res.drawable.ic_add),
                     contentDescription = stringResource(Res.string.add_from_camera),
@@ -98,13 +103,15 @@ internal fun TaskImageEditorStrip(
                 items(existingImages, key = { it.id }) { image ->
                     ExistingImageThumbnail(
                         image = image,
-                        onClick = { viewerImage = image },
+                        enabled = enabled && existingEnabled,
+                        onClick = { viewerImageId = image.id },
                         onRemove = { onRemoveExisting(image) },
                     )
                 }
                 items(pendingImages, key = { it.id }) { image ->
                     PendingImageThumbnail(
                         image = image,
+                        enabled = enabled,
                         onRemove = { onRemovePending(image) },
                     )
                 }
@@ -115,10 +122,11 @@ internal fun TaskImageEditorStrip(
     viewerImage?.let { image ->
         TaskImageViewer(
             image = image,
-            onDismiss = { viewerImage = null },
+            onDismiss = { viewerImageId = null },
+            enabled = enabled && existingEnabled,
             onDelete = {
                 onRemoveExisting(image)
-                viewerImage = null
+                viewerImageId = null
             },
         )
     }
@@ -127,6 +135,7 @@ internal fun TaskImageEditorStrip(
 @Composable
 private fun ExistingImageThumbnail(
     image: Attachment,
+    enabled: Boolean,
     onClick: () -> Unit,
     onRemove: () -> Unit,
 ) {
@@ -135,7 +144,7 @@ private fun ExistingImageThumbnail(
         modifier = Modifier
             .size(dimens.touchTargetLarge * 2)
             .clip(RoundedCornerShape(dimens.cornerMedium))
-            .clickable(onClick = onClick),
+            .clickable(enabled = enabled, onClick = onClick),
     ) {
         LocalAttachmentImage(
             path = image.thumbnailPath.ifBlank { image.localPath },
@@ -147,6 +156,7 @@ private fun ExistingImageThumbnail(
             modifier = Modifier.align(Alignment.BottomStart).padding(dimens.paddingTiny),
         )
         ThumbnailRemoveButton(
+            enabled = enabled,
             onClick = onRemove,
             modifier = Modifier.align(Alignment.TopEnd),
         )
@@ -156,6 +166,7 @@ private fun ExistingImageThumbnail(
 @Composable
 private fun PendingImageThumbnail(
     image: PickedImage,
+    enabled: Boolean,
     onRemove: () -> Unit,
 ) {
     val dimens = OpenTasksTheme.dimens
@@ -181,6 +192,7 @@ private fun PendingImageThumbnail(
             modifier = Modifier.align(Alignment.BottomStart).padding(dimens.paddingTiny),
         )
         ThumbnailRemoveButton(
+            enabled = enabled,
             onClick = onRemove,
             modifier = Modifier.align(Alignment.TopEnd),
         )
@@ -190,11 +202,13 @@ private fun PendingImageThumbnail(
 @Composable
 private fun ThumbnailRemoveButton(
     onClick: () -> Unit,
+    enabled: Boolean,
     modifier: Modifier = Modifier,
 ) {
     val dimens = OpenTasksTheme.dimens
     IconButton(
         onClick = onClick,
+        enabled = enabled,
         modifier = modifier.minimumInteractiveTargetSize(),
     ) {
         Icon(
@@ -244,6 +258,7 @@ internal fun AttachmentSyncBadge(
 @Composable
 private fun TaskImageViewer(
     image: Attachment,
+    enabled: Boolean,
     onDismiss: () -> Unit,
     onDelete: () -> Unit,
 ) {
@@ -268,7 +283,7 @@ private fun TaskImageViewer(
                     modifier = Modifier.align(Alignment.TopEnd).padding(dimens.paddingMedium),
                     horizontalArrangement = Arrangement.spacedBy(dimens.spacerSmall),
                 ) {
-                    IconButton(onClick = { showDeleteConfirm = true }) {
+                    IconButton(onClick = { showDeleteConfirm = true }, enabled = enabled) {
                         Icon(
                             painter = painterResource(Res.drawable.ic_delete),
                             contentDescription = stringResource(Res.string.delete),
@@ -291,7 +306,7 @@ private fun TaskImageViewer(
                 title = { Text(stringResource(Res.string.delete_image_title), fontWeight = FontWeight.Bold) },
                 text = { Text(stringResource(Res.string.delete_image_message)) },
                 confirmButton = {
-                    TextButton(onClick = {
+                    TextButton(enabled = enabled, onClick = {
                         showDeleteConfirm = false
                         onDelete()
                     }) {

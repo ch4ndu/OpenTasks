@@ -44,16 +44,20 @@ internal fun NoteOrganizationControls(
         if (value.isArchived) Text(stringResource(Res.string.note_archived), style = MaterialTheme.typography.labelSmall)
     }
     if (dialog == "organize") {
-        val tags by model.tags.collectAsState()
-        NoteOrganizationDialog(value, tags, onChange, model::createTag, onDismiss = { dialog = null })
+        val tags by model.tagRead.collectAsState()
+        NoteOrganizationDialog(
+            value, tags.value.orEmpty(), onChange, model::createTag, onDismiss = { dialog = null },
+            loadState = tags.state, onRetry = model::retryTags,
+        )
     } else if (dialog == "links") {
-        val relations by model.editorRelations.collectAsState()
-        if (relations.context == null || relations.context?.noteId != noteId) {
-            AlertDialog(onDismissRequest = { dialog = null }, text = { CircularProgressIndicator() }, confirmButton = {})
-        } else NoteLinksDialog(value, relations, onChange, onDismiss = { dialog = null }, onOpenNote = {
-            dialog = null
-            onOpenNote(it)
-        })
+        val read by model.relationRead.collectAsState()
+        val relations = read.value?.takeIf { it.context == NoteEditorContext(noteId, value) }
+        NoteLinksDialog(
+            value, relations ?: NoteRelations(), onChange, onDismiss = { dialog = null },
+            onOpenNote = { dialog = null; onOpenNote(it) },
+            loadState = if (read.state == NoteLoadState.READY && relations == null) NoteLoadState.LOADING else read.state,
+            onRetry = model::retryRelations,
+        )
     }
 }
 
@@ -61,6 +65,7 @@ internal fun NoteOrganizationControls(
 internal fun NoteOrganizationDialog(
     value: NoteOrganization, tags: List<Tag>, onChange: (NoteOrganization) -> Unit,
     createTag: suspend (String) -> String?, onDismiss: () -> Unit,
+    loadState: NoteLoadState = NoteLoadState.READY, onRetry: () -> Unit = {},
 ) {
     var tagName by rememberSaveable { mutableStateOf("") }
     var adding by remember { mutableStateOf(false) }
@@ -75,9 +80,11 @@ internal fun NoteOrganizationDialog(
                 NoteOptionRow(stringResource(Res.string.note_pinned), value.isPinned, !adding) { onChange(value.copy(isPinned = it)) }
                 NoteOptionRow(stringResource(Res.string.note_archived), value.isArchived, !adding) { onChange(value.copy(isArchived = it)) }
                 Text(stringResource(Res.string.note_tags), style = MaterialTheme.typography.titleSmall)
+                NoteReadStatus(loadState, onRetry)
+                if (tags.isEmpty() && loadState == NoteLoadState.READY) Text(stringResource(Res.string.none))
                 LazyColumn(Modifier.weight(1f, fill = false)) {
                     items(tags, key = { it.id }) { tag ->
-                        NoteOptionRow(tag.name, tag.id in value.tagIds, !adding) { checked ->
+                        NoteOptionRow(tag.name, tag.id in value.tagIds, !adding && loadState == NoteLoadState.READY) { checked ->
                             onChange(value.copy(tagIds = if (checked) (value.tagIds + tag.id).distinct() else value.tagIds - tag.id))
                         }
                     }
@@ -85,7 +92,7 @@ internal fun NoteOrganizationDialog(
                 OutlinedTextField(tagName, { tagName = it; failed = false }, enabled = !adding, singleLine = true,
                     label = { Text(stringResource(Res.string.note_new_tag)) }, modifier = Modifier.fillMaxWidth())
                 if (failed) Text(stringResource(Res.string.note_tag_save_error), color = MaterialTheme.colorScheme.error)
-                TextButton(enabled = !adding && tagName.isNotBlank(), onClick = {
+                TextButton(enabled = !adding && loadState == NoteLoadState.READY && tagName.isNotBlank(), onClick = {
                     adding = true
                     scope.launch {
                         try {
@@ -115,33 +122,40 @@ private fun NoteOptionRow(label: String, checked: Boolean, enabled: Boolean, onC
 internal fun NoteLinksDialog(
     value: NoteOrganization, relations: NoteRelations, onChange: (NoteOrganization) -> Unit,
     onDismiss: () -> Unit, onOpenNote: (Note) -> Unit,
+    loadState: NoteLoadState = NoteLoadState.READY, onRetry: () -> Unit = {},
 ) {
+    val ready = loadState == NoteLoadState.READY
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text(stringResource(Res.string.note_links)) },
+        title = {
+            Column {
+                Text(stringResource(Res.string.note_links))
+                NoteReadStatus(loadState, onRetry)
+            }
+        },
         text = {
             LazyColumn {
                 item { Text(stringResource(Res.string.note_organization_save_hint), style = MaterialTheme.typography.bodySmall) }
                 item { Text(stringResource(Res.string.note_linked_notes), style = MaterialTheme.typography.titleSmall) }
-                if (relations.linked.isEmpty()) item { Text(stringResource(Res.string.note_no_links)) }
+                if (ready && relations.linked.isEmpty()) item { Text(stringResource(Res.string.note_no_links)) }
                 items(relations.linked, key = { "linked:${it.id}" }) { reference ->
                     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                        TextButton(onClick = { reference.note?.let(onOpenNote) }, enabled = reference.note != null, modifier = Modifier.weight(1f)) {
+                        TextButton(onClick = { reference.note?.let(onOpenNote) }, enabled = ready && reference.note != null, modifier = Modifier.weight(1f)) {
                             Text(reference.title.ifBlank { stringResource(if (reference.note == null) Res.string.note_link_unavailable else Res.string.note_untitled) }, maxLines = 2, overflow = TextOverflow.Ellipsis)
                         }
-                        TextButton(onClick = { onChange(value.copy(linkedNoteIds = value.linkedNoteIds - reference.id)) }) { Text(stringResource(Res.string.note_unlink)) }
+                        TextButton(enabled = ready, onClick = { onChange(value.copy(linkedNoteIds = value.linkedNoteIds - reference.id)) }) { Text(stringResource(Res.string.note_unlink)) }
                     }
                 }
                 item { Text(stringResource(Res.string.note_backlinks), style = MaterialTheme.typography.titleSmall) }
-                if (relations.backlinks.isEmpty()) item { Text(stringResource(Res.string.note_no_backlinks)) }
+                if (ready && relations.backlinks.isEmpty()) item { Text(stringResource(Res.string.note_no_backlinks)) }
                 items(relations.backlinks, key = { "backlink:${it.id}" }) { reference ->
-                    TextButton(onClick = { reference.note?.let(onOpenNote) }) {
+                    TextButton(enabled = ready, onClick = { reference.note?.let(onOpenNote) }) {
                         Text(reference.title.ifBlank { stringResource(Res.string.note_untitled) }, maxLines = 2, overflow = TextOverflow.Ellipsis)
                     }
                 }
                 item { Text(stringResource(Res.string.note_insert_link), style = MaterialTheme.typography.titleSmall) }
                 items(relations.available, key = { "available:${it.id}" }) { reference ->
-                    TextButton(onClick = { onChange(value.copy(linkedNoteIds = (value.linkedNoteIds + reference.id).distinct())) }) {
+                    TextButton(enabled = ready, onClick = { onChange(value.copy(linkedNoteIds = (value.linkedNoteIds + reference.id).distinct())) }) {
                         Text(reference.title.ifBlank { stringResource(Res.string.note_untitled) }, maxLines = 2, overflow = TextOverflow.Ellipsis)
                     }
                 }
@@ -178,17 +192,11 @@ internal fun NoteLibraryControls(model: NoteViewModel, showSearch: Boolean = fal
             Box {
                 TextButton(onClick = { tagMenu = true }) { Text(selectedTagName ?: stringResource(if (filter.tagId == null) Res.string.note_all_tags else Res.string.note_tag_filter), maxLines = 1, overflow = TextOverflow.Ellipsis) }
                 if (tagMenu) {
-                    val tags by model.tags.collectAsState()
-                    DropdownMenu(expanded = true, onDismissRequest = { tagMenu = false }) {
-                        DropdownMenuItem(text = { Text(stringResource(Res.string.note_all_tags)) }, onClick = {
-                            model.libraryFilter.value = filter.copy(tagId = null); tagMenu = false
-                        })
-                        tags.forEach { tag ->
-                            DropdownMenuItem(text = { Text(tag.name) }, onClick = {
-                                model.libraryFilter.value = filter.copy(tagId = tag.id); tagMenu = false
-                            })
-                        }
-                    }
+                    val tags by model.tagRead.collectAsState()
+                    NoteTagFilterDialog(
+                        tags, filter.tagId, onRetry = model::retryTags, onDismiss = { tagMenu = false },
+                        onSelect = { model.libraryFilter.value = filter.copy(tagId = it); tagMenu = false },
+                    )
                 }
             }
             if (filter != NoteLibraryFilter()) TextButton(onClick = { model.libraryFilter.value = NoteLibraryFilter() }) {
@@ -196,6 +204,35 @@ internal fun NoteLibraryControls(model: NoteViewModel, showSearch: Boolean = fal
             }
         }
     }
+}
+
+@Composable
+private fun NoteTagFilterDialog(
+    tags: NoteRead<List<Tag>>, selectedId: String?, onRetry: () -> Unit,
+    onDismiss: () -> Unit, onSelect: (String?) -> Unit,
+) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(stringResource(Res.string.note_tags)) },
+        text = {
+            Column {
+                NoteReadStatus(tags.state, onRetry)
+                LazyColumn(Modifier.heightIn(max = OpenTasksTheme.dimens.minimumInteractiveTargetSize * 7)) {
+                    item(key = "all") {
+                        SelectedOptionRow(stringResource(Res.string.note_all_tags), selectedId == null, onClick = { onSelect(null) })
+                    }
+                    items(tags.value.orEmpty(), key = { "tag:${it.id}" }) { tag ->
+                        SelectedOptionRow(
+                            tag.name, selectedId == tag.id,
+                            onClick = if (tags.state == NoteLoadState.READY) ({ onSelect(tag.id) }) else null,
+                        )
+                    }
+                }
+            }
+        },
+        confirmButton = {},
+        dismissButton = { DialogCancelTextButton(onClick = onDismiss) },
+    )
 }
 
 private fun NoteLibraryView.label(): StringResource = when (this) {

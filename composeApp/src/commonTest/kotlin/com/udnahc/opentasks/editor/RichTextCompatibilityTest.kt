@@ -6,12 +6,23 @@ import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextDecoration
 import com.mohamedrejeb.richeditor.model.RichTextState
+import com.udnahc.opentasks.ui.screens.plainTaskHtml
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertTrue
 
 /** Protects the HTML persistence contract shared by notes and task descriptions. */
 class RichTextCompatibilityTest {
+    @Test
+    fun literalTaskLinesSurviveRichEditorParsingAndReopeningOnce() {
+        val text = "<b>literal</b> &amp; & <tag>\r\nRepeat\r\nRepeat\nlast"
+        val expected = text.replace("\r\n", "\n")
+        val state = RichTextState().setHtml(plainTaskHtml(text))
+        assertEquals(expected, state.toText())
+        assertEquals(expected, RichTextState().setHtml(state.toHtml()).toText())
+        assertEquals("literal", RichTextState().setHtml("<b>literal</b>").toText())
+    }
+
     @Test
     fun savedHtmlRetainsTextAndFormattingAfterReopening() {
         val state = RichTextState().setHtml(

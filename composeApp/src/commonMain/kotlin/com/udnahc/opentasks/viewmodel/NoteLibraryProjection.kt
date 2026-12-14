@@ -14,15 +14,31 @@ internal data class NoteLibrarySource(
     val activeTagIds: Set<String> = emptySet(),
 )
 
-internal fun noteLibrarySource(items: List<NoteListItem>, tasks: List<Task>, tags: List<Tag>): NoteLibrarySource {
-    val counts = tasks.filterNot { it.isDeleted }.mapNotNull { it.sourceNoteId }.groupingBy { it }.eachCount()
+internal data class NoteTaskLinks(val counts: Map<String, Int>, val unfinishedNoteIds: Set<String>)
+
+internal fun noteTaskLinks(tasks: List<Task>): NoteTaskLinks {
+    val counts = mutableMapOf<String, Int>()
+    val unfinished = mutableSetOf<String>()
+    for (task in tasks) {
+        val id = task.sourceNoteId ?: continue
+        if (task.isDeleted) continue
+        counts[id] = (counts[id] ?: 0) + 1
+        if (task.status != TaskStatus.DONE) unfinished.add(id)
+    }
+    return NoteTaskLinks(counts, unfinished)
+}
+
+internal fun noteLibrarySource(items: List<NoteListItem>, tasks: List<Task>, tags: List<Tag>): NoteLibrarySource =
+    noteLibrarySource(items, noteTaskLinks(tasks), tags)
+
+internal fun noteLibrarySource(items: List<NoteListItem>, links: NoteTaskLinks, tags: List<Tag>): NoteLibrarySource {
     val tagsById = tags.filterNot { it.isDeleted }.associateBy { it.id }
     return NoteLibrarySource(
         items.filterNot { it.note.isDeleted }.map { item -> item.copy(
-            linkedTaskCount = counts[item.note.id] ?: 0,
+            linkedTaskCount = links.counts[item.note.id] ?: 0,
             tagNames = item.note.tagIds.mapNotNull { tagsById[it]?.name }.joinToString(", "),
         ) },
-        tasks.filter { !it.isDeleted && it.status != TaskStatus.DONE }.mapNotNull { it.sourceNoteId }.toSet(),
+        links.unfinishedNoteIds,
         tagsById.keys,
     )
 }

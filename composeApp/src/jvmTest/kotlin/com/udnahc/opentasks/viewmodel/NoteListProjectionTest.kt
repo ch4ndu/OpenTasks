@@ -6,6 +6,8 @@ import com.udnahc.opentasks.data.notification.NotificationScheduler
 import com.udnahc.opentasks.testutil.FakeTaskRepository
 import app.cash.turbine.ReceiveTurbine
 import app.cash.turbine.test
+import com.udnahc.opentasks.data.model.Tag
+import com.udnahc.opentasks.data.repository.TagRepository
 import com.udnahc.opentasks.domain.action.note.AddNoteAction
 import com.udnahc.opentasks.domain.action.note.DeleteNoteAction
 import com.udnahc.opentasks.domain.action.note.UpdateNoteAction
@@ -14,15 +16,24 @@ import com.udnahc.opentasks.domain.time.EnglishDateTimeFormatter
 import com.udnahc.opentasks.domain.time.LocalDaySignal
 import com.udnahc.opentasks.domain.usecase.note.ObserveAllNotesUseCase
 import com.udnahc.opentasks.domain.usecase.note.ObserveNoteByIdUseCase
+import com.udnahc.opentasks.domain.usecase.tag.ObserveAllTagsUseCase
+import com.udnahc.opentasks.domain.usecase.task.ObserveAllTasksUseCase
 import com.udnahc.opentasks.testutil.FakeNoteRepository
+import com.udnahc.opentasks.testutil.FakeTagRepository
 import com.udnahc.opentasks.testutil.testNote
+import com.udnahc.opentasks.testutil.testTag
+import com.udnahc.opentasks.testutil.testTask
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.test.runTest
 import kotlinx.datetime.LocalDate
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertNull
 import kotlin.test.assertSame
 
 @OptIn(ExperimentalCoroutinesApi::class)
@@ -156,6 +167,47 @@ class NoteListProjectionTest : MainDispatcherRule() {
             assertEquals(2, reformatted.size)
             assertEquals(4, formatter.calls.get())
             assertEquals("**Saved** & readable", reformatted.first { it.note.id == first.id }.previewText)
+            cancelAndIgnoreRemainingEvents()
+        }
+    }
+
+    @Test
+    fun libraryWaitsForLateTagsAndRetainsFilteredRowsUntilSuccessfulEmptyRetry() = runTest(dispatcher) {
+        val note = testNote().copy(tagIds = listOf("work"))
+        val repository = FakeNoteRepository(listOf(note))
+        val tasks = FakeTaskRepository(listOf(testTask().copy(sourceNoteId = note.id)))
+        val reads = Channel<Result<List<Tag>>>()
+        val tags = object : TagRepository by FakeTagRepository() {
+            override fun getAllTags() = reads.receiveAsFlow().map { it.getOrThrow() }
+        }
+        val model = NoteViewModel(
+            ObserveAllNotesUseCase(repository), ObserveNoteByIdUseCase(repository),
+            AddNoteAction(repository), UpdateNoteAction(repository), DeleteNoteAction(repository),
+            ToggleTaskCompleteAction(tasks, ScheduleTaskRemindersAction(NotificationScheduler(), tasks)),
+            observeAllTasks = ObserveAllTasksUseCase(tasks), observeAllTags = ObserveAllTagsUseCase(tags),
+        )
+        model.libraryFilter.value = NoteLibraryFilter(tagId = "work")
+        model.libraryRead.test {
+            assertEquals(NoteLoadState.LOADING, awaitItem().state)
+            reads.send(Result.failure(IllegalStateException("initial tag read")))
+            val failed = awaitItem()
+            assertEquals(NoteLoadState.ERROR, failed.state)
+            assertNull(failed.value)
+            model.retryLibrary()
+            assertEquals(NoteLoadState.LOADING, awaitItem().state)
+            reads.send(Result.success(listOf(testTag(id = "work", name = "Work"))))
+            val ready = awaitItem()
+            assertEquals(NoteLoadState.READY, ready.state)
+            assertEquals("Work", ready.value?.single()?.tagNames)
+            assertEquals(1, ready.value?.single()?.linkedTaskCount)
+            reads.send(Result.failure(IllegalStateException("tag refresh")))
+            assertEquals(ready.copy(state = NoteLoadState.ERROR), awaitItem())
+            assertEquals(NoteLoadState.ERROR, model.tagRead.value.state)
+            model.retryTags()
+            assertEquals(ready.copy(state = NoteLoadState.LOADING), awaitItem())
+            reads.send(Result.success(emptyList()))
+            assertEquals(NoteRead(emptyList<NoteListItem>(), NoteLoadState.READY), awaitItem())
+            assertEquals("work", model.libraryFilter.value.tagId)
             cancelAndIgnoreRemainingEvents()
         }
     }

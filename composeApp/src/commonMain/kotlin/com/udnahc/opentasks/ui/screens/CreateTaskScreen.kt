@@ -77,6 +77,8 @@ import com.udnahc.opentasks.data.model.Task
 import com.udnahc.opentasks.data.model.TaskFormData
 import com.udnahc.opentasks.data.model.TaskPriority
 import com.udnahc.opentasks.data.model.TaskStatus
+import com.udnahc.opentasks.data.model.checklistText
+import com.udnahc.opentasks.data.model.reconcileChecklist
 import com.udnahc.opentasks.data.model.toSubtaskItems
 import com.udnahc.opentasks.data.model.toSubtasksJson
 import com.udnahc.opentasks.domain.action.task.RecoveredTask
@@ -89,7 +91,9 @@ import com.udnahc.opentasks.ui.theme.PriorityHigh
 import com.udnahc.opentasks.ui.theme.minimumInteractiveTargetSize
 import com.udnahc.opentasks.ui.theme.priorityColor
 import com.udnahc.opentasks.ui.util.PlatformBackHandler
+import com.udnahc.opentasks.ui.util.TaskImagePickerActions
 import com.udnahc.opentasks.ui.util.rememberTaskImagePickerActions
+import com.udnahc.opentasks.viewmodel.EditorLoadState
 import com.udnahc.opentasks.ui.util.rememberOpenInMapsAction
 import opentasks.composeapp.generated.resources.source_note
 import opentasks.composeapp.generated.resources.*
@@ -190,8 +194,6 @@ internal fun RecoveryTaskEditor(
     val request = state.recovery ?: return
     key(request.copy.task.id) {
         val categories by form.categories.collectAsState()
-        val filtered by form.filteredCategories.collectAsState()
-        val query by form.categorySearchQuery.collectAsState()
         val cancel = { review.cancelRecovery(request) }
         DisposableEffect(form) { onDispose { form.setCategorySearchQuery("") } }
         Dialog(
@@ -207,8 +209,7 @@ internal fun RecoveryTaskEditor(
                 recovery = request.copy,
                 recoveryFailed = state.actionFailed,
                 categories = categories,
-                filteredCategories = filtered,
-                categorySearchQuery = query,
+                formModel = form,
                 onCategorySearchQueryChange = form::setCategorySearchQuery,
                 onAddCategory = form::addCategory,
                 onBack = cancel,
@@ -256,8 +257,12 @@ fun CreateTaskScreen(
     onOpenSourceNote: (() -> Unit)? = null,
     onExternalLaunchFailure: () -> Unit = {},
     storedRange: StoredTaskRange? = null,
+    formModel: TaskFormViewModel? = null,
+    onImageGuardChanged: (Any, (() -> Boolean)?) -> Unit = { _, _ -> },
 ) {
     CreateTaskContent(
+        formModel = formModel,
+        onImageGuardChanged = onImageGuardChanged,
         onBack = onBack,
         currentDate = currentDate,
         initialPriority = initialPriority,
@@ -334,6 +339,9 @@ internal fun CreateTaskContent(
     storedRange: StoredTaskRange? = null,
     recovery: RecoveredTask? = null,
     recoveryFailed: Boolean = false,
+    formModel: TaskFormViewModel? = null,
+    picker: TaskImagePickerActions? = null,
+    onImageGuardChanged: (Any, (() -> Boolean)?) -> Unit = { _, _ -> },
 ) {
     val stateKey = editTask?.id ?: recovery?.task?.id ?: listOf(
         initialPriority.name,
@@ -350,7 +358,7 @@ internal fun CreateTaskContent(
         retainedFormData?.openingTask ?: if (editTask.isDeleted) editTask.copy(isDeleted = false) else editTask
     }
     val seededFormData = remember(stateKey) {
-        retainedFormData ?: (openingTask ?: recovery?.task)?.toTaskFormData()
+        retainedFormData?.copy(pendingImages = emptyList()) ?: (openingTask ?: recovery?.task)?.toTaskFormData()
     }
     val isNewTask = editTask == null && recovery == null
     val deletedWhileOpen = editTask?.isDeleted == true
@@ -368,7 +376,8 @@ internal fun CreateTaskContent(
     }
     val initialContent = seededFormData?.content ?: initialDescription
     var title by rememberSaveable(stateKey) { mutableStateOf(seededFormData?.title ?: initialTitle) }
-    var description by rememberSaveable(stateKey) { mutableStateOf(initialContent) }
+    var lastChecklist by rememberSaveable(stateKey) { mutableStateOf<String?>(null) }
+    var lastDescription by rememberSaveable(stateKey) { mutableStateOf<String?>(null) }
     var priority by rememberSaveable(
         stateKey,
         saver = enumStateSaver(TaskPriority.entries, initialPriorityValue),
@@ -387,7 +396,7 @@ internal fun CreateTaskContent(
         )
     }
     var section by rememberSaveable(stateKey) { mutableStateOf(seededFormData?.section ?: "") }
-    var showCategoryPicker by remember { mutableStateOf(false) }
+    var showCategoryPicker by rememberSaveable(stateKey) { mutableStateOf(false) }
     var showPriorityMenu by remember { mutableStateOf(false) }
     var isSubtaskMode by rememberSaveable(stateKey) {
         mutableStateOf(seededFormData?.subtasks?.isNotBlank() == true)
@@ -412,35 +421,57 @@ internal fun CreateTaskContent(
     val subtaskFocusRequester = remember { FocusRequester() }
     val richTextState = rememberSaveable(stateKey, saver = RichTextState.Saver) {
         RichTextState().apply {
-            if (initialContent.isNotBlank()) setHtml(initialContent)
+            if (initialContent.isNotEmpty()) {
+                setHtml(if (seededFormData == null) plainTaskHtml(initialContent) else initialContent)
+            }
         }
     }
     val initialHtml = if (isNewTask) null else rememberSaveable(stateKey) { richTextState.toHtml() }
     val backHandlerOwner = remember(stateKey) { Any() }
-    val inboxName = stringResource(Res.string.inbox)
-    val selectedCategoryName = remember(categories, selectedCategoryId, inboxName) {
-        categories.find { it.id == selectedCategoryId }?.name ?: inboxName
-    }
+    val categoryLoad = formModel?.categoryLoadState?.collectAsState()?.value ?: EditorLoadState.READY
+    val selectedCategoryName = remember(categories, selectedCategoryId) {
+        categories.find { it.id == selectedCategoryId }?.name
+    } ?: stringResource(when {
+        selectedCategoryId == AppConstants.DEFAULT_INBOX_ID -> Res.string.inbox
+        categoryLoad == EditorLoadState.LOADING -> Res.string.loading
+        categoryLoad == EditorLoadState.ERROR -> Res.string.lists
+        else -> Res.string.inbox
+    })
     var imageError by remember { mutableStateOf(false) }
-    val imagePickerActions = if (recovery != null || deletedWhileOpen) null else rememberTaskImagePickerActions(
+    val imagePickerActions = if (recovery != null) null else picker ?: rememberTaskImagePickerActions(
         onImagePicked = onAddPendingImage,
         onError = { code ->
             if (!code.endsWith("_unavailable")) imageError = true
         },
     )
+    fun saving() = isSaving || formModel?.isSaving?.value == true
+    fun busy() = saving() || imagePickerActions?.isBusy == true
+    fun currentImages() = formModel?.pendingImages?.value ?: pendingImages
+    val picking = imagePickerActions?.isBusy == true
     var showDateSheet by remember { mutableStateOf(false) }
     val dismissDateSheet = { showDateSheet = false }
     val guardPendingImages = confirmDiscardPendingImagesOnBack || deletedWhileOpen
     fun requestBack() {
-        if (isSaving) return
-        if (showDateSheet) {
+        if (saving()) return
+        if (imagePickerActions?.isBusy == true) {
+            showDiscardPendingImagesConfirm = true
+        } else if (showDateSheet) {
             dismissDateSheet()
-        } else if (guardPendingImages && pendingImages.isNotEmpty()) {
+        } else if (guardPendingImages && currentImages().isNotEmpty()) {
             showDiscardPendingImagesConfirm = true
         } else {
             onBack()
         }
     }
+    // The picker can finish delivery before Compose collects the pending image from the model.
+    val currentImageGuard by rememberUpdatedState {
+        busy() || pendingImages.isNotEmpty() || currentImages().isNotEmpty()
+    }
+    DisposableEffect(backHandlerOwner, onImageGuardChanged) {
+        onImageGuardChanged(backHandlerOwner) { currentImageGuard() }
+        onDispose { onImageGuardChanged(backHandlerOwner, null) }
+    }
+
     val currentBackRequest by rememberUpdatedState { requestBack() }
     DisposableEffect(backHandlerOwner, guardPendingImages, onBackRequestChanged) {
         if (guardPendingImages) {
@@ -452,25 +483,9 @@ internal fun CreateTaskContent(
     }
 
     PlatformBackHandler(
-        enabled = guardPendingImages && pendingImages.isNotEmpty(),
+        enabled = isSaving || picking || (guardPendingImages && pendingImages.isNotEmpty()),
         onBack = { requestBack() },
     )
-
-    fun syncDescriptionToSubtasks() {
-        subtasks.clear()
-        val lines = description.split("\n").filter { it.isNotBlank() }
-        if (lines.isEmpty()) {
-            subtasks.add(SubtaskItem())
-        } else {
-            subtasks.addAll(lines.map { SubtaskItem(text = it) })
-        }
-    }
-
-    fun syncSubtasksToDescription() {
-        description = subtasks
-            .filter { it.text.isNotBlank() }
-            .joinToString("\n") { it.text }
-    }
 
     // Date & Reminder state
     var dateState by rememberSaveable(stateKey, saver = taskEditorDateStateSaver) {
@@ -515,29 +530,33 @@ internal fun CreateTaskContent(
 
     fun toggleSubtaskMode() {
         if (isSubtaskMode) {
-            // Switching from subtask mode to rich text mode
-            syncSubtasksToDescription()
-            richTextState.setHtml(description)
+            val text = subtasks.checklistText()
+            // Leave the rich draft untouched when the projected lines did not change.
+            if (text != lastChecklist) richTextState.setHtml(plainTaskHtml(text))
+            lastDescription = richTextState.toText()
         } else {
-            // Switching from rich text mode to subtask mode
-            description = richTextState.annotatedString.text
-            syncDescriptionToSubtasks()
+            val text = richTextState.toText()
+            if (text != lastDescription) {
+                val updated = subtasks.reconcileChecklist(text)
+                subtasks.clear()
+                subtasks.addAll(updated)
+            }
+            lastChecklist = subtasks.checklistText()
         }
         isSubtaskMode = !isSubtaskMode
         subtaskToggleCount++
     }
 
     fun saveTask(withoutPendingImages: Boolean = false) {
-        if (!isSaving && title.isNotBlank()) {
-            if (deletedWhileOpen && pendingImages.isNotEmpty() && !withoutPendingImages) {
+        if (!busy() && title.isNotBlank()) {
+            if (deletedWhileOpen && currentImages().isNotEmpty() && !withoutPendingImages) {
                 confirmSaveWithoutImages = true
                 return
             }
-            if (isSubtaskMode) syncSubtasksToDescription()
             val subtasksToSave = if (isSubtaskMode) subtasks.toSubtasksJson() else ""
             val contentToSave = when {
-                isSubtaskMode && subtasksToSave == seededFormData?.subtasks -> initialContent
-                isSubtaskMode -> description
+                isSubtaskMode && subtasksToSave.isNotEmpty() && subtasksToSave == seededFormData?.subtasks -> initialContent
+                isSubtaskMode -> subtasks.checklistText()
                 else -> richTextState.toHtml().let { if (it == initialHtml) initialContent else it }
             }
             val result = buildTaskFormDataForSave(
@@ -559,7 +578,7 @@ internal fun CreateTaskContent(
                     durationReminders = durationReminders,
                     dateReminders = dateReminders,
                     remindersEdited = remindersEdited,
-                    pendingImages = if (withoutPendingImages) emptyList() else pendingImages,
+                    pendingImages = if (withoutPendingImages) emptyList() else currentImages(),
                     openingTask = openingTask,
                 ),
                 dateState = dateState,
@@ -588,7 +607,7 @@ internal fun CreateTaskContent(
             location = location,
             onLocationChange = { location = it },
             onOpenInMaps = {
-                openInMaps(location) { result ->
+                if (!busy()) openInMaps(location) { result ->
                     if (result == ExternalLaunchResult.FAILURE) onExternalLaunchFailure()
                 }
             },
@@ -621,15 +640,20 @@ internal fun CreateTaskContent(
                 showPriorityMenu = false
             },
             onBack = { requestBack() },
-            onListClick = { showCategoryPicker = true },
-            onDelete = if (deletedWhileOpen) null else onDelete,
+            onListClick = { if (!busy()) showCategoryPicker = true },
+            onDelete = if (deletedWhileOpen || onDelete == null) null else {
+                { if (!busy()) onDelete() }
+            },
             isShortlisted = isShortlisted,
             isShortlistPending = isShortlistPending,
-            onShortlistChange = if (deletedWhileOpen) null else onShortlistChange,
+            onShortlistChange = if (deletedWhileOpen || onShortlistChange == null) null else {
+                { selected -> if (!busy()) onShortlistChange(selected) }
+            },
             isSubtaskMode = isSubtaskMode,
             onToggleSubtaskMode = { toggleSubtaskMode() },
             onDone = { saveTask() },
             isSaving = isSaving,
+            picking = picking,
         )
 
         Column(
@@ -638,6 +662,10 @@ internal fun CreateTaskContent(
                 .then(if (isReimagined) Modifier.align(Alignment.CenterHorizontally).widthIn(max = dimens.writingMaxWidth).fillMaxWidth().verticalScroll(rememberScrollState()) else Modifier)
                 .padding(horizontal = dimens.paddingXLarge)
         ) {
+            if (formModel != null) {
+                EditorReadStatus(categoryLoad, formModel::retryCategories)
+            }
+            if (picking) Text(stringResource(Res.string.image_processing))
             if (deletedWhileOpen) {
                 Text(stringResource(Res.string.conflict_open_deleted), style = MaterialTheme.typography.bodySmall)
             }
@@ -654,7 +682,7 @@ internal fun CreateTaskContent(
                 )
             }
             if (!deletedWhileOpen && onOpenSourceNote != null) {
-                androidx.compose.material3.TextButton(onClick = onOpenSourceNote, enabled = !isSaving) { Text(stringResource(Res.string.source_note)) }
+                TextButton(onClick = { if (!busy()) onOpenSourceNote() }, enabled = !isSaving && !picking) { Text(stringResource(Res.string.source_note)) }
             }
             // Date and Reminder row
             DateReminderRow(
@@ -680,7 +708,7 @@ internal fun CreateTaskContent(
                     dateState = dateState.clearDate()
                     durationTab = false
                 },
-                onClick = { showDateSheet = true },
+                onClick = { if (!busy()) showDateSheet = true },
             )
             if (!dateState.isValidRange(openingRange)) {
                 Text(
@@ -700,15 +728,21 @@ internal fun CreateTaskContent(
 
             Spacer(Modifier.height(dimens.spacerXLarge))
 
-            if (imagePickerActions != null) {
+            if (imagePickerActions != null && !deletedWhileOpen) {
+                val imageLoad = if (editTask != null && formModel != null) {
+                    formModel.imageLoadState.collectAsState().value
+                } else EditorLoadState.READY
                 if (isReimagined) ReimaginedSectionLabel(stringResource(Res.string.attach))
+                EditorReadStatus(imageLoad) { formModel?.retryImages() }
                 TaskImageEditorStrip(
+                    enabled = !isSaving && !picking,
+                    existingEnabled = imageLoad == EditorLoadState.READY,
                     existingImages = existingImages,
                     pendingImages = pendingImages,
-                    onAddFromGallery = imagePickerActions.pickFromGallery,
-                    onAddFromCamera = imagePickerActions.captureFromCamera,
-                    onRemoveExisting = onRemoveTaskImage,
-                    onRemovePending = onRemovePendingImage,
+                    onAddFromGallery = { if (!busy()) imagePickerActions.pickFromGallery() },
+                    onAddFromCamera = { if (!busy()) imagePickerActions.captureFromCamera() },
+                    onRemoveExisting = { if (!busy()) onRemoveTaskImage(it) },
+                    onRemovePending = { if (!busy()) onRemovePendingImage(it) },
                 )
 
                 Spacer(Modifier.height(dimens.spacerLarge))
@@ -834,6 +868,7 @@ internal fun CreateTaskContent(
         val listPickerState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
         CategoryPickerBottomSheet(
             sheetState = listPickerState,
+            formModel = formModel,
             categories = filteredCategories,
             selectedCategoryId = selectedCategoryId,
             onCategorySelected = { category ->
@@ -851,12 +886,17 @@ internal fun CreateTaskContent(
         )
     }
 
-    if (imageError) {
+    val overLimit = formModel?.pendingImageLimitReached?.collectAsState()?.value == true
+    if (imageError || overLimit) {
+        fun dismissError() {
+            imageError = false
+            formModel?.dismissPendingImageLimit()
+        }
         AlertDialog(
-            onDismissRequest = { imageError = false },
-            title = { Text(stringResource(Res.string.image_add_failed)) },
+            onDismissRequest = ::dismissError,
+            title = { Text(stringResource(if (overLimit) Res.string.image_pending_limit else Res.string.image_add_failed)) },
             confirmButton = {
-                TextButton(onClick = { imageError = false }) {
+                TextButton(onClick = ::dismissError) {
                     Text(stringResource(Res.string.ok))
                 }
             },
@@ -883,11 +923,16 @@ internal fun CreateTaskContent(
             onDismissRequest = { showDiscardPendingImagesConfirm = false },
             title = { Text(stringResource(Res.string.discard_pending_images_title)) },
             text = {
-                Text(stringResource(if (deletedWhileOpen) Res.string.conflict_leave_draft else Res.string.discard_pending_images_message))
+                Text(stringResource(when {
+                    deletedWhileOpen -> Res.string.conflict_leave_draft
+                    picking -> Res.string.image_processing
+                    else -> Res.string.discard_pending_images_message
+                }))
             },
             confirmButton = {
                 TextButton(onClick = {
                     showDiscardPendingImagesConfirm = false
+                    imagePickerActions?.cancel?.invoke()
                     onDiscardPendingImages()
                     onBack()
                 }) {
@@ -901,6 +946,11 @@ internal fun CreateTaskContent(
             },
         )
     }
+}
+
+internal fun plainTaskHtml(text: String): String = text.lineSequence().joinToString("") { line ->
+    val escaped = line.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+    "<p>$escaped</p>"
 }
 
 internal fun Task.toTaskFormData(): TaskFormData = TaskFormData(
@@ -1031,32 +1081,34 @@ internal fun CreateTaskTopBar(
     onToggleSubtaskMode: () -> Unit,
     onDone: () -> Unit,
     isSaving: Boolean = false,
+    picking: Boolean = false,
 ) {
+    val enabled = !isSaving && !picking
     var showDeleteConfirm by remember { mutableStateOf(false) }
     if (isReimagined) {
         val d = OpenTasksTheme.dimens
         Column {
             ReimaginedScreenHeader(stringResource(if (onDelete == null) Res.string.task_creation_choice_title else Res.string.reimagined_edit_task), onBack) {
-                androidx.compose.material3.FilledTonalButton(onClick = onDone, enabled = !isSaving, modifier = Modifier.minimumInteractiveTargetSize()) {
+                androidx.compose.material3.FilledTonalButton(onClick = onDone, enabled = enabled, modifier = Modifier.minimumInteractiveTargetSize()) {
                     if (isSaving) CircularProgressIndicator(Modifier.size(d.iconSmall)) else Text(stringResource(Res.string.save))
                 }
             }
             Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()).padding(horizontal = d.paddingLarge), verticalAlignment = Alignment.CenterVertically) {
-                androidx.compose.material3.AssistChip(onClick = onListClick, enabled = !isSaving, modifier = Modifier.heightIn(min = d.minimumInteractiveTargetSize), label = { Text(listName) }, trailingIcon = { Icon(painterResource(Res.drawable.ic_dropdown), null) })
+                androidx.compose.material3.AssistChip(onClick = onListClick, enabled = enabled, modifier = Modifier.heightIn(min = d.minimumInteractiveTargetSize), label = { Text(listName) }, trailingIcon = { Icon(painterResource(Res.drawable.ic_dropdown), null) })
                 Spacer(Modifier.width(d.paddingSmall))
                 Box {
-                    androidx.compose.material3.AssistChip(onClick = { onShowPriorityMenu(true) }, enabled = !isSaving, modifier = Modifier.heightIn(min = d.minimumInteractiveTargetSize), label = { Text(stringResource(when (priority) { TaskPriority.HIGH -> Res.string.high_priority; TaskPriority.MEDIUM -> Res.string.medium_priority; TaskPriority.LOW -> Res.string.low_priority; TaskPriority.NONE -> Res.string.no_priority })) })
+                    androidx.compose.material3.AssistChip(onClick = { onShowPriorityMenu(true) }, enabled = enabled, modifier = Modifier.heightIn(min = d.minimumInteractiveTargetSize), label = { Text(stringResource(when (priority) { TaskPriority.HIGH -> Res.string.high_priority; TaskPriority.MEDIUM -> Res.string.medium_priority; TaskPriority.LOW -> Res.string.low_priority; TaskPriority.NONE -> Res.string.no_priority })) })
                     PriorityDropdown(showPriorityMenu, priority, { onShowPriorityMenu(false) }, onPrioritySelected)
                 }
                 Spacer(Modifier.width(d.paddingSmall))
-                androidx.compose.material3.FilterChip(selected = !isSubtaskMode, onClick = { if (isSubtaskMode) onToggleSubtaskMode() }, enabled = !isSaving, modifier = Modifier.heightIn(min = d.minimumInteractiveTargetSize), label = { Text(stringResource(Res.string.description_hint)) })
+                androidx.compose.material3.FilterChip(selected = !isSubtaskMode, onClick = { if (isSubtaskMode) onToggleSubtaskMode() }, enabled = enabled, modifier = Modifier.heightIn(min = d.minimumInteractiveTargetSize), label = { Text(stringResource(Res.string.description_hint)) })
                 Spacer(Modifier.width(d.paddingSmall))
-                androidx.compose.material3.FilterChip(selected = isSubtaskMode, onClick = { if (!isSubtaskMode) onToggleSubtaskMode() }, enabled = !isSaving, modifier = Modifier.heightIn(min = d.minimumInteractiveTargetSize), label = { Text(stringResource(Res.string.subtasks)) })
+                androidx.compose.material3.FilterChip(selected = isSubtaskMode, onClick = { if (!isSubtaskMode) onToggleSubtaskMode() }, enabled = enabled, modifier = Modifier.heightIn(min = d.minimumInteractiveTargetSize), label = { Text(stringResource(Res.string.subtasks)) })
                 if (onShortlistChange != null) {
                     Spacer(Modifier.width(d.paddingSmall))
-                    androidx.compose.material3.FilterChip(selected = isShortlisted, onClick = { onShortlistChange(!isShortlisted) }, enabled = !isSaving && !isShortlistPending, modifier = Modifier.heightIn(min = d.minimumInteractiveTargetSize), label = { Text(stringResource(Res.string.shortlist)) })
+                    androidx.compose.material3.FilterChip(selected = isShortlisted, onClick = { onShortlistChange(!isShortlisted) }, enabled = enabled && !isShortlistPending, modifier = Modifier.heightIn(min = d.minimumInteractiveTargetSize), label = { Text(stringResource(Res.string.shortlist)) })
                 }
-                if (onDelete != null) TextButton(onClick = { showDeleteConfirm = true }, enabled = !isSaving) { Text(stringResource(Res.string.delete), color = MaterialTheme.colorScheme.error) }
+                if (onDelete != null) TextButton(onClick = { showDeleteConfirm = true }, enabled = enabled) { Text(stringResource(Res.string.delete), color = MaterialTheme.colorScheme.error) }
             }
         }
     } else     OpenTasksTopBar(
@@ -1069,7 +1121,7 @@ internal fun CreateTaskTopBar(
             Row(
                 verticalAlignment = Alignment.CenterVertically,
                 modifier = Modifier
-                    .clickable(onClick = onListClick)
+                    .clickable(enabled = enabled, onClick = onListClick)
                     .minimumInteractiveTargetSize(),
             ) {
                 Text(
@@ -1088,7 +1140,7 @@ internal fun CreateTaskTopBar(
         },
         actions = {
             Box {
-                IconButton(onClick = { onShowPriorityMenu(true) }) {
+                IconButton(onClick = { onShowPriorityMenu(true) }, enabled = enabled) {
                     Icon(
                         painter = painterResource(Res.drawable.ic_flag),
                         contentDescription = stringResource(Res.string.priority),
@@ -1105,7 +1157,7 @@ internal fun CreateTaskTopBar(
             if (onShortlistChange != null) {
                 IconButton(
                     onClick = { onShortlistChange(!isShortlisted) },
-                    enabled = !isSaving && !isShortlistPending,
+                    enabled = enabled && !isShortlistPending,
                 ) {
                     Icon(
                         painter = painterResource(Res.drawable.ic_checklist),
@@ -1117,7 +1169,7 @@ internal fun CreateTaskTopBar(
                 }
             }
             if (onDelete != null) {
-                IconButton(onClick = { showDeleteConfirm = true }) {
+                IconButton(onClick = { showDeleteConfirm = true }, enabled = enabled) {
                     Icon(
                         painter = painterResource(Res.drawable.ic_delete),
                         contentDescription = stringResource(Res.string.delete),
@@ -1125,7 +1177,7 @@ internal fun CreateTaskTopBar(
                     )
                 }
             }
-            IconButton(onClick = onToggleSubtaskMode) {
+            IconButton(onClick = onToggleSubtaskMode, enabled = enabled) {
                 Icon(
                     painter = painterResource(Res.drawable.ic_list),
                     contentDescription = stringResource(Res.string.subtasks),
@@ -1133,7 +1185,7 @@ internal fun CreateTaskTopBar(
                     else MaterialTheme.colorScheme.onSurfaceVariant,
                 )
             }
-            IconButton(onClick = onDone, enabled = !isSaving) {
+            IconButton(onClick = onDone, enabled = enabled) {
                 Icon(
                     painter = painterResource(Res.drawable.ic_check),
                     contentDescription = stringResource(Res.string.done),
@@ -1149,7 +1201,7 @@ internal fun CreateTaskTopBar(
             title = { Text(stringResource(Res.string.delete_task_title)) },
             text = { Text(stringResource(Res.string.delete_task_message)) },
             confirmButton = {
-                TextButton(onClick = {
+                TextButton(enabled = enabled, onClick = {
                     showDeleteConfirm = false
                     onDelete()
                 }) {

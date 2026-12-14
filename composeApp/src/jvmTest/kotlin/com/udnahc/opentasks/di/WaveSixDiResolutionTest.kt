@@ -80,7 +80,7 @@ class WaveSixDiResolutionTest {
             with(application.koin) {
                 database = get()
                 get<TaskDueTextProvider>()
-                get<PendingTaskImageHandoff>()
+                assertSame(get<PendingTaskImageHandoff>(), get<PendingTaskImageHandoff>())
                 get<GenerateCsvExportUseCase>()
                 get<GenerateIcsExportUseCase>()
                 get<TaskListViewModel> { parametersOf(TaskListFilter.Today) }

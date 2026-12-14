@@ -1,6 +1,7 @@
 package com.udnahc.opentasks
 
 import androidx.compose.runtime.derivedStateOf
+import androidx.compose.runtime.snapshotFlow
 import kotlinx.coroutines.flow.first
 import com.udnahc.opentasks.data.auth.syncOwner
 import com.udnahc.opentasks.viewmodel.ConflictReviewViewModel
@@ -74,6 +75,8 @@ import com.udnahc.opentasks.data.auth.AccountBoundaryRejectedException
 import com.udnahc.opentasks.data.auth.AccountSessionState
 import com.udnahc.opentasks.data.auth.CacheBinding
 import com.udnahc.opentasks.data.auth.activeBindingOrNull
+import com.udnahc.opentasks.data.auth.asAccountBoundary
+import com.udnahc.opentasks.domain.attachment.PendingTaskImageHandoff
 import com.udnahc.opentasks.data.auth.authenticatedAccountOrNull
 import com.udnahc.opentasks.ExternalInputFailure
 import com.udnahc.opentasks.SharedTaskPayloadEvent
@@ -288,8 +291,13 @@ fun App(
     val textSizePreference by appearanceViewModel.textSizePreference.collectAsState()
     val sessionState by authViewModel.sessionState.collectAsState()
     LaunchedEffect(authViewModel) { authViewModel.restoreSession() }
+    val imageHandoff = koinInject<PendingTaskImageHandoff>()
     LaunchedEffect(sessionState) {
-        onAccountBoundaryChanged(sessionState.activeBindingOrNull())
+        val active = sessionState.activeBindingOrNull()
+        if (active != null || sessionState == AccountSessionState.SignedOut) {
+            imageHandoff.retireUnlessOwner(active?.asAccountBoundary())
+        }
+        onAccountBoundaryChanged(active)
     }
     val loadedUiExperience = uiExperience ?: return
     OpenTasksTheme(
@@ -482,32 +490,34 @@ private fun ActiveAppContent(
                 parameters = { parametersOf(owner) },
             )
         } else null
+        val imageGuard = remember(binding.boundaryEpoch) { TaskImageNavigationGuard() }
+        suspend fun awaitExternalNavigation() {
+            do {
+                review?.state?.first { !it.modalBusy }
+                imageGuard.awaitIdle()
+            } while (review?.state?.value?.modalBusy == true)
+        }
         suspend fun handleNotificationEvent(event: NotificationDeepLinkEvent) {
-            review?.state?.first { !it.modalBusy }
+            if (!event.matches(binding)) return
+            awaitExternalNavigation()
             if (event.eventId.startsWith(COUNTDOWN_ID_PREFIX)) {
                 event.countdownIdIfMatches(binding)?.let { countdownId ->
                     navController.navigate(Screen.CountdownDetail(countdownId))
                 }
                 return
             }
-            if (!event.matches(binding)) return
             navController.navigateToTab(Screen.Matrix)
             taskNotificationEvent = event
         }
         deepLinkNotificationEvent?.let { event ->
             LaunchedEffect(event) {
-                try {
-                    handleNotificationEvent(event)
-                } finally {
-                    onNotificationDeepLinkEventConsumed(event)
-                }
+                deliverNotificationEvent(event, ::handleNotificationEvent, onNotificationDeepLinkEventConsumed)
             }
         }
         LaunchedEffect(navController) {
             notificationDeepLinkEvent.collect { event ->
                 if (event != null) {
-                    if (event.matches(binding)) handleNotificationEvent(event)
-                    clearNotificationDeepLinkEvent(event)
+                    deliverNotificationEvent(event, ::handleNotificationEvent, ::clearNotificationDeepLinkEvent)
                 }
             }
         }
@@ -515,7 +525,7 @@ private fun ActiveAppContent(
         LaunchedEffect(widgetNavigationEvent?.id) {
             val event = widgetNavigationEvent ?: return@LaunchedEffect
             if (!event.matches(binding)) return@LaunchedEffect
-            review?.state?.first { !it.modalBusy }
+            awaitExternalNavigation()
             when (event.action) {
                 WidgetNavigationAction.CREATE_TASK -> navController.navigate(Screen.CreateTask())
                 WidgetNavigationAction.VIEW_LIST -> navController.navigateToTab(Screen.TaskList)
@@ -532,6 +542,7 @@ private fun ActiveAppContent(
             }
         }
         MainScreen(
+            imageGuard = imageGuard,
             review = review,
             navController = navController,
             backStack = backStack,
@@ -557,6 +568,32 @@ private data class BottomNavItem(
     val labelRes: StringResource,
     val isCalendar: Boolean = false,
 )
+
+internal suspend fun deliverNotificationEvent(
+    event: NotificationDeepLinkEvent,
+    handle: suspend (NotificationDeepLinkEvent) -> Unit,
+    consume: (NotificationDeepLinkEvent) -> Unit,
+) {
+    // A cancelled wait leaves the event available to the next collector.
+    handle(event)
+    consume(event)
+}
+
+/** Keep external events suspended through picker delivery and unsaved image review. */
+internal class TaskImageNavigationGuard {
+    private var owner: Any? = null
+    private var blocked by mutableStateOf<(() -> Boolean)?>(null)
+
+    fun register(entry: Any, guard: (() -> Boolean)?) {
+        if (guard == null && owner !== entry) return
+        owner = if (guard == null) null else entry
+        blocked = guard
+    }
+
+    suspend fun awaitIdle() {
+        snapshotFlow { blocked?.invoke() != true }.first { it }
+    }
+}
 
 private data class TaskFormBackHandler(
     val owner: Any,
@@ -665,6 +702,7 @@ private fun RecoveryEditorHost(
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun MainScreen(
+    imageGuard: TaskImageNavigationGuard,
     review: ConflictReviewViewModel?,
     navController: AppNavController,
     backStack: NavBackStack<NavKey>,
@@ -1458,8 +1496,6 @@ private fun MainScreen(
                         key = taskFormViewModelKey(screen),
                     )
                     val categories by taskFormViewModel.categories.collectAsState()
-                    val filteredCategories by taskFormViewModel.filteredCategories.collectAsState()
-                    val categorySearchQuery by taskFormViewModel.categorySearchQuery.collectAsState()
                     val pendingImages by taskFormViewModel.pendingImages.collectAsState()
                     val isSaving by taskFormViewModel.isSaving.collectAsState()
                     LaunchedEffect(taskFormViewModel) {
@@ -1553,8 +1589,8 @@ private fun MainScreen(
                         initialYear = screen.year,
                         currentDate = currentDate,
                         categories = categories,
-                        filteredCategories = filteredCategories,
-                        categorySearchQuery = categorySearchQuery,
+                        formModel = taskFormViewModel,
+                        onImageGuardChanged = imageGuard::register,
                         onCategorySearchQueryChange = {
                             taskFormViewModel.setCategorySearchQuery(it)
                         },
@@ -1666,8 +1702,6 @@ private fun MainScreen(
                         val editTaskImages by taskFormViewModel.editTaskImages.collectAsState()
                         val pendingImages by taskFormViewModel.pendingImages.collectAsState()
                         val categories by taskFormViewModel.categories.collectAsState()
-                        val filteredCategories by taskFormViewModel.filteredCategories.collectAsState()
-                        val categorySearchQuery by taskFormViewModel.categorySearchQuery.collectAsState()
                         val isSaving by taskFormViewModel.isSaving.collectAsState()
                         val pendingFormCompletion by taskFormViewModel.pendingFormCompletion.collectAsState()
                         val retainedFormDraft by taskFormViewModel.retainedFormDraft.collectAsState()
@@ -1679,8 +1713,8 @@ private fun MainScreen(
                             onOpenSourceNote = task.sourceNoteId?.let { noteId -> { navController.navigate(Screen.NoteTasks(noteId)) } },
                             currentDate = currentDate,
                             categories = categories,
-                            filteredCategories = filteredCategories,
-                            categorySearchQuery = categorySearchQuery,
+                            formModel = taskFormViewModel,
+                            onImageGuardChanged = imageGuard::register,
                             onCategorySearchQueryChange = {
                                 taskFormViewModel.setCategorySearchQuery(it)
                             },

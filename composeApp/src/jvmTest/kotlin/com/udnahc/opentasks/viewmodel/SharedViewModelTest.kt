@@ -22,6 +22,7 @@ import com.udnahc.opentasks.data.extensions.localToUtc
 import com.udnahc.opentasks.data.extensions.startOfDayLocalMillis
 import com.udnahc.opentasks.data.model.CalendarListDisplayModePreference
 import com.udnahc.opentasks.data.model.CalendarViewPreference
+import com.udnahc.opentasks.data.model.Category
 import com.udnahc.opentasks.data.model.CountingMode
 import com.udnahc.opentasks.data.model.CountdownType
 import com.udnahc.opentasks.data.model.RecurrenceType
@@ -34,6 +35,8 @@ import com.udnahc.opentasks.data.model.TaskStatus
 import com.udnahc.opentasks.data.notification.AllDayNotificationDismissalStore
 import com.udnahc.opentasks.data.notification.NotificationScheduler
 import com.udnahc.opentasks.data.notification.ReminderIdentity
+import com.udnahc.opentasks.data.repository.CategoryRepository
+import com.udnahc.opentasks.domain.action.category.AddCategoryAction
 import com.udnahc.opentasks.data.notification.ReminderKind
 import com.udnahc.opentasks.domain.action.countdown.AddCountdownAction
 import com.udnahc.opentasks.domain.action.countdown.DeleteCountdownAction
@@ -68,6 +71,7 @@ import com.udnahc.opentasks.domain.usecase.settings.ObserveCalendarViewPreferenc
 import com.udnahc.opentasks.domain.usecase.settings.ObserveTaskListViewModeUseCase
 import com.udnahc.opentasks.domain.usecase.settings.ObserveTaskSortOptionUseCase
 import com.udnahc.opentasks.domain.usecase.task.ObserveTaskByIdUseCase
+import com.udnahc.opentasks.domain.usecase.task.ObserveTaskOverviewCountsUseCase
 import com.udnahc.opentasks.domain.usecase.task.ObserveTasksByDayUseCase
 import com.udnahc.opentasks.domain.usecase.task.ObserveTasksForFilterUseCase
 import com.udnahc.opentasks.domain.usecase.task.ObserveTasksByPriorityUseCase
@@ -121,6 +125,38 @@ open class MainDispatcherRule(
 @OptIn(ExperimentalCoroutinesApi::class)
 class SharedViewModelTest : MainDispatcherRule() {
     private val dayStart = startOfDayLocalMillis(2026, 5, 4)
+
+    @Test
+    fun overviewNewListReportsRejectionAndOnlyAcknowledgesOneCommittedRetry() = runTest(dispatcher) {
+        val stored = FakeCategoryRepository()
+        var attempts = 0
+        val categories = object : CategoryRepository by stored {
+            override suspend fun insert(category: Category): Long {
+                if (++attempts == 1) error("Insert rejected")
+                return stored.insert(category)
+            }
+        }
+        val vm = TaskOverviewViewModel(
+            ObserveTaskOverviewCountsUseCase(FakeTaskRepository(), LocalDaySignal()),
+            ObserveAllCategoriesUseCase(categories), AddCategoryAction(categories),
+        )
+        vm.state.test {
+            awaitMatching { it.loadState == EditorLoadState.READY }
+            vm.addCategory("Work")
+            assertEquals(CategoryCreationState.SAVING, vm.creationState.value)
+            runCurrent()
+            assertEquals(CategoryCreationState.FAILED, vm.creationState.value)
+            assertTrue(stored.inserted.isEmpty())
+            vm.addCategory("Work")
+            vm.addCategory("Work")
+            assertEquals("Work", awaitMatching { it.lists.isNotEmpty() }.lists.single().category.name)
+            assertEquals(CategoryCreationState.CREATED, vm.creationState.value)
+            assertEquals(2, attempts)
+            vm.acknowledgeCreation()
+            assertEquals(CategoryCreationState.IDLE, vm.creationState.value)
+            cancelAndIgnoreRemainingEvents()
+        }
+    }
 
     @Test
     fun completedTodayUsesCompletionTimestampRatherThanDeadlineOrUpdatedTime() = runTest(dispatcher) {

@@ -25,6 +25,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
@@ -40,6 +41,7 @@ import com.udnahc.opentasks.data.model.Task
 import com.udnahc.opentasks.domain.usecase.task.ShortlistSuggestion
 import com.udnahc.opentasks.ui.theme.OpenTasksTheme
 import com.udnahc.opentasks.ui.theme.PrimaryBlue
+import com.udnahc.opentasks.viewmodel.EditorLoadState
 import com.udnahc.opentasks.viewmodel.ShortlistChooserState
 import com.udnahc.opentasks.viewmodel.ShortlistViewModel
 import com.udnahc.opentasks.viewmodel.ShortlistRow
@@ -75,12 +77,15 @@ fun ChooseShortlistTasksBottomSheet(
     ) {
         var showAllTasks by rememberSaveable { mutableStateOf(false) }
         val projection = remember(viewModel, showAllTasks) { viewModel.chooserState(showAllTasks) }
-        val state by projection.collectAsState(ShortlistChooserState())
+        val state by key(projection) {
+            projection.collectAsState(ShortlistChooserState(loadState = EditorLoadState.LOADING))
+        }
         ChooseShortlistTasksContent(
             showAllTasks = showAllTasks,
             onTabSelected = { showAllTasks = it },
             state = state,
             pendingTaskIds = pendingTaskIds,
+            onRetry = viewModel::retryLoad,
             onAdd = onAdd,
             onDone = onDismiss,
         )
@@ -95,6 +100,7 @@ internal fun ChooseShortlistTasksContent(
     pendingTaskIds: Set<String>,
     onAdd: (Task) -> Unit,
     onDone: () -> Unit,
+    onRetry: () -> Unit = {},
 ) {
     val dimens = OpenTasksTheme.dimens
     Column(
@@ -137,9 +143,11 @@ internal fun ChooseShortlistTasksContent(
                 }
             }
         }
+        val ready = state.loadState == EditorLoadState.READY
         val isEmpty = if (showAllTasks) state.allTasks.isEmpty() else state.suggestions.isEmpty()
+        EditorReadStatus(state.loadState, onRetry)
         LazyColumn(modifier = Modifier.fillMaxWidth().weight(1f, fill = false)) {
-            if (isEmpty) {
+            if (ready && isEmpty) {
                 item(key = "empty") {
                     Text(
                         text = stringResource(Res.string.shortlist_no_candidates),
@@ -150,7 +158,7 @@ internal fun ChooseShortlistTasksContent(
                 }
             } else if (showAllTasks) {
                 items(state.allTasks, key = { "all:${it.task.id}" }) { row ->
-                    CandidateRow(row, row.task.id in pendingTaskIds, onAdd)
+                    CandidateRow(row, ready && row.task.id !in pendingTaskIds, onAdd)
                 }
             } else {
                 state.suggestions.forEach { group ->
@@ -158,7 +166,7 @@ internal fun ChooseShortlistTasksContent(
                         SuggestionGroupHeader(group.suggestion)
                     }
                     items(group.rows, key = { "suggestion:${it.task.id}" }) { row ->
-                        CandidateRow(row, row.task.id in pendingTaskIds, onAdd)
+                        CandidateRow(row, ready && row.task.id !in pendingTaskIds, onAdd)
                     }
                 }
             }
@@ -202,7 +210,7 @@ private fun SuggestionGroupHeader(suggestion: ShortlistSuggestion) {
 @Composable
 private fun CandidateRow(
     row: ShortlistRow,
-    isPending: Boolean,
+    enabled: Boolean,
     onAdd: (Task) -> Unit,
 ) {
     val dimens = OpenTasksTheme.dimens
@@ -217,7 +225,7 @@ private fun CandidateRow(
         val addDescription = stringResource(Res.string.shortlist_add_task_description, row.task.title)
         TextButton(
             onClick = { onAdd(row.task) },
-            enabled = !isPending,
+            enabled = enabled,
             modifier = Modifier.semantics { contentDescription = addDescription },
         ) {
             Icon(

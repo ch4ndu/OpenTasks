@@ -1,6 +1,7 @@
 package com.udnahc.opentasks.viewmodel
 
 import androidx.compose.runtime.saveable.SaveableStateRegistry
+import com.udnahc.opentasks.data.attachment.PickedImage
 import com.udnahc.opentasks.data.auth.MutexAccountMutationGate
 import com.udnahc.opentasks.data.extensions.MILLIS_PER_HOUR
 import com.udnahc.opentasks.data.extensions.computeLocalMillis
@@ -9,6 +10,7 @@ import com.udnahc.opentasks.data.model.RecurrenceType
 import com.udnahc.opentasks.data.model.TaskCompletion
 import com.udnahc.opentasks.data.model.TaskStatus
 import com.udnahc.opentasks.data.notification.NotificationScheduler
+import com.udnahc.opentasks.data.repository.TaskRepository
 import com.udnahc.opentasks.data.sync.TaskSyncJournal
 import com.udnahc.opentasks.data.sync.adapters.receiveTask
 import com.udnahc.opentasks.data.sync.adapters.recordOwner
@@ -40,23 +42,53 @@ import kotlin.test.assertNotNull
 import kotlin.test.assertTrue
 
 class TaskFormViewModelTest : MainDispatcherRule() {
+    private fun editor(
+        tasks: TaskRepository,
+        gate: MutexAccountMutationGate,
+        attachments: FakeAttachmentRepository,
+    ): TaskFormViewModel {
+        val scheduler = ScheduleTaskRemindersAction(NotificationScheduler(), tasks)
+        val categories = FakeCategoryRepository()
+        val files = FakeAttachmentFileStorage()
+        return TaskFormViewModel(
+            ObserveTaskByIdUseCase(tasks), ObserveAllCategoriesUseCase(categories),
+            AddTaskAction(tasks, scheduler), UpdateTaskAction(tasks, scheduler),
+            DeleteTaskAction(tasks, files, scheduler, mutationGate = gate),
+            ObserveTaskImagesUseCase(attachments), AddTaskImageAction(attachments, files, gate),
+            RemoveTaskImageAction(attachments, files, gate), AddCategoryAction(categories),
+            ioDispatcher = dispatcher, setTaskShortlistedAction = SetTaskShortlistedAction(tasks),
+        )
+    }
+
+    @Test
+    fun unchangedFormStillPersistsAnImageThroughTheRoomTaskWriter() = runTest(dispatcher) {
+        withRecords { db ->
+            val gate = MutexAccountMutationGate()
+            val tasks = db.taskWriter(gate)
+            val attachments = FakeAttachmentRepository()
+            val model = editor(tasks, gate, attachments)
+            val task = testTask()
+            db.receiveTask(task.toTaskRecord(), 1)
+            val opening = assertNotNull(tasks.getTaskById(task.id))
+            val image = PickedImage("only.jpg", byteArrayOf(1))
+            model.setTaskId(task.id)
+            model.addPendingImage(image)
+            model.saveExistingTask(task.id, opening.toTaskFormData().copy(pendingImages = listOf(image)))
+            model.isSaving.first { !it }
+            assertTrue(model.saveEvent.value is TaskFormSaveEvent.Saved)
+            val inserted = attachments.inserted.single()
+            assertEquals(task.id, inserted.ownerId)
+            assertEquals(inserted, attachments.getByIdAnyState(inserted.id))
+            assertTrue(model.pendingImages.value.isEmpty())
+        }
+    }
+
     @Test
     fun creditedOccurrenceClearsTheSeriesChoiceAndCanAdvanceWithoutRewritingHistory() = runTest(dispatcher) {
         withRecords { db ->
             val gate = MutexAccountMutationGate()
             val tasks = db.taskWriter(gate)
-            val scheduler = ScheduleTaskRemindersAction(NotificationScheduler(), tasks)
-            val categories = FakeCategoryRepository()
-            val attachments = FakeAttachmentRepository()
-            val files = FakeAttachmentFileStorage()
-            val model = TaskFormViewModel(
-                ObserveTaskByIdUseCase(tasks), ObserveAllCategoriesUseCase(categories),
-                AddTaskAction(tasks, scheduler), UpdateTaskAction(tasks, scheduler),
-                DeleteTaskAction(tasks, files, scheduler, mutationGate = gate),
-                ObserveTaskImagesUseCase(attachments), AddTaskImageAction(attachments, files, gate),
-                RemoveTaskImageAction(attachments, files, gate), AddCategoryAction(categories),
-                ioDispatcher = dispatcher, setTaskShortlistedAction = SetTaskShortlistedAction(tasks),
-            )
+            val model = editor(tasks, gate, FakeAttachmentRepository())
             val january = computeLocalMillis(2026, 1, 31, 9)
             val february = computeLocalMillis(2026, 2, 28, 9)
             val march = computeLocalMillis(2026, 3, 31, 9)

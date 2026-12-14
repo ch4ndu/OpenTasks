@@ -30,6 +30,8 @@ import com.udnahc.opentasks.ui.util.PlatformBackHandler
 import com.udnahc.opentasks.ui.theme.OpenTasksTheme
 import com.udnahc.opentasks.ui.theme.WindowSizeCategory
 import com.udnahc.opentasks.viewmodel.NoteListItem
+import com.udnahc.opentasks.viewmodel.NoteLoadState
+import com.udnahc.opentasks.viewmodel.NoteRead
 import opentasks.composeapp.generated.resources.*
 import org.jetbrains.compose.resources.painterResource
 import org.jetbrains.compose.resources.stringResource
@@ -40,6 +42,7 @@ internal fun ReimaginedNotesLibrary(
     notes: List<NoteListItem>, query: String, onQuery: (String) -> Unit,
     onNote: (Note) -> Unit, onCreate: (String) -> Unit, onSettings: () -> Unit,
     isRefreshing: Boolean = false, syncEnabled: Boolean = true, onRefresh: () -> Unit = {},
+    loadState: NoteLoadState = NoteLoadState.READY, onRetry: () -> Unit = {},
     controls: @Composable () -> Unit = {},
 ) {
     val d = OpenTasksTheme.dimens
@@ -63,6 +66,7 @@ internal fun ReimaginedNotesLibrary(
             },
         )
         controls()
+        NoteReadStatus(loadState, onRetry)
         SyncPullToRefresh(isRefreshing = isRefreshing, enabled = syncEnabled, onRefresh = onRefresh, modifier = Modifier.fillMaxWidth().weight(1f)) {
             Column(Modifier.fillMaxSize()) {
                 if (!searchOpen) {
@@ -71,7 +75,7 @@ internal fun ReimaginedNotesLibrary(
                         TextButton(onClick = { onCreate(capture); capture = "" }, enabled = capture.isNotBlank()) { Text(stringResource(Res.string.note_capture)) }
                     }
                 }
-                if (notes.isEmpty()) {
+                if (notes.isEmpty() && loadState == NoteLoadState.READY) {
                     Column(Modifier.fillMaxSize(), verticalArrangement = Arrangement.Center, horizontalAlignment = Alignment.CenterHorizontally) {
                         Text(stringResource(if (query.isBlank()) Res.string.empty_notes else Res.string.notes_no_matches))
                         TextButton(onClick = { if (query.isBlank()) onCreate("") else onQuery("") }) { Text(stringResource(if (query.isBlank()) Res.string.note_new else Res.string.clear_filter)) }
@@ -82,7 +86,9 @@ internal fun ReimaginedNotesLibrary(
                         modifier = Modifier.weight(1f),
                         contentPadding = PaddingValues(d.paddingLarge),
                     ) {
-                        items(notes, key = { it.note.id }) { item -> NoteCard(item) { onNote(item.note) } }
+                        items(notes, key = { it.note.id }) { item ->
+                            NoteCard(item, enabled = loadState == NoteLoadState.READY) { onNote(item.note) }
+                        }
                     }
                 }
             }
@@ -192,7 +198,7 @@ internal fun ReimaginedNotesWorkspace(
             .padding(start = if (wide && !focus) d.reimaginedRailWidth else 0.dp, bottom = if (!wide && !focus) d.fabAreaBottom else 0.dp)
             .statusBarsPadding().navigationBarsPadding().imePadding()) {
             if (OpenTasksTheme.windowSizeCategory == WindowSizeCategory.EXPANDED && !focus) {
-                WorkspaceLibrary(library, note?.id) { target -> requestLeave { onSelectNote(target) } }
+                WorkspaceLibrary(library, organizationModel, note?.id) { target -> requestLeave { onSelectNote(target) } }
             }
             Column(Modifier.weight(1f).fillMaxHeight().padding(horizontal = if (focus && wide) d.paddingXXLarge else d.paddingMedium)) {
                 OpenTasksTopBar(
@@ -237,7 +243,7 @@ internal fun ReimaginedNotesWorkspace(
                 )
                 FormattingToolbar(richTextState = rich, enabled = !isBusy, modifier = Modifier.fillMaxWidth())
                 if (!focus && onSaveAndOpenTasks != null && !isMissing) {
-                    LinkedTasksFooter(linkedTasks, linkedTaskPreview, isBusy, onLinkedTaskComplete) {
+                    LinkedTasksFooter(linkedTasks, linkedTaskPreview, organizationModel, note?.id, isBusy, onLinkedTaskComplete) {
                         pendingTitle = title
                         pendingHtml = rich.toHtml()
                         pendingOrganization = organization
@@ -266,15 +272,25 @@ internal fun ReimaginedNotesWorkspace(
 @Composable
 private fun WorkspaceLibrary(
     library: StateFlow<List<NoteListItem>>,
+    model: NoteViewModel?,
     selectedNoteId: String?,
     onSelectNote: (Note) -> Unit,
 ) {
     val d = OpenTasksTheme.dimens
-    val libraryItems by library.collectAsState()
-    LazyColumn(Modifier.width(d.libraryColumnWidth).fillMaxHeight().background(MaterialTheme.colorScheme.background), contentPadding = PaddingValues(d.paddingMedium)) {
-        item { Text(stringResource(Res.string.notes), style = MaterialTheme.typography.titleLarge, modifier = Modifier.padding(d.paddingLarge)) }
-        items(libraryItems, key = { it.note.id }) { item ->
-            NoteCard(item) { if (item.note.id != selectedNoteId) onSelectNote(item.note) }
+    val read = if (model != null) model.libraryRead.collectAsState().value
+        else NoteRead(library.collectAsState().value, NoteLoadState.READY)
+    Column(Modifier.width(d.libraryColumnWidth).fillMaxHeight().background(MaterialTheme.colorScheme.background).padding(d.paddingMedium)) {
+        Text(stringResource(Res.string.notes), style = MaterialTheme.typography.titleLarge, modifier = Modifier.padding(d.paddingLarge))
+        NoteReadStatus(read.state) { model?.retryLibrary() }
+        if (read.state == NoteLoadState.READY && read.value.isNullOrEmpty()) {
+            Text(stringResource(Res.string.empty_notes), modifier = Modifier.padding(d.paddingLarge))
+        }
+        LazyColumn {
+            items(read.value.orEmpty(), key = { it.note.id }) { item ->
+                NoteCard(item, enabled = read.state == NoteLoadState.READY) {
+                    if (item.note.id != selectedNoteId) onSelectNote(item.note)
+                }
+            }
         }
     }
 }
@@ -283,20 +299,34 @@ private fun WorkspaceLibrary(
 private fun LinkedTasksFooter(
     linkedTasks: StateFlow<List<Task>>,
     linkedTaskPreview: StateFlow<List<Task>>,
+    model: NoteViewModel?,
+    noteId: String?,
     isBusy: Boolean,
     onLinkedTaskComplete: (Task) -> Unit,
     onSaveAndOpenTasks: () -> Unit,
 ) {
-    val linkedTaskCount = linkedTasks.collectAsState().value.size
-    val linkedPreview by linkedTaskPreview.collectAsState()
+    val read = model?.linkedTaskRead?.collectAsState()?.value
+    // Selection can trail the editor request by a frame. Never offer the previous note's tasks.
+    val current = read?.value?.takeIf { it.noteId == noteId }
+    val state = when {
+        model == null -> NoteLoadState.READY
+        read?.state == NoteLoadState.ERROR -> NoteLoadState.ERROR
+        read == null || current == null -> NoteLoadState.LOADING
+        else -> read.state
+    }
+    val linkedTaskCount = if (model == null) linkedTasks.collectAsState().value.size else current?.tasks?.size
+    val linkedPreview = if (model == null) linkedTaskPreview.collectAsState().value else current?.preview.orEmpty()
     HorizontalDivider()
+    NoteReadStatus(state) { model?.retryLinkedTasks() }
     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-        Text(stringResource(Res.string.note_linked_count, linkedTaskCount), style = MaterialTheme.typography.labelLarge, modifier = Modifier.weight(1f))
+        if (linkedTaskCount != null && (linkedTaskCount > 0 || state == NoteLoadState.READY)) {
+            Text(stringResource(Res.string.note_linked_count, linkedTaskCount), style = MaterialTheme.typography.labelLarge, modifier = Modifier.weight(1f))
+        }
         TextButton(onClick = onSaveAndOpenTasks, enabled = !isBusy) { Text(stringResource(Res.string.note_save_open_tasks)) }
     }
     linkedPreview.forEach { task ->
         Row(verticalAlignment = Alignment.CenterVertically) {
-            Checkbox(checked = task.status == TaskStatus.DONE, onCheckedChange = { onLinkedTaskComplete(task) }, enabled = !isBusy)
+            Checkbox(checked = task.status == TaskStatus.DONE, onCheckedChange = { onLinkedTaskComplete(task) }, enabled = !isBusy && state == NoteLoadState.READY)
             Text(task.title, style = MaterialTheme.typography.bodyMedium, maxLines = 2)
         }
     }

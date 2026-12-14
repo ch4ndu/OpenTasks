@@ -5,6 +5,17 @@ import androidx.compose.ui.use
 import androidx.lifecycle.viewModelScope
 import app.cash.turbine.test
 import com.udnahc.opentasks.data.attachment.AttachmentFilePolicy
+import com.udnahc.opentasks.data.attachment.AttachmentFileStorage
+import com.udnahc.opentasks.data.auth.asAccountBoundary
+import com.udnahc.opentasks.data.model.Attachment
+import com.udnahc.opentasks.data.model.Category
+import com.udnahc.opentasks.data.repository.AttachmentRepository
+import com.udnahc.opentasks.data.repository.CategoryRepository
+import com.udnahc.opentasks.data.repository.CategoryRepositoryImpl
+import com.udnahc.opentasks.data.sync.SyncTrigger
+import com.udnahc.opentasks.testutil.testAttachment
+import com.udnahc.opentasks.ui.util.TaskImageRead
+import kotlinx.coroutines.CompletableDeferred
 import com.udnahc.opentasks.data.attachment.PickedImage
 import com.udnahc.opentasks.data.model.StoredTaskRange
 import com.udnahc.opentasks.data.model.TaskEditorSnapshot
@@ -87,6 +98,7 @@ import kotlinx.coroutines.flow.emitAll
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.test.UnconfinedTestDispatcher
 import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.advanceUntilIdle
 import kotlinx.coroutines.test.runCurrent
@@ -208,6 +220,177 @@ class FormViewModelTest : MainDispatcherRule() {
             assertEquals(listOf("work"), awaitMatching { it.map { category -> category.id } == listOf("work") }.map { it.id })
             cancelAndIgnoreRemainingEvents()
         }
+    }
+
+    @Test
+    fun editorReadsRetainRowsOnFailureAndRetryToAnEmptySuccess() = runTest(dispatcher) {
+        val category = testCategory()
+        val image = testAttachment()
+        var fail = true
+        val lists = object : CategoryRepository by FakeCategoryRepository() {
+            override fun getAllCategories() = flow<List<Category>> {
+                if (fail) {
+                    emit(listOf(category))
+                    error("lists")
+                }
+                emit(emptyList())
+            }
+        }
+        val images = object : AttachmentRepository by FakeAttachmentRepository() {
+            override fun observeForOwner(ownerType: String, ownerId: String, kind: String) = flow<List<Attachment>> {
+                if (fail) {
+                    emit(listOf(image))
+                    error("images")
+                }
+                emit(emptyList())
+            }
+        }
+        val model = taskFormViewModel(categoryRepository = lists, attachmentRepository = images)
+        model.setTaskId(image.ownerId)
+        assertEquals(EditorLoadState.LOADING, model.categoryLoadState.value)
+        assertEquals(EditorLoadState.LOADING, model.imageLoadState.value)
+        // Sample at publication, before the scheduler can drain any queued row updates.
+        val observer = UnconfinedTestDispatcher(testScheduler)
+        backgroundScope.launch(observer) {
+            model.categoryLoadState.collect { state ->
+                if (state != EditorLoadState.LOADING) {
+                    assertEquals(if (fail) listOf(category) else emptyList(), model.categories.value)
+                }
+            }
+        }
+        backgroundScope.launch(observer) {
+            model.imageLoadState.collect { state ->
+                if (state != EditorLoadState.LOADING) {
+                    assertEquals(if (fail) listOf(image) else emptyList(), model.editTaskImages.value)
+                }
+            }
+        }
+        backgroundScope.launch { model.categories.collect() }
+        backgroundScope.launch { model.editTaskImages.collect() }
+        runCurrent()
+        assertEquals(EditorLoadState.ERROR, model.categoryLoadState.value)
+        assertEquals(EditorLoadState.ERROR, model.imageLoadState.value)
+        assertEquals(listOf(category), model.categories.value)
+        assertEquals(listOf(image), model.editTaskImages.value)
+        fail = false
+        model.retryCategories()
+        model.retryImages()
+        runCurrent()
+        assertEquals(EditorLoadState.READY, model.categoryLoadState.value)
+        assertEquals(EditorLoadState.READY, model.imageLoadState.value)
+        assertTrue(model.categories.value.isEmpty())
+        assertTrue(model.editTaskImages.value.isEmpty())
+    }
+
+    @Test
+    fun categoryCreationReleasesCancellationAndRetriesOnlyAnUncommittedInsert() = runTest(dispatcher) {
+        withRecords { db ->
+            val trigger = object : SyncTrigger {
+                override suspend fun triggerSync(): Unit = error("after commit")
+            }
+            val stored = CategoryRepositoryImpl(db.categoryDao(), trigger, dispatcher, MutexAccountMutationGate(), db)
+            var attempts = 0
+            val lists = object : CategoryRepository by stored {
+                override suspend fun insert(category: Category): Long = when (++attempts) {
+                    1 -> throw CancellationException()
+                    2 -> error("before commit")
+                    else -> stored.insert(category)
+                }
+            }
+            val model = taskFormViewModel(categoryRepository = lists)
+            model.addCategory("Work")
+            runCurrent()
+            assertEquals(CategoryCreationState.IDLE, model.categoryCreationState.value)
+            model.addCategory("Work")
+            model.addCategory("Work")
+            assertEquals(CategoryCreationState.SAVING, model.categoryCreationState.value)
+            runCurrent()
+            assertEquals(CategoryCreationState.FAILED, model.categoryCreationState.value)
+            model.addCategory("Work")
+            assertEquals(CategoryCreationState.CREATED, model.categoryCreationState.first { it != CategoryCreationState.SAVING })
+            assertEquals(1, db.categoryDao().getAllCategoriesOnce().count { it.name == "Work" })
+            model.acknowledgeCategoryCreation()
+            assertEquals(CategoryCreationState.IDLE, model.categoryCreationState.value)
+        }
+    }
+
+    @Test
+    fun removingAnImageCanRetryAfterRejectionAndKeepsTheTombstoneOnCleanupError() = runTest(dispatcher) {
+        val image = testAttachment()
+        val stored = FakeAttachmentRepository(listOf(image))
+        var reject = true
+        val images = object : AttachmentRepository by stored {
+            override suspend fun tombstone(id: String): Attachment? {
+                if (reject) error("before commit")
+                return stored.tombstone(id)
+            }
+        }
+        val files = object : AttachmentFileStorage by FakeAttachmentFileStorage() {
+            override suspend fun delete(path: String): Unit = error("after commit")
+        }
+        val model = taskFormViewModel(attachmentRepository = images, attachmentFileStorage = files)
+        model.removeTaskImage(image)
+        runCurrent()
+        val failure = assertNotNull(model.taskMutationFailureEvent.value)
+        assertEquals(TaskMutationFailureReason.OPERATION_FAILED, failure.reason)
+        assertTrue(model.consumeTaskMutationFailureEvent(failure))
+        assertEquals(image, stored.getByIdAnyState(image.id))
+        reject = false
+        model.removeTaskImage(image)
+        runCurrent()
+        assertTrue(stored.updated.single().isDeleted)
+        assertEquals(null, model.taskMutationFailureEvent.value)
+    }
+
+    @Test
+    fun imageReadOwnsAdmissionThroughDeliveryAndIgnoresCancelledResults() = runTest(dispatcher) {
+        val read = TaskImageRead(this)
+        val late = CompletableDeferred<PickedImage>()
+        val current = CompletableDeferred<PickedImage>()
+        val delivered = mutableListOf<String>()
+        val picked: (PickedImage) -> Unit = {
+            assertTrue(read.isBusy)
+            delivered += it.id
+        }
+        val failed: () -> Unit = { delivered += "error" }
+        read.start(picked, failed) { late.await() }
+        assertTrue(read.isBusy)
+        read.start(picked, failed) { error("duplicate") }
+        read.cancel()
+        assertFalse(read.isBusy)
+        read.start(picked, failed) { current.await() }
+        late.complete(PickedImage("old.jpg", byteArrayOf(1), "old"))
+        runCurrent()
+        assertTrue(read.isBusy)
+        current.complete(PickedImage("new.jpg", byteArrayOf(2), "new"))
+        runCurrent()
+        assertFalse(read.isBusy)
+        read.start(picked, failed) { null }
+        assertFalse(read.isBusy)
+        read.start(picked, failed) { error("read failed") }
+        assertFalse(read.isBusy)
+        assertEquals(listOf("new", "error"), delivered)
+    }
+
+    @Test
+    fun imageHandoffIsOneShotAndCannotSurviveAnUnmatchedEntryOrAccountChange() {
+        val handoff = PendingTaskImageHandoff()
+        val owner = CacheBinding("project", "project", "owner", 1, 7, CacheMode.FIREBASE).asAccountBoundary()
+        val changed = owner.copy(boundaryEpoch = 8)
+        val images = listOf(PickedImage("test.jpg", byteArrayOf(1)))
+        handoff.put("task", images, owner)
+        assertTrue(handoff.take("task", changed).isEmpty())
+        assertTrue(handoff.take("task", owner).isEmpty())
+        handoff.put("task", images, owner)
+        assertTrue(handoff.take("other", owner).isEmpty())
+        assertTrue(handoff.take("task", owner).isEmpty())
+        handoff.put("task", images, owner)
+        handoff.retireUnlessOwner(changed)
+        assertTrue(handoff.take("task", owner).isEmpty())
+        handoff.put("task", images, owner)
+        handoff.retireUnlessOwner(owner)
+        assertEquals(images, handoff.take("task", owner))
+        assertTrue(handoff.take("task", owner).isEmpty())
     }
 
     @Test
@@ -417,11 +600,19 @@ class FormViewModelTest : MainDispatcherRule() {
         val second = PickedImage("same.jpg", ByteArray(8), id = "second")
 
         viewModel.addPendingImage(first)
-        viewModel.addPendingImage(second)
+        viewModel.addPendingImage(first.copy(fileName = "duplicate.jpg"))
+        assertEquals(listOf(first), viewModel.pendingImages.value)
+        viewModel.addPendingImage(second, limit = 15)
+        assertTrue(viewModel.pendingImageLimitReached.value)
+        assertEquals(listOf(first), viewModel.pendingImages.value)
+        viewModel.dismissPendingImageLimit()
+        viewModel.addPendingImage(second, limit = 16)
+        assertFalse(viewModel.pendingImageLimitReached.value)
+        assertEquals(listOf(first, second), viewModel.pendingImages.value)
         viewModel.removePendingImage(first)
-
-        assertEquals(listOf("second"), viewModel.pendingImages.value.map { it.id })
-        assertFalse(viewModel.pendingImages.value.any { it.id == "first" })
+        assertEquals(listOf(second), viewModel.pendingImages.value)
+        viewModel.addPendingImage(first, limit = 16)
+        assertEquals(listOf(second, first), viewModel.pendingImages.value)
     }
 
     @Test
@@ -870,6 +1061,12 @@ class FormViewModelTest : MainDispatcherRule() {
                 val replacement = binding.copy(serverInstanceId = "instance-b")
                 account.publishState(session.copy(binding = replacement))
                 store.setBinding(replacement)
+                model.addCategory("Stale")
+                runCurrent()
+                assertEquals(CategoryCreationState.FAILED, model.categoryCreationState.value)
+                model.removeTaskImage(testAttachment())
+                runCurrent()
+                assertEquals(TaskMutationFailureReason.BOUNDARY_CHANGED, model.taskMutationFailureEvent.value?.reason)
                 model.saveExistingTask(task.id, form.copy(title = "Stale callback"))
                 val rejected = model.saveEvent.filterNotNull().first()
                 assertTrue(rejected is TaskFormSaveEvent.Error && rejected.error is AccountBoundaryRejectedException)
@@ -1223,9 +1420,9 @@ class FormViewModelTest : MainDispatcherRule() {
 
     private fun taskFormViewModel(
         taskRepository: TaskRepository = FakeTaskRepository(),
-        categoryRepository: FakeCategoryRepository = FakeCategoryRepository(),
-        attachmentRepository: FakeAttachmentRepository = FakeAttachmentRepository(),
-        attachmentFileStorage: FakeAttachmentFileStorage = FakeAttachmentFileStorage(),
+        categoryRepository: CategoryRepository = FakeCategoryRepository(),
+        attachmentRepository: AttachmentRepository = FakeAttachmentRepository(),
+        attachmentFileStorage: AttachmentFileStorage = FakeAttachmentFileStorage(),
         pendingTaskImageHandoff: PendingTaskImageHandoff = PendingTaskImageHandoff(),
         accountBoundaryExecutor: AccountBoundaryExecutor? = null,
     ): TaskFormViewModel {

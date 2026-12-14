@@ -1,23 +1,25 @@
 package com.udnahc.opentasks.domain.attachment
 
 import com.udnahc.opentasks.data.attachment.PickedImage
-import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.sync.withLock
+import com.udnahc.opentasks.data.auth.AccountBoundary
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.getAndUpdate
+import kotlinx.coroutines.flow.update
 
-/** Transfers retryable image input from the create result to the edit form. */
+/** Only the next edit entry can claim a failed create's images. */
 class PendingTaskImageHandoff {
-    private val imagesByTaskId = mutableMapOf<String, List<PickedImage>>()
-    private val mutex = Mutex()
+    private data class Transfer(val taskId: String, val owner: AccountBoundary?, val images: List<PickedImage>)
 
-    suspend fun put(taskId: String, images: List<PickedImage>) = mutex.withLock {
-        if (images.isEmpty()) {
-            imagesByTaskId.remove(taskId)
-        } else {
-            imagesByTaskId[taskId] = images
-        }
+    private val pending = MutableStateFlow<Transfer?>(null)
+
+    fun put(taskId: String, images: List<PickedImage>, owner: AccountBoundary? = null) {
+        pending.value = if (images.isEmpty()) null else Transfer(taskId, owner, images)
     }
 
-    suspend fun take(taskId: String): List<PickedImage> = mutex.withLock {
-        imagesByTaskId.remove(taskId).orEmpty()
+    fun take(taskId: String, owner: AccountBoundary? = null): List<PickedImage> =
+        pending.getAndUpdate { null }?.takeIf { it.taskId == taskId && it.owner == owner }?.images.orEmpty()
+
+    fun retireUnlessOwner(current: AccountBoundary?) {
+        pending.update { transfer -> transfer?.takeIf { current != null && current == it.owner } }
     }
 }

@@ -42,7 +42,6 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.Alignment
@@ -58,6 +57,7 @@ import com.udnahc.opentasks.ui.theme.OpenTasksTheme
 import com.udnahc.opentasks.ui.theme.PrimaryBlue
 import com.udnahc.opentasks.ui.theme.PriorityHigh
 import com.udnahc.opentasks.ui.theme.StarGold
+import com.udnahc.opentasks.viewmodel.EditorLoadState
 import com.udnahc.opentasks.viewmodel.ListCount
 import com.udnahc.opentasks.viewmodel.SmartViewCount
 import com.udnahc.opentasks.viewmodel.TaskOverviewState
@@ -79,6 +79,7 @@ import opentasks.composeapp.generated.resources.ic_schedule
 import opentasks.composeapp.generated.resources.ic_star
 import opentasks.composeapp.generated.resources.new_list
 import opentasks.composeapp.generated.resources.shortlist
+import opentasks.composeapp.generated.resources.shortlist_empty
 import opentasks.composeapp.generated.resources.shortlist_remaining
 import opentasks.composeapp.generated.resources.shortlist_subtitle
 import opentasks.composeapp.generated.resources.starred
@@ -111,22 +112,25 @@ fun TaskOverviewScreen(
     onModalBusyChanged: (Boolean) -> Unit = {},
 ) {
     val state by viewModel.state.collectAsState()
-    var showNewListDialog by remember { mutableStateOf(false) }
+    var showNewListDialog by rememberSaveable { mutableStateOf(false) }
     var showShortlistChooser by rememberSaveable { mutableStateOf(false) }
     val shortlistState = if (isReimagined && shortlistViewModel != null) shortlistViewModel.uiState.collectAsState().value else null
     val pendingSeries = if (isReimagined && shortlistViewModel != null) shortlistViewModel.taskPendingSeriesChoice.collectAsState().value else null
-    ModalBusyEffect(showNewListDialog || showShortlistChooser || pendingSeries != null, onModalBusyChanged)
+    val showSeriesChoice = pendingSeries != null && shortlistState?.loadState == EditorLoadState.READY
+    ModalBusyEffect(showNewListDialog || showShortlistChooser || showSeriesChoice, onModalBusyChanged)
 
     if (isReimagined && shortlistViewModel != null) {
         if (showShortlistChooser) {
             val pendingIds by shortlistViewModel.pendingTaskIds.collectAsState()
             ChooseShortlistTasksBottomSheet(shortlistViewModel, pendingIds, { shortlistViewModel.setShortlisted(it.id, true) }, { showShortlistChooser = false })
         }
-        if (pendingSeries != null) CompleteSeriesDialog(shortlistViewModel::completeOccurrence, shortlistViewModel::completeSeries, shortlistViewModel::dismissSeriesChoice)
+        if (showSeriesChoice) CompleteSeriesDialog(shortlistViewModel::completeOccurrence, shortlistViewModel::completeSeries, shortlistViewModel::dismissSeriesChoice)
         TaskMutationFailureEffect(shortlistViewModel.taskMutationFailureEvent, shortlistViewModel::consumeTaskMutationFailureEvent, onTaskMutationFailure)
     }
     TaskOverviewContent(
         shortlistState = shortlistState,
+        onRetryShortlist = { shortlistViewModel?.retryLoad() },
+        onRetry = viewModel::retryLoad,
         onChooseShortlist = { showShortlistChooser = true },
         onTaskClick = onTaskClick,
         onCompleteShortlistTask = { shortlistViewModel?.toggleComplete(it) },
@@ -144,12 +148,12 @@ fun TaskOverviewScreen(
     )
 
     if (showNewListDialog) {
+        val creationState by viewModel.creationState.collectAsState()
         AddCategoryDialog(
             onDismiss = { showNewListDialog = false },
-            onConfirm = { name ->
-                viewModel.addCategory(name)
-                showNewListDialog = false
-            },
+            onConfirm = viewModel::addCategory,
+            creationState = creationState,
+            onAcknowledge = viewModel::acknowledgeCreation,
         )
     }
 }
@@ -171,8 +175,11 @@ internal fun TaskOverviewContent(
     isRefreshing: Boolean = false,
     syncEnabled: Boolean = true,
     onRefresh: () -> Unit = {},
+    onRetry: () -> Unit = {},
+    onRetryShortlist: () -> Unit = {},
 ) {
     val dimens = OpenTasksTheme.dimens
+    val ready = state.loadState == EditorLoadState.READY
     val density = LocalDensity.current
     val statusBarHeight = with(density) { WindowInsets.statusBars.getTop(this).toDp() }
     val navBarHeight = with(density) { WindowInsets.navigationBars.getBottom(this).toDp() }
@@ -204,22 +211,37 @@ internal fun TaskOverviewContent(
                     horizontalArrangement = Arrangement.spacedBy(dimens.spacerXLarge),
                     verticalArrangement = Arrangement.spacedBy(dimens.spacerXLarge),
                 ) {
-                    item(key = "shortlist", span = { GridItemSpan(maxLineSpan) }) {
-                        ShortlistCard(
-                            remaining = state.shortlistCount,
-                            onClick = { onViewClick(TaskListFilter.Shortlist) },
-                        )
+                    if (!ready) {
+                        item(key = "overview_status", span = { GridItemSpan(maxLineSpan) }) {
+                            EditorReadStatus(state.loadState, onRetry)
+                        }
+                    }
+                    if (state.smartViews.isNotEmpty()) {
+                        item(key = "shortlist", span = { GridItemSpan(maxLineSpan) }) {
+                            ShortlistCard(
+                                remaining = state.shortlistCount,
+                                enabled = ready,
+                                onClick = { onViewClick(TaskListFilter.Shortlist) },
+                            )
+                        }
                     }
                     if (shortlistState != null) {
+                        val shortlistReady = shortlistState.loadState == EditorLoadState.READY
                         item(key = "shortlist_actions", span = { GridItemSpan(maxLineSpan) }) {
                             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
                                 TextButton(onClick = onChooseShortlist) { Text(stringResource(Res.string.shortlist_choose_tasks)) }
                                 TextButton(onClick = { onViewClick(TaskListFilter.Shortlist) }) { Text(stringResource(Res.string.shortlist_open)) }
                             }
                         }
+                        if (!shortlistReady || shortlistState.toTackle.isEmpty()) {
+                            item(key = "shortlist_status", span = { GridItemSpan(maxLineSpan) }) {
+                                if (shortlistReady) Text(stringResource(Res.string.shortlist_empty))
+                                else EditorReadStatus(shortlistState.loadState, onRetryShortlist)
+                            }
+                        }
                         items(shortlistState.toTackle, key = { "shortlisted:${it.task.id}" }, span = { GridItemSpan(maxLineSpan) }) { row ->
-                            Row(Modifier.fillMaxWidth().clickable { onTaskClick(row.task) }, verticalAlignment = Alignment.CenterVertically) {
-                                TaskCheckboxButton(row.task.status == TaskStatus.DONE, MaterialTheme.colorScheme.primary, { onCompleteShortlistTask(row.task) })
+                            Row(Modifier.fillMaxWidth().clickable(enabled = shortlistReady) { onTaskClick(row.task) }, verticalAlignment = Alignment.CenterVertically) {
+                                if (shortlistReady) TaskCheckboxButton(row.task.status == TaskStatus.DONE, MaterialTheme.colorScheme.primary, { onCompleteShortlistTask(row.task) })
                                 Column(Modifier.weight(1f)) {
                                     Text(row.task.title, style = MaterialTheme.typography.bodyLarge, maxLines = 2, overflow = TextOverflow.Ellipsis)
                                     ShortlistMetaText(row)
@@ -229,7 +251,7 @@ internal fun TaskOverviewContent(
                         item(key = "views_header", span = { GridItemSpan(maxLineSpan) }) { ReimaginedSectionLabel(stringResource(Res.string.your_views)) }
                     }
                     items(state.smartViews, key = { "view:${it.filter}" }) { view ->
-                        SmartViewTile(view = view, onClick = { onViewClick(view.filter) })
+                        SmartViewTile(view = view, enabled = ready, onClick = { onViewClick(view.filter) })
                     }
                     item(key = "workflow_actions", span = { GridItemSpan(maxLineSpan) }) {
                         if (isReimagined) {
@@ -255,6 +277,7 @@ internal fun TaskOverviewContent(
                     ) { list ->
                         ListCountRow(
                             list = list,
+                            enabled = ready,
                             onClick = { onViewClick(TaskListFilter.Category(list.category.id)) },
                         )
                     }
@@ -273,11 +296,13 @@ internal fun TaskOverviewContent(
 @Composable
 private fun SmartViewTile(
     view: SmartViewCount,
+    enabled: Boolean,
     onClick: () -> Unit,
 ) {
     val dimens = OpenTasksTheme.dimens
     Surface(
         onClick = onClick,
+        enabled = enabled,
         shape = RoundedCornerShape(dimens.cornerXLarge),
         color = MaterialTheme.colorScheme.surface,
         modifier = Modifier.fillMaxWidth(),
@@ -314,11 +339,13 @@ private fun SmartViewTile(
 @Composable
 private fun ShortlistCard(
     remaining: Int,
+    enabled: Boolean,
     onClick: () -> Unit,
 ) {
     val dimens = OpenTasksTheme.dimens
     Surface(
         onClick = onClick,
+        enabled = enabled,
         shape = RoundedCornerShape(dimens.cornerXLarge),
         color = MaterialTheme.colorScheme.surface,
         modifier = Modifier.fillMaxWidth(),
@@ -393,11 +420,13 @@ private fun YourListsHeader(onNewListClick: () -> Unit) {
 @Composable
 private fun ListCountRow(
     list: ListCount,
+    enabled: Boolean,
     onClick: () -> Unit,
 ) {
     val dimens = OpenTasksTheme.dimens
     Surface(
         onClick = onClick,
+        enabled = enabled,
         shape = RoundedCornerShape(dimens.cornerXLarge),
         color = MaterialTheme.colorScheme.surface,
         modifier = Modifier.fillMaxWidth(),

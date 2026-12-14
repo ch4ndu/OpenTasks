@@ -1,8 +1,6 @@
 package com.udnahc.opentasks.viewmodel
 
 import com.udnahc.opentasks.domain.time.LocalDaySignal
-import kotlinx.coroutines.flow.shareIn
-import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import androidx.lifecycle.ViewModel
@@ -22,14 +20,20 @@ import com.udnahc.opentasks.domain.usecase.task.ShortlistSnapshot
 import com.udnahc.opentasks.domain.usecase.task.ShortlistSuggestion
 import com.udnahc.opentasks.domain.usecase.task.TaskDueTextProvider
 import com.udnahc.opentasks.domain.usecase.task.sortedFor
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.emitAll
+import kotlinx.coroutines.flow.flatMapLatest
+import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOn
-import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.runningFold
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 
@@ -47,11 +51,13 @@ data class ShortlistSuggestionGroup(
 data class ShortlistUiState(
     val toTackle: List<ShortlistRow> = emptyList(),
     val dueOutsideCount: Int = 0,
+    val loadState: EditorLoadState = EditorLoadState.READY,
 )
 
 data class ShortlistChooserState(
     val suggestions: List<ShortlistSuggestionGroup> = emptyList(),
     val allTasks: List<ShortlistRow> = emptyList(),
+    val loadState: EditorLoadState = EditorLoadState.READY,
 )
 
 class ShortlistViewModel(
@@ -97,40 +103,62 @@ class ShortlistViewModel(
     private val dueTexts = mutableMapOf<String, CachedDueText>()
     private var currentSource: RowSources? = null
 
-    private val sources = combine(
-        observeShortlist(),
-        observeAllCategories(),
-        observeTaskSortOption(),
-        localDaySignal.formattingContexts { taskDueTextProvider.formattingContextKey },
-    ) { snapshot, categories, sort, context ->
-        RowSources(snapshot, categories.associate { it.id to it.name }, sort, context)
-    }
-        .onEach { source ->
-            cacheMutex.withLock {
-                if (currentSource?.formattingContext != source.formattingContext) {
-                    dueTexts.clear()
-                } else if (dueTexts.isNotEmpty() && currentSource?.snapshot !== source.snapshot) {
-                    val liveTasks = source.snapshot.shortlisted.asSequence() + source.snapshot.candidates.asSequence()
-                    dueTexts.keys.retainAll(liveTasks.map { it.id }.toSet())
-                }
-                currentSource = source
-            }
-        }
-        .flowOn(Dispatchers.Default)
-        .shareIn(viewModelScope, SharingStarted.WhileSubscribed(5000), replay = 1)
+    private data class Read(val state: EditorLoadState, val source: RowSources? = null)
+    private val generation = MutableStateFlow(0L)
 
+    @OptIn(ExperimentalCoroutinesApi::class)
+    private val sources = generation.flatMapLatest {
+        flow {
+            emit(Read(EditorLoadState.LOADING))
+            emitAll(combine(
+                observeShortlist(),
+                observeAllCategories(),
+                observeTaskSortOption(),
+                localDaySignal.formattingContexts { taskDueTextProvider.formattingContextKey },
+            ) { snapshot, categories, sort, context ->
+                val source = RowSources(snapshot, categories.associate { it.id to it.name }, sort, context)
+                updateCache(source)
+                Read(EditorLoadState.READY, source)
+            })
+        }.catch { error ->
+            if (error is CancellationException) throw error
+            completionHandler.dismissSeriesChoice()
+            emit(Read(EditorLoadState.ERROR))
+        }
+    }.flowOn(Dispatchers.Default)
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000, 0), Read(EditorLoadState.LOADING))
+
+    fun retryLoad() {
+        generation.update { it + 1 }
+    }
+
+    private suspend fun updateCache(source: RowSources) {
+        cacheMutex.withLock {
+            if (currentSource?.formattingContext != source.formattingContext) {
+                dueTexts.clear()
+            } else if (dueTexts.isNotEmpty() && currentSource?.snapshot !== source.snapshot) {
+                val liveTasks = source.snapshot.shortlisted.asSequence() + source.snapshot.candidates.asSequence()
+                dueTexts.keys.retainAll(liveTasks.map { it.id }.toSet())
+            }
+            currentSource = source
+        }
+    }
+
+    private val initialState = ShortlistUiState(loadState = EditorLoadState.LOADING)
     val uiState: StateFlow<ShortlistUiState> = sources
-        .map { source ->
+        .runningFold(initialState) { previous, read ->
+            val source = read.source ?: return@runningFold previous.copy(loadState = read.state)
             ShortlistUiState(
                 toTackle = source.rows(source.snapshot.shortlisted),
                 dueOutsideCount = source.snapshot.dueOutsideCount,
             )
         }
         .flowOn(Dispatchers.Default)
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), ShortlistUiState())
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000, 0), initialState)
 
     fun chooserState(showAllTasks: Boolean): Flow<ShortlistChooserState> = sources
-        .map { source ->
+        .runningFold(ShortlistChooserState(loadState = EditorLoadState.LOADING)) { previous, read ->
+            val source = read.source ?: return@runningFold previous.copy(loadState = read.state)
             if (showAllTasks) {
                 ShortlistChooserState(allTasks = source.rows(source.snapshot.candidates))
             } else {
@@ -167,21 +195,26 @@ class ShortlistViewModel(
         taskDueTextProvider.matrixDueText(task).also { dueTexts[task.id] = CachedDueText(task.deadline, it) }
     }
 
-    fun toggleComplete(task: Task) = completionHandler.toggleComplete(
-        task.id,
-        task.status,
-        task.recurrenceType,
-        task.deadline,
-    )
-    fun completeOccurrence() = completionHandler.completeOccurrence()
-    fun completeSeries() = completionHandler.completeSeries()
+    fun toggleComplete(task: Task) {
+        if (sources.value.state != EditorLoadState.READY) return
+        completionHandler.toggleComplete(task.id, task.status, task.recurrenceType, task.deadline)
+    }
+
+    fun completeOccurrence() {
+        if (sources.value.state == EditorLoadState.READY) completionHandler.completeOccurrence()
+    }
+
+    fun completeSeries() {
+        if (sources.value.state == EditorLoadState.READY) completionHandler.completeSeries()
+    }
+
     fun dismissSeriesChoice() = completionHandler.dismissSeriesChoice()
 
     fun consumeTaskMutationFailureEvent(event: TaskMutationFailureEvent): Boolean =
         taskMutationFailureEvents.consume(event)
 
     fun setShortlisted(taskId: String, shortlisted: Boolean) {
-        if (taskId in _pendingTaskIds.value) return
+        if (sources.value.state != EditorLoadState.READY || taskId in _pendingTaskIds.value) return
         _pendingTaskIds.update { it + taskId }
         val release = { _pendingTaskIds.update { it - taskId } }
         mutationLauncher.launch(

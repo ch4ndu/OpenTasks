@@ -4,6 +4,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
@@ -20,6 +21,7 @@ import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -32,11 +34,15 @@ import com.udnahc.opentasks.data.model.Note
 import com.udnahc.opentasks.ui.theme.isReimagined
 import com.udnahc.opentasks.ui.theme.OpenTasksTheme
 import com.udnahc.opentasks.viewmodel.NoteListItem
+import com.udnahc.opentasks.viewmodel.NoteLoadState
 import com.udnahc.opentasks.viewmodel.NoteViewModel
 import opentasks.composeapp.generated.resources.note_pinned
 import opentasks.composeapp.generated.resources.note_archived
 import opentasks.composeapp.generated.resources.Res
 import opentasks.composeapp.generated.resources.empty_notes
+import opentasks.composeapp.generated.resources.loading
+import opentasks.composeapp.generated.resources.retry
+import opentasks.composeapp.generated.resources.saved_items_load_failed
 import opentasks.composeapp.generated.resources.notes
 import opentasks.composeapp.generated.resources.note_linked_count
 import opentasks.composeapp.generated.resources.note_untitled
@@ -55,17 +61,20 @@ fun NotesScreen(
 ) {
     if (isReimagined) {
         // Keep the library's local UI state mounted without observing data behind the workspace.
-        val notes = if (isObscured) viewModel.libraryItems.value else viewModel.libraryItems.collectAsState().value
+        val library = if (isObscured) viewModel.libraryRead.value else viewModel.libraryRead.collectAsState().value
         val query = if (isObscured) viewModel.searchQuery.value else viewModel.searchQuery.collectAsState().value
-        ReimaginedNotesLibrary(notes, query, { viewModel.searchQuery.value = it }, onNoteClick, onCreateNote, onSettingsClick,
+        ReimaginedNotesLibrary(library.value.orEmpty(), query, { viewModel.searchQuery.value = it }, onNoteClick, onCreateNote, onSettingsClick,
             isRefreshing = isRefreshing, syncEnabled = syncEnabled, onRefresh = onRefresh,
+            loadState = library.state, onRetry = viewModel::retryLibrary,
             controls = { if (!isObscured) NoteLibraryControls(viewModel) })
         return
     }
-    val notes by viewModel.libraryItems.collectAsState()
+    val library by viewModel.libraryRead.collectAsState()
     NotesContent(
         controls = { NoteLibraryControls(viewModel, showSearch = true) },
-        notes = notes,
+        notes = library.value.orEmpty(),
+        loadState = library.state,
+        onRetry = viewModel::retryLibrary,
         onNoteClick = onNoteClick,
         onSettingsClick = onSettingsClick,
         isRefreshing = isRefreshing,
@@ -83,6 +92,8 @@ internal fun NotesContent(
     isRefreshing: Boolean = false,
     syncEnabled: Boolean = true,
     onRefresh: () -> Unit = {},
+    loadState: NoteLoadState = NoteLoadState.READY,
+    onRetry: () -> Unit = {},
     controls: @Composable () -> Unit = {},
 ) {
     val dimens = OpenTasksTheme.dimens
@@ -98,13 +109,14 @@ internal fun NotesContent(
     Box(modifier = Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background)) {
         Column(Modifier.fillMaxSize().padding(top = topBarHeight)) {
         controls()
+        NoteReadStatus(loadState, onRetry)
         SyncPullToRefresh(
             isRefreshing = isRefreshing,
             enabled = syncEnabled,
             onRefresh = onRefresh,
             modifier = Modifier.fillMaxSize(),
         ) {
-            if (notes.isEmpty()) {
+            if (notes.isEmpty() && loadState == NoteLoadState.READY) {
                 Box(
                     modifier = Modifier.fillMaxSize(),
                     contentAlignment = Alignment.Center,
@@ -124,7 +136,7 @@ internal fun NotesContent(
                     ),
                 ) {
                     items(notes, key = { it.note.id }) { note ->
-                        NoteCard(note = note, onClick = { onNoteClick(note.note) })
+                        NoteCard(note, enabled = loadState == NoteLoadState.READY) { onNoteClick(note.note) }
                     }
                 }
             }
@@ -143,8 +155,27 @@ internal fun NotesContent(
 }
 
 @Composable
+internal fun NoteReadStatus(state: NoteLoadState, onRetry: () -> Unit) {
+    if (state == NoteLoadState.READY) return
+    Row(
+        Modifier.fillMaxWidth().padding(horizontal = OpenTasksTheme.dimens.paddingMedium),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(
+            stringResource(if (state == NoteLoadState.ERROR) Res.string.saved_items_load_failed else Res.string.loading),
+            style = MaterialTheme.typography.bodyMedium,
+            modifier = Modifier.weight(1f),
+        )
+        if (state == NoteLoadState.ERROR) {
+            TextButton(onClick = onRetry) { Text(stringResource(Res.string.retry)) }
+        }
+    }
+}
+
+@Composable
 internal fun NoteCard(
     note: NoteListItem,
+    enabled: Boolean = true,
     onClick: () -> Unit,
 ) {
     val noteData = note.note
@@ -154,6 +185,7 @@ internal fun NoteCard(
             .fillMaxWidth()
             .padding(horizontal = dimens.paddingLarge, vertical = dimens.paddingSmall),
         onClick = onClick,
+        enabled = enabled,
         shape = RoundedCornerShape(dimens.cornerLarge),
         colors = CardDefaults.cardColors(
             containerColor = MaterialTheme.colorScheme.surface,

@@ -4,6 +4,7 @@ import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.saveable.LocalSaveableStateRegistry
 import androidx.compose.runtime.saveable.SaveableStateRegistry
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.snapshots.Snapshot
 import androidx.compose.ui.ImageComposeScene
 import androidx.compose.ui.input.pointer.PointerEventType
 import androidx.compose.ui.input.pointer.PointerType
@@ -34,7 +35,18 @@ import com.udnahc.opentasks.data.model.Task
 import com.udnahc.opentasks.data.model.StoredTaskRange
 import com.udnahc.opentasks.data.model.TaskPriority
 import com.udnahc.opentasks.data.model.TaskStatus
+import com.mohamedrejeb.richeditor.model.RichTextState
+import com.udnahc.opentasks.NotificationDeepLinkEvent
+import com.udnahc.opentasks.TaskImageNavigationGuard
+import com.udnahc.opentasks.deliverNotificationEvent
+import com.udnahc.opentasks.data.model.SubtaskItem
+import com.udnahc.opentasks.data.model.toSubtasksJson
+import com.udnahc.opentasks.ui.util.TaskImagePickerActions
 import com.udnahc.opentasks.testutil.testTask
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.test.runTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
@@ -43,6 +55,143 @@ import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 class CreateTaskScreenTest {
+    @Test
+    fun modeRoundTripsKeepChecksAndOriginalHtmlAcrossRestoration() {
+        val rows = listOf(SubtaskItem("a", "<work>", true), SubtaskItem("b", "<work>"))
+        val rich = testTask(content = "<p><strong>Keep</strong> &amp; repeat</p><p>Keep</p>")
+        val checklist = rich.copy(subtasks = rows.toSubtasksJson(), content = "Original checklist content")
+        for (experience in UiExperience.entries) {
+            val done = if (experience == UiExperience.CLASSIC) "Done" else "Save"
+            val description = if (experience == UiExperience.CLASSIC) "Subtasks" else "Description"
+            for (task in listOf(checklist, rich)) {
+                var registry = SaveableStateRegistry(null) { true }
+                var submission: TaskFormData? = null
+                fun editor() = ImageComposeScene(width = 960, height = 950) {
+                    CompositionLocalProvider(LocalSaveableStateRegistry provides registry) {
+                        OpenTasksTheme(uiExperience = experience) {
+                            CreateTaskScreen(
+                                onBack = {}, editTask = task, currentDate = LocalDate(2026, 3, 10),
+                                onSave = { submission = it },
+                            )
+                        }
+                    }
+                }
+                editor().use { scene ->
+                    scene.render().close()
+                    scene.clickLabel(if (task == checklist) description else "Subtasks")
+                    registry = SaveableStateRegistry(registry.performSave()) { true }
+                }
+                editor().use { scene ->
+                    scene.render().close()
+                    scene.clickLabel(if (task == checklist) "Subtasks" else description)
+                    scene.clickLabel(done)
+                }
+                val saved = requireNotNull(submission)
+                assertEquals(task.subtasks, saved.subtasks)
+                assertEquals(task.content, saved.content)
+            }
+        }
+    }
+
+    @Test
+    fun doneSavesSharedMarkupAsLiteralMultilineText() {
+        val share = "<b>literal</b> &amp;\r\nnext"
+        for (experience in UiExperience.entries) {
+            var submission: TaskFormData? = null
+            ImageComposeScene(width = 960, height = 950) {
+                OpenTasksTheme(uiExperience = experience) {
+                    CreateTaskScreen(
+                        onBack = {}, currentDate = LocalDate(2026, 3, 10),
+                        initialTitle = "Shared", initialDescription = share, onSave = { submission = it },
+                    )
+                }
+            }.use { scene ->
+                scene.render().close()
+                scene.clickLabel(if (experience == UiExperience.CLASSIC) "Done" else "Save")
+                val saved = requireNotNull(submission)
+                assertEquals(share.replace("\r\n", "\n"), RichTextState().setHtml(saved.content).toText())
+            }
+        }
+    }
+
+    @Test
+    fun pendingReadDisablesWritesAndRequiresExplicitDiscardOnBothBackPaths() = runTest {
+        for (experience in UiExperience.entries) {
+            val guard = TaskImageNavigationGuard()
+            val busy = mutableStateOf(false)
+            val actions = mutableListOf<String>()
+            var platformBack: (() -> Unit)? = null
+            val picker = TaskImagePickerActions(
+                pickFromGallery = { busy.value = true }, captureFromCamera = {},
+                busy = { busy.value },
+                cancel = {
+                    busy.value = false
+                    actions += "cancel"
+                },
+            )
+            ImageComposeScene(width = 960, height = 950) {
+                OpenTasksTheme(uiExperience = experience) {
+                    CreateTaskContent(
+                        onBack = { actions += "exit" }, currentDate = LocalDate(2026, 3, 10),
+                        editTask = testTask(), picker = picker, confirmDiscardPendingImagesOnBack = true,
+                        onBackRequestChanged = { _, back -> platformBack = back },
+                        onImageGuardChanged = guard::register,
+                        onDiscardPendingImages = { actions += "clear" },
+                        onSave = { actions += "save" }, onDelete = { actions += "delete" },
+                    )
+                }
+            }.use { scene ->
+                scene.render().close()
+                scene.clickLabel("Add from gallery")
+                val event = NotificationDeepLinkEvent(eventId = "task", accountId = "account", boundaryEpoch = 1L)
+                fun deliver() = launch(start = CoroutineStart.UNDISPATCHED) {
+                    deliverNotificationEvent(
+                        event,
+                        handle = {
+                            guard.awaitIdle()
+                            assertEquals(event, it)
+                            actions += "navigate"
+                        },
+                        consume = {
+                            assertEquals(event, it)
+                            actions += "consume"
+                        },
+                    )
+                }
+                val firstDelivery = deliver()
+                assertTrue(firstDelivery.isActive)
+                firstDelivery.cancelAndJoin()
+                assertTrue(actions.isEmpty())
+
+                val navigation = deliver()
+                assertTrue(navigation.isActive)
+                val done = if (experience == UiExperience.CLASSIC) "Done" else "Save"
+                for (label in listOf(done, "Delete")) {
+                    val button = scene.semanticsOwners.flatMap { it.rootSemanticsNode.descendants() }.single {
+                        label in it.config.getOrNull(SemanticsProperties.ContentDescription).orEmpty() ||
+                            it.config.getOrNull(SemanticsProperties.Text).orEmpty().any { text -> text.text == label }
+                    }
+                    assertTrue(button.config.contains(SemanticsProperties.Disabled), label)
+                }
+                scene.clickLabel("Back")
+                scene.clickLabel("Cancel")
+                testScheduler.runCurrent()
+                assertTrue(busy.value)
+                assertTrue(navigation.isActive)
+                assertTrue(actions.isEmpty())
+                requireNotNull(platformBack).invoke()
+                scene.render().close()
+                scene.clickLabel("Discard")
+                assertEquals(listOf("cancel", "clear", "exit"), actions)
+                assertFalse(busy.value)
+                Snapshot.sendApplyNotifications()
+                testScheduler.runCurrent()
+                assertTrue(navigation.isCompleted)
+                assertEquals(listOf("cancel", "clear", "exit", "navigate", "consume"), actions)
+            }
+        }
+    }
+
     @Test
     fun dateSheetCloseAndConfirmApplyOnlyTheSelectedTabInBothExperiences() {
         for (experience in UiExperience.entries) {

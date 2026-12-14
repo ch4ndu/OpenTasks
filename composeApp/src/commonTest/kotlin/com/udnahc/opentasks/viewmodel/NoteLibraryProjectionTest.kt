@@ -4,6 +4,9 @@ import com.udnahc.opentasks.data.extensions.computeLocalMillis
 import com.udnahc.opentasks.data.model.*
 import com.udnahc.opentasks.domain.time.EnglishDateTimeFormatter
 import com.udnahc.opentasks.testutil.*
+import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.flow.toList
+import kotlinx.coroutines.test.runTest
 import kotlinx.datetime.LocalDate
 import kotlin.test.*
 
@@ -34,6 +37,26 @@ class NoteLibraryProjectionTest {
         assertEquals(listOf("pinned", "recent"), filterNoteLibrary(source, "", NoteLibraryFilter(), today).map { it.note.id })
         assertEquals("archived", filterNoteLibrary(source, "", NoteLibraryFilter(NoteLibraryView.ARCHIVE), today).single().note.id)
         assertEquals("pinned", filterNoteLibrary(source, "", NoteLibraryFilter(NoteLibraryView.PINNED), today).single().note.id)
+    }
+
+    @Test
+    fun libraryLinksIgnoreTaskTextAndMetadataButEmitCompletionRelinkAndDeletion() = runTest {
+        val original = testTask().copy(sourceNoteId = "a")
+        val edited = original.copy(title = "Updated", isSynced = true)
+        val completed = edited.copy(status = TaskStatus.DONE)
+        val moved = completed.copy(sourceNoteId = "b")
+        fun rows(task: Task) = NoteRead(listOf(task, testTask(id = "unlinked")), NoteLoadState.READY)
+
+        val links = noteLibraryLinks(flowOf(
+            rows(original), rows(edited), rows(completed), rows(moved), rows(moved.copy(isDeleted = true)),
+        )).toList()
+
+        assertEquals(listOf(
+            NoteTaskLinks(mapOf("a" to 1), setOf("a")),
+            NoteTaskLinks(mapOf("a" to 1), emptySet()),
+            NoteTaskLinks(mapOf("b" to 1), emptySet()),
+            NoteTaskLinks(emptyMap(), emptySet()),
+        ), links.map { it.value })
     }
 
     @Test

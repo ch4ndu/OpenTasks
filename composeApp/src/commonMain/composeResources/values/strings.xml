@@ -80,6 +80,9 @@
     <string name="image_blocked">Blocked</string>
     <string name="delete_image_title">Delete image?</string>
     <string name="delete_image_message">This image will be removed from the task.</string>
+    <string name="image_pending_limit">Pending images can total up to 64 MiB. Remove an image or save this task first.</string>
+    <string name="image_processing">Loading image…</string>
+    <string name="category_create_failed">Could not create the list. Please try again.</string>
     <string name="image_add_failed">Could not add image</string>
     <string name="image_save_partial_failed">Task saved, but some images were not added</string>
     <string name="task_save_failed">Could not save task</string>

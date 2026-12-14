@@ -12,6 +12,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
@@ -35,14 +36,11 @@ import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.InputStream
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.filterNotNull
-import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 @Composable
@@ -59,7 +57,7 @@ actual fun rememberTaskImagePickerActions(
     LaunchedEffect(state, lifecycleOwner) {
         lifecycleOwner.lifecycle.repeatOnLifecycle(Lifecycle.State.STARTED) {
             snapshotFlow { state.result }.filterNotNull().collect { result ->
-                if (state.consume(result)) {
+                state.deliver(result) {
                     when (result) {
                         is ImagePickerResult.Picked -> currentOnImagePicked.value(result.image)
                         is ImagePickerResult.Error -> currentOnError.value(result.code)
@@ -68,14 +66,15 @@ actual fun rememberTaskImagePickerActions(
             }
         }
     }
-    val galleryLauncher = key(state) {
+    val generation = state.generation
+    val galleryLauncher = key(state, generation) {
         rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
-            state.receiveGallery(context.contentResolver, uri)
+            if (generation == state.generation) state.receiveGallery(context.contentResolver, uri)
         }
     }
-    val cameraLauncher = key(state) {
+    val cameraLauncher = key(state, generation) {
         rememberLauncherForActivityResult(ActivityResultContracts.TakePicture()) { success ->
-            state.receiveCamera(success)
+            if (generation == state.generation) state.receiveCamera(success)
         }
     }
     return remember(context, state, galleryLauncher, cameraLauncher) {
@@ -86,6 +85,8 @@ actual fun rememberTaskImagePickerActions(
             captureFromCamera = {
                 state.launchCamera(context) { cameraLauncher.launch(it) }
             },
+            busy = { state.isBusy },
+            cancel = state::cancel,
         )
     }
 }
@@ -97,22 +98,27 @@ private sealed interface ImagePickerResult {
 
 /** The file and any bounded read survive configuration recreation, but not process death. */
 private class AndroidImagePickerState : ViewModel() {
-    private var pendingCameraFile: File? = null
-    private var galleryPending = false
-    private var readJob: Job? = null
+    private var pendingCameraFile by mutableStateOf<File?>(null)
+    private var galleryPending by mutableStateOf(false)
+    private val read = TaskImageRead(viewModelScope)
+    var generation by mutableIntStateOf(0)
+        private set
     var abandoned = false
         private set
     var result by mutableStateOf<ImagePickerResult?>(null)
         private set
 
-    private fun isBusy(): Boolean =
-        abandoned || pendingCameraFile != null || galleryPending || readJob != null || result != null
+    val isBusy: Boolean
+        get() = pendingCameraFile != null || galleryPending || read.isBusy || result != null
 
     fun launchGallery(launch: () -> Unit) {
-        if (isBusy()) return
+        if (abandoned || isBusy) return
         galleryPending = true
         try {
             launch()
+        } catch (cancelled: CancellationException) {
+            cancel()
+            throw cancelled
         } catch (_: Exception) {
             galleryPending = false
             result = ImagePickerResult.Error("image_pick_failed")
@@ -123,36 +129,33 @@ private class AndroidImagePickerState : ViewModel() {
         if (!galleryPending || abandoned) return
         galleryPending = false
         if (uri == null) return
-        readJob = viewModelScope.launch {
-            val picked = try {
-                val bytes = withContext(Dispatchers.IO) {
-                    val declaredLength = resolver.openAssetFileDescriptor(uri, "r")?.use { it.length }
-                    if (declaredLength != null && declaredLength > AttachmentFilePolicy.MAX_SOURCE_BYTES) {
-                        throw AttachmentFileTooLargeException(AttachmentFilePolicy.MAX_SOURCE_BYTES)
-                    }
-                    resolver.openInputStream(uri)?.use { it.readBoundedImageBytes() }
-                        ?: throw IllegalArgumentException("Attachment image could not be read")
+        read.start(
+            onPicked = { result = ImagePickerResult.Picked(it) },
+            onError = { result = ImagePickerResult.Error("image_pick_failed") },
+        ) {
+            val bytes = withContext(Dispatchers.IO) {
+                val declaredLength = resolver.openAssetFileDescriptor(uri, "r")?.use { it.length }
+                if (declaredLength != null && declaredLength > AttachmentFilePolicy.MAX_SOURCE_BYTES) {
+                    throw AttachmentFileTooLargeException(AttachmentFilePolicy.MAX_SOURCE_BYTES)
                 }
-                ImagePickerResult.Picked(PickedImage("gallery.jpg", bytes))
-            } catch (e: CancellationException) {
-                throw e
-            } catch (_: Exception) {
-                ImagePickerResult.Error("image_pick_failed")
+                resolver.openInputStream(uri)?.use { it.readBoundedImageBytes() }
+                    ?: throw IllegalArgumentException("Attachment image could not be read")
             }
-            currentCoroutineContext().ensureActive()
-            readJob = null
-            if (!abandoned) result = picked
+            PickedImage("gallery.jpg", bytes)
         }
     }
 
     fun launchCamera(context: android.content.Context, launch: (android.net.Uri) -> Unit) {
-        if (isBusy()) return
+        if (abandoned || isBusy) return
         try {
             val directory = File(context.cacheDir, "task_image_captures").apply { mkdirs() }
             val file = File.createTempFile("task-image-", ".jpg", directory)
             pendingCameraFile = file
             val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
             launch(uri)
+        } catch (cancelled: CancellationException) {
+            cancel()
+            throw cancelled
         } catch (_: Exception) {
             pendingCameraFile?.delete()
             pendingCameraFile = null
@@ -168,43 +171,46 @@ private class AndroidImagePickerState : ViewModel() {
             file.delete()
             return
         }
-        // Start immediately so this coroutine owns cleanup even if the editor exits before IO runs.
-        readJob = viewModelScope.launch(start = CoroutineStart.UNDISPATCHED) {
-            val picked = try {
+        read.start(
+            onPicked = { result = ImagePickerResult.Picked(it) },
+            onError = { result = ImagePickerResult.Error("image_capture_failed") },
+        ) {
+            try {
                 val bytes = withContext(Dispatchers.IO) {
                     if (file.length() > AttachmentFilePolicy.MAX_SOURCE_BYTES) {
                         throw AttachmentFileTooLargeException(AttachmentFilePolicy.MAX_SOURCE_BYTES)
                     }
                     file.inputStream().use { it.readBoundedImageBytes() }
                 }
-                ImagePickerResult.Picked(PickedImage(file.name, bytes))
-            } catch (e: CancellationException) {
-                throw e
-            } catch (_: Exception) {
-                ImagePickerResult.Error("image_capture_failed")
+                PickedImage(file.name, bytes)
             } finally {
                 withContext(NonCancellable + Dispatchers.IO) { file.delete() }
             }
-            currentCoroutineContext().ensureActive()
-            readJob = null
-            if (!abandoned) result = picked
         }
     }
 
-    fun consume(expected: ImagePickerResult): Boolean {
-        if (abandoned || result !== expected) return false
-        result = null
-        return true
+    fun deliver(expected: ImagePickerResult, deliver: () -> Unit) {
+        if (abandoned || result !== expected) return
+        try {
+            deliver()
+        } finally {
+            if (result === expected) result = null
+        }
     }
 
-    fun abandon() {
-        abandoned = true
+    fun cancel() {
+        // Retire the ActivityResult keys before a new launch can claim a late callback.
+        if (galleryPending || pendingCameraFile != null) generation++
         pendingCameraFile?.delete()
         pendingCameraFile = null
         galleryPending = false
         result = null
-        readJob?.cancel()
-        readJob = null
+        read.cancel()
+    }
+
+    fun abandon() {
+        abandoned = true
+        cancel()
     }
 
     override fun onCleared() = abandon()

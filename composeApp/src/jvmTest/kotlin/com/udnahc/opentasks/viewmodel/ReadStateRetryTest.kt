@@ -7,6 +7,7 @@ import com.udnahc.opentasks.data.model.AppConstants
 import com.udnahc.opentasks.data.model.AttachmentSummary
 import com.udnahc.opentasks.data.model.Category
 import com.udnahc.opentasks.data.model.Note
+import com.udnahc.opentasks.data.model.RecurrenceType
 import com.udnahc.opentasks.data.model.Task
 import com.udnahc.opentasks.data.model.TaskCompletion
 import com.udnahc.opentasks.data.model.TaskListFilter
@@ -16,6 +17,7 @@ import com.udnahc.opentasks.data.repository.AttachmentRepository
 import com.udnahc.opentasks.data.repository.CategoryRepository
 import com.udnahc.opentasks.data.repository.CompletionRepository
 import com.udnahc.opentasks.data.repository.NoteRepository
+import com.udnahc.opentasks.domain.action.category.AddCategoryAction
 import com.udnahc.opentasks.domain.action.settings.*
 import com.udnahc.opentasks.domain.action.task.*
 import com.udnahc.opentasks.domain.time.EnglishDateTimeFormatter
@@ -58,6 +60,165 @@ import kotlin.test.assertTrue
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class ReadStateRetryTest : MainDispatcherRule() {
+    @Test
+    fun overviewWaitsForListsAndRetainsCountsUntilCategoryRetrySucceeds() = runTest(dispatcher) {
+        val started = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+        val fail = CompletableDeferred<Unit>()
+        val retry = CompletableDeferred<Unit>()
+        val category = testCategory()
+        val task = testTask(categoryId = category.id).copy(isShortlisted = true)
+        val tasks = FakeTaskRepository(listOf(task))
+        var attempts = 0
+        val categories = object : CategoryRepository by FakeCategoryRepository() {
+            override fun getAllCategories() = flow {
+                if (++attempts == 1) {
+                    started.complete(Unit)
+                    release.await()
+                    emit(listOf(category))
+                    fail.await()
+                    error("List read failed")
+                }
+                retry.await()
+                emit(emptyList<Category>())
+            }
+        }
+        val vm = TaskOverviewViewModel(
+            ObserveTaskOverviewCountsUseCase(tasks, LocalDaySignal()),
+            ObserveAllCategoriesUseCase(categories), AddCategoryAction(categories),
+        )
+        vm.state.test {
+            assertEquals(EditorLoadState.LOADING, awaitItem().loadState)
+            started.await()
+            assertEquals(EditorLoadState.LOADING, vm.state.value.loadState)
+            release.complete(Unit)
+            val first = awaitItem()
+            assertEquals(EditorLoadState.READY, first.loadState)
+            assertEquals(1, first.shortlistCount)
+            assertEquals(listOf(ListCount(category, 1)), first.lists)
+            fail.complete(Unit)
+            assertEquals(first.copy(loadState = EditorLoadState.ERROR), awaitItem())
+            vm.retryLoad()
+            assertEquals(first.copy(loadState = EditorLoadState.LOADING), awaitItem())
+            retry.complete(Unit)
+            val recovered = awaitItem()
+            assertEquals(EditorLoadState.READY, recovered.loadState)
+            assertTrue(recovered.lists.isEmpty())
+            assertEquals(2, attempts)
+            assertEquals(1, tasks.allTasksSubscriptionCount)
+            cancelAndIgnoreRemainingEvents()
+        }
+    }
+
+    @Test
+    fun overviewTaskFailureRetriesToRealZeroCounts() = runTest(dispatcher) {
+        val release = CompletableDeferred<Unit>()
+        val attempts = AtomicInteger()
+        val tasks = object : TaskRepository by FakeTaskRepository() {
+            override fun getAllTasks() = flow<List<Task>> {
+                if (attempts.incrementAndGet() == 1) error("Count read failed")
+                release.await()
+                emit(emptyList())
+            }
+        }
+        val categories = FakeCategoryRepository()
+        val vm = TaskOverviewViewModel(
+            ObserveTaskOverviewCountsUseCase(tasks, LocalDaySignal()),
+            ObserveAllCategoriesUseCase(categories), AddCategoryAction(categories),
+        )
+        vm.state.test {
+            assertTrue(awaitMatching { it.loadState == EditorLoadState.ERROR }.smartViews.isEmpty())
+            vm.retryLoad()
+            assertEquals(EditorLoadState.LOADING, awaitItem().loadState)
+            release.complete(Unit)
+            val empty = awaitItem()
+            assertEquals(EditorLoadState.READY, empty.loadState)
+            assertEquals(taskOverviewSmartFilters.map { SmartViewCount(it, 0) }, empty.smartViews)
+            assertEquals(2, attempts.get())
+            cancelAndIgnoreRemainingEvents()
+        }
+    }
+
+    @Test
+    fun shortlistAndChooserWaitForRequiredReadsAndRecoverTogether() = runTest(dispatcher) {
+        for (source in listOf("tasks", "categories", "sort")) {
+            val started = CompletableDeferred<Unit>()
+            val release = CompletableDeferred<Unit>()
+            val fail = CompletableDeferred<Unit>()
+            val retry = CompletableDeferred<Unit>()
+            val attempts = AtomicInteger()
+            val selected = testTask(deadline = 100L, recurrenceType = RecurrenceType.DAILY).copy(isShortlisted = true)
+            val candidate = testTask(id = "candidate")
+            val category = testCategory(id = candidate.categoryId)
+
+            fun <T> read(name: String, value: T) = flow {
+                val attempt = if (name == source) attempts.incrementAndGet() else 0
+                if (attempt == 1) {
+                    started.complete(Unit)
+                    release.await()
+                }
+                if (attempt == 2) retry.await()
+                emit(value)
+                if (attempt == 1) {
+                    fail.await()
+                    error("Failed $name")
+                }
+            }
+
+            val tasks = object : TaskRepository by FakeTaskRepository() {
+                override fun getAllTasks() = read("tasks", if (fail.isCompleted) emptyList() else listOf(selected, candidate))
+            }
+            val categories = object : CategoryRepository by FakeCategoryRepository() {
+                override fun getAllCategories() = read("categories", listOf(category))
+            }
+            val settings = object : AppSettingsRepository by FakeAppSettingsRepository() {
+                override fun observeValue(key: String) = read<String?>("sort", null)
+            }
+            val day = LocalDaySignal()
+            val vm = ShortlistViewModel(
+                ObserveShortlistUseCase(tasks, day), ObserveAllCategoriesUseCase(categories),
+                ObserveTaskSortOptionUseCase(settings),
+                ToggleTaskCompleteAction(tasks, ScheduleTaskRemindersAction(NotificationScheduler(), tasks)),
+                SetTaskShortlistedAction(tasks), day,
+            )
+            val showAll = source == "sort"
+            vm.uiState.test {
+                val main = this
+                assertEquals(EditorLoadState.LOADING, awaitItem().loadState)
+                vm.chooserState(showAll).test {
+                    assertEquals(EditorLoadState.LOADING, awaitItem().loadState)
+                    started.await()
+                    assertEquals(EditorLoadState.LOADING, vm.uiState.value.loadState)
+                    release.complete(Unit)
+                    val rows = main.awaitItem()
+                    assertEquals(EditorLoadState.READY, rows.loadState)
+                    assertEquals(selected, rows.toTackle.single().task)
+                    val choices = awaitMatching { it.loadState == EditorLoadState.READY }
+                    val row = if (showAll) choices.allTasks.single() else choices.suggestions.single().rows.single()
+                    assertEquals(candidate, row.task)
+                    assertEquals(category.name, row.metaText)
+                    vm.toggleComplete(selected)
+                    assertEquals(selected.id, vm.taskPendingSeriesChoice.value?.taskId)
+                    fail.complete(Unit)
+                    assertEquals(rows.copy(loadState = EditorLoadState.ERROR), main.awaitItem())
+                    assertEquals(choices.copy(loadState = EditorLoadState.ERROR), awaitItem())
+                    assertEquals(null, vm.taskPendingSeriesChoice.value)
+                    vm.toggleComplete(selected)
+                    assertEquals(null, vm.taskPendingSeriesChoice.value)
+                    vm.retryLoad()
+                    assertEquals(rows.copy(loadState = EditorLoadState.LOADING), main.awaitItem())
+                    assertEquals(choices.copy(loadState = EditorLoadState.LOADING), awaitItem())
+                    retry.complete(Unit)
+                    assertEquals(ShortlistUiState(), main.awaitItem())
+                    assertEquals(ShortlistChooserState(), awaitItem())
+                    assertEquals(2, attempts.get())
+                    cancelAndIgnoreRemainingEvents()
+                }
+                cancelAndIgnoreRemainingEvents()
+            }
+        }
+    }
+
     @Test
     fun countdownInitialReadFailureRecoversWithExplicitRetry() = runTest(dispatcher) {
         val countdown = testCountdown(id = "recovered")
