@@ -77,7 +77,8 @@ Load this for Compose UI, screens, bottom sheets, previews, theme work, or recom
 ## Review, logbook, bulk actions, and note links
 
 - Weekly review, logbook, bulk selection, and note-task destinations own separate entry ViewModels. Projections and date filtering run off the UI thread; task/history lists remain lazy with stable IDs.
-- Workflow date labels observe formatting-context changes independently of civil-day changes. Bulk selection combines selected IDs with already-projected rows, so a checkbox change does not repeat sorting or date formatting.
+- Workflow date labels observe formatting-context changes independently of civil-day changes. Bulk selection keeps raw and visible snapshot sets private to the ViewModel. Serialize changes on Main and publish immutable set snapshots through StateFlow. Reconcile membership when rows change, retain hidden IDs through retry, and apply only visible IDs. Toggling a checkbox must not copy the full selection or repeat sorting or formatting.
+- Reuse the Calendar date lookup across viewport, strip and selection changes for the same source snapshot. Only Reimagined Day and Three-Day need overlap lanes. Preserve formatted rows across lane changes and keep pixel visibility lookups local to the timeline.
 - Weekly review's Done requests DONE explicitly; it never toggles a completed task open. Pending status requests disable the row actions, and recurring choice admission must preserve an existing choice during confirmation.
 - Bulk batches guard toolbar, platform, and navigation Back while busy. Keep the entry alive for the result; cancellation from other lifecycle changes still preserves already committed rows.
 - The note-to-linked-tasks action saves the open draft and navigates only on the matching successful note operation. A plain Save or Delete clears a pending linked-task navigation request. Source-note navigation from a task retains that task editor entry and its draft.

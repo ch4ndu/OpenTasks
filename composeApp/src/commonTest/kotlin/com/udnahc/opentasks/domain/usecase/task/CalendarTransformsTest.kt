@@ -1,5 +1,7 @@
 package com.udnahc.opentasks.domain.usecase.task
 
+import androidx.compose.ui.unit.Density
+import androidx.compose.ui.unit.dp
 import com.udnahc.opentasks.data.model.TaskStatus
 import app.cash.turbine.test
 import com.udnahc.opentasks.data.calendar.CalendarProviderException
@@ -20,6 +22,9 @@ import com.udnahc.opentasks.data.model.TaskPriority
 import com.udnahc.opentasks.domain.time.DateTimeTextFormatter
 import com.udnahc.opentasks.domain.time.EnglishDateTimeFormatter
 import com.udnahc.opentasks.testutil.testTask
+import com.udnahc.opentasks.ui.screens.calendar.CalendarTimedRowLookup
+import com.udnahc.opentasks.ui.screens.calendar.timelineHeight
+import com.udnahc.opentasks.ui.screens.calendar.timelineOffset
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
 import kotlinx.datetime.LocalDate
@@ -416,6 +421,41 @@ class CalendarTransformsTest {
     }
 
     @Test
+    fun indexedWindowsMatchExpansionInSourceOrderAcrossGapsAndMidnightEnds() {
+        val previous = dayStart - MILLIS_PER_DAY
+        val ancient = startOfDayLocalMillis(1990, 1, 1)
+        val distant = startOfDayLocalMillis(2050, 1, 1)
+        val inputs = linkedMapOf(
+            dayKey(previous) to listOf(
+                testTask(id = "overnight", deadline = previous, endDeadline = dayStart + 1),
+                testTask(id = "midnight", deadline = previous, endDeadline = dayStart),
+            ),
+            dayKey(dayStart) to listOf(
+                testTask(id = "done", deadline = dayStart, status = TaskStatus.DONE),
+                testTask(id = "span", deadline = dayStart, endDeadline = dayStart + 3 * MILLIS_PER_DAY),
+                testTask(id = "${COUNTDOWN_ID_PREFIX}daily", deadline = dayStart),
+            ),
+            dayKey(ancient) to listOf(testTask(id = "long", deadline = ancient, endDeadline = distant + 1)),
+            dayKey(distant) to listOf(testTask(id = "future", deadline = distant)),
+        )
+        val lookup = CalendarDayLookup.tasks(inputs)
+        val windows = listOf(
+            may,
+            CalendarVisibleRange(LocalDate(2050, 1, 1), LocalDate(2050, 1, 3)),
+            CalendarVisibleRange(LocalDate(2026, 5, 4), LocalDate(2026, 5, 5)),
+            CalendarVisibleRange(LocalDate(1989, 12, 31), LocalDate(1990, 1, 2)),
+        )
+        for (window in windows) {
+            val expected = expandCalendarVisibleInputs(inputs, window)
+            val actual = lookup.expanded(window.keys)
+            assertEquals(expected, actual)
+            assertEquals(expected.keys.toList(), actual.keys.toList())
+            assertEquals(expected.keys, lookup.occupiedKeys(window, expandSpans = true))
+            assertEquals(inputs.keys.intersect(window.keys), lookup.occupiedKeys(window, expandSpans = false))
+        }
+    }
+
+    @Test
     fun onlyTheWindowAndSelectedDayAreFormattedAndClassicNeverAddsContinuations() {
         val formatter = CountingCalendarFormatter()
         val cache = CalendarProjectionCache(formatter)
@@ -511,6 +551,36 @@ class CalendarTransformsTest {
         assertTrue(rows.all { it.displayEndMinutes <= endOfDayMinutes + CALENDAR_MIN_EVENT_DISPLAY_MINUTES })
         assertEquals(listOf(0, 1), rows.map { it.laneIndex })
         assertEquals(tasks, rows.map { it.task })
+    }
+
+    @Test
+    fun timedPixelLookupMatchesTheFullFilterAcrossBoundariesReverseScrollAndJumps() {
+        val density = Density(1.35f)
+        val hour = 63.dp
+        val classic = 19.dp
+        val intervals = listOf(1 to 2, 59 to 780, 60 to 75, 65 to 66, 720 to 900, 1439 to 1440)
+        val tasks = intervals.mapIndexed { index, (start, end) ->
+            testTask(id = "bar-$index", deadline = dayStart + start * MILLIS_PER_MINUTE,
+                endDeadline = dayStart + end * MILLIS_PER_MINUTE)
+        }
+        val rows = projectCalendarDay(tasks, dayKey(dayStart), dayKey(dayStart)).timedRows.reversed()
+        for (reimagined in listOf(false, true)) for (viewport in listOf(1, 113, 531)) {
+            val lookup = CalendarTimedRowLookup(rows, viewport, hour, classic, density, reimagined)
+            val ranges = rows.map { row ->
+                with(density) {
+                    val top = row.timelineOffset(hour, reimagined).roundToPx()
+                    val height = row.timelineHeight(hour, classic, reimagined).roundToPx()
+                    (top - viewport + 1) until (top + height)
+                }
+            }
+            val offsets = ranges.flatMap { listOf(it.first - 1, it.first, it.last, it.last + 1) }.sorted()
+            val jumps = offsets.shuffled(kotlin.random.Random(42))
+            for (offset in offsets + offsets.reversed() + jumps) {
+                val expected = rows.filterIndexed { index, _ -> offset in ranges[index] }
+                assertEquals(expected, lookup.visibleAt(offset))
+                assertEquals(expected, lookup.visibleAt(lookup.boundaryAt(offset)))
+            }
+        }
     }
 
     @Test

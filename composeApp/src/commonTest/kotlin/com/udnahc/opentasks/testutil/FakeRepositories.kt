@@ -18,8 +18,11 @@ import com.udnahc.opentasks.data.model.CalendarTaskRecord
 import com.udnahc.opentasks.data.model.CalendarTaskSpan
 import com.udnahc.opentasks.data.model.LinkedTaskRow
 import com.udnahc.opentasks.data.model.NoteTaskLink
+import com.udnahc.opentasks.data.model.ShortlistTaskRow
+import com.udnahc.opentasks.data.model.TaskListFilter
 import com.udnahc.opentasks.data.model.TaskListRow
 import com.udnahc.opentasks.data.model.TaskOverviewRow
+import com.udnahc.opentasks.data.model.TaskPriority
 import com.udnahc.opentasks.data.model.TaskStatus
 import com.udnahc.opentasks.data.model.TaskTag
 import com.udnahc.opentasks.data.repository.AppSettingsRepository
@@ -35,6 +38,8 @@ import com.udnahc.opentasks.data.repository.CommittedMutation
 import com.udnahc.opentasks.data.repository.PostCommitWarningPhase
 import com.udnahc.opentasks.data.repository.TaskGraphDeletionResult
 import com.udnahc.opentasks.data.extensions.localNow
+import com.udnahc.opentasks.domain.usecase.task.TaskFilterDay
+import com.udnahc.opentasks.domain.usecase.task.includes
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.distinctUntilChanged
@@ -43,6 +48,7 @@ import kotlinx.coroutines.flow.onStart
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.datetime.LocalDate
 
 class FakeTaskRepository(initialTasks: List<Task> = emptyList()) : TaskRepository {
     private val tasksFlow = MutableStateFlow(initialTasks)
@@ -58,6 +64,10 @@ class FakeTaskRepository(initialTasks: List<Task> = emptyList()) : TaskRepositor
     var mutationPostCommitWarning: Throwable? = null
     var deleteGraphPostCommitWarning: Throwable? = null
     var allTasksSubscriptionCount = 0
+    var fullTaskSubscriptionCount = 0
+    var shortlistSubscriptionCount = 0
+    var filterSubscriptionCount = 0
+    var quadrantSubscriptionCount = 0
     var getTaskByIdCalls = 0
     var getTaskByIdUtcError: Throwable? = null
     var getTaskByIdUtcCalls = 0
@@ -72,16 +82,22 @@ class FakeTaskRepository(initialTasks: List<Task> = emptyList()) : TaskRepositor
         tasksFlow.value = tasks
     }
 
-    override fun getAllTasks(): Flow<List<Task>> = tasksFlow.onStart { allTasksSubscriptionCount += 1 }
+    private fun countedTasks() = tasksFlow.onStart { allTasksSubscriptionCount += 1 }
 
-    private fun activeRows() = getAllTasks().map { tasks -> tasks.filterNot { it.isDeleted } }
+    override fun getAllTasks(): Flow<List<Task>> = countedTasks().onStart { fullTaskSubscriptionCount += 1 }
+
+    private fun activeRows() = countedTasks().map { tasks -> tasks.filterNot { it.isDeleted } }
 
     override fun observeTaskOverviewRows() = activeRows().map { tasks ->
         tasks.map { TaskOverviewRow(it.categoryId, it.status, it.deadline, it.priority, it.isStarred, it.isShortlisted) }
     }.distinctUntilChanged()
 
     override fun observeTaskListRows(includeContent: Boolean, includeSyncState: Boolean) = activeRows().map { tasks ->
-        tasks.sortedByDescending { it.updatedAt }.map {
+        tasks.listRows(includeContent, includeSyncState)
+    }.distinctUntilChanged()
+
+    private fun List<Task>.listRows(includeContent: Boolean, includeSyncState: Boolean) =
+        sortedByDescending { it.updatedAt }.map {
             TaskListRow(
                 it.id, it.title, if (includeContent) it.content else "", it.priority, it.deadline,
                 it.recurrenceType, it.status, it.completedAt, it.isStarred, it.isShortlisted,
@@ -89,7 +105,27 @@ class FakeTaskRepository(initialTasks: List<Task> = emptyList()) : TaskRepositor
                 includeSyncState && it.isSynced,
             )
         }
-    }.distinctUntilChanged()
+
+    override fun observeShortlistRows() = tasksFlow.onStart { shortlistSubscriptionCount += 1 }
+        .map { tasks ->
+            tasks.filter { !it.isDeleted && it.status != TaskStatus.DONE }.sortedByDescending { it.updatedAt }.map {
+                ShortlistTaskRow(
+                    it.id, it.title, it.categoryId, it.status, it.deadline, it.recurrenceType,
+                    it.priority, it.isShortlisted, it.createdAt, it.updatedAt,
+                )
+            }
+        }.distinctUntilChanged()
+
+    override fun observeFilterCandidates(filter: TaskListFilter, today: LocalDate, includeContent: Boolean) =
+        tasksFlow.onStart { filterSubscriptionCount += 1 }.map { tasks ->
+            val day = TaskFilterDay(today)
+            tasks.filter { !it.isDeleted && filter.includes(it, day) }.listRows(includeContent, includeSyncState = false)
+        }.distinctUntilChanged()
+
+    override fun observeQuadrantRows(priority: TaskPriority, includeContent: Boolean) =
+        tasksFlow.onStart { quadrantSubscriptionCount += 1 }.map { tasks ->
+            tasks.filter { !it.isDeleted && it.priority == priority }.listRows(includeContent, includeSyncState = true)
+        }.distinctUntilChanged()
 
     override fun observeCalendarTasks() = activeRows().map { tasks ->
         tasks.sortedByDescending { it.updatedAt }.mapNotNull { task ->

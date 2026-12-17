@@ -29,6 +29,7 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flowOf
 import com.udnahc.opentasks.data.model.TaskListFilter
 import com.udnahc.opentasks.data.model.TaskPriority
+import com.udnahc.opentasks.data.model.TaskStatus
 import com.udnahc.opentasks.data.notification.NotificationScheduler
 import com.udnahc.opentasks.domain.action.settings.SaveTaskListViewModeAction
 import com.udnahc.opentasks.domain.action.settings.SaveTaskSortOptionAction
@@ -292,9 +293,12 @@ class DueTextProjectionTest : MainDispatcherRule() {
 
     @Test
     fun shortlistSharesReadsAndFormattedLabelsAcrossBothProjections() = runTest(dispatcher) {
-        val shortlisted = task.copy(isShortlisted = true)
+        val shortlisted = task.copy(isShortlisted = true, status = TaskStatus.IN_PROGRESS, updatedAt = 150L)
         val candidate = task.copy(id = "candidate", priority = TaskPriority.MEDIUM)
-        val tasks = FakeTaskRepository(listOf(shortlisted, candidate))
+        val tasks = FakeTaskRepository(listOf(
+            shortlisted, candidate, task.copy(id = "done", status = TaskStatus.DONE),
+            candidate.copy(id = "deleted", isDeleted = true),
+        ))
         val signal = daySignal()
         val formatter = CountingDueTextProvider()
         val viewModel = ShortlistViewModel(
@@ -311,18 +315,23 @@ class DueTextProjectionTest : MainDispatcherRule() {
                 val selected = this
                 val ready = awaitMatching { it.loadState == EditorLoadState.READY }
                 assertEquals("first:100", ready.toTackle.single().metaText)
+                assertEquals(shortlisted.copy(content = ""), ready.toTackle.single().task)
+                assertEquals(true, ready.toTackle.single().isOverdue)
+                assertEquals(1, ready.dueOutsideCount)
                 assertEquals(1, formatter.matrixCalls.get())
                 viewModel.chooserState(showAllTasks = false).test {
                     val groups = awaitMatching { it.loadState == EditorLoadState.READY }
-                    assertEquals(listOf(candidate), groups.suggestions.single().rows.map { it.task })
+                    assertEquals(listOf(candidate.copy(content = "")), groups.suggestions.single().rows.map { it.task })
                     assertEquals(emptyList(), groups.allTasks)
                     cancelAndIgnoreRemainingEvents()
                 }
                 viewModel.chooserState(showAllTasks = true).test {
                     val all = awaitMatching { it.loadState == EditorLoadState.READY }
                     assertEquals("first:100", all.allTasks.single().metaText)
+                    assertEquals(candidate.copy(content = ""), all.allTasks.single().task)
                     assertEquals(emptyList(), all.suggestions)
-                    assertEquals(1, tasks.allTasksSubscriptionCount)
+                    assertEquals(1, tasks.shortlistSubscriptionCount)
+                    assertEquals(0, tasks.fullTaskSubscriptionCount)
                     assertEquals(2, formatter.matrixCalls.get())
 
                     tasks.replaceTasks(listOf(shortlisted, candidate.copy(title = "renamed")))
@@ -345,10 +354,22 @@ class DueTextProjectionTest : MainDispatcherRule() {
                     viewModel.onIntent(ShortlistIntent.SetShortlisted(candidate.id, true))
                     val added = selected.awaitMatching { it.toTackle.size == 2 }
                     assertEquals(setOf(shortlisted.id, candidate.id), added.toTackle.map { it.task.id }.toSet())
+                    assertEquals(0, added.dueOutsideCount)
                     awaitMatching { it.allTasks.isEmpty() }
                     assertEquals(6, formatter.matrixCalls.get())
                     cancelAndIgnoreRemainingEvents()
                 }
+                val addedTask = viewModel.uiState.value.toTackle.single { it.task.id == candidate.id }.task
+                viewModel.onIntent(ShortlistIntent.ToggleComplete(addedTask))
+                assertEquals(shortlisted.id, awaitMatching { it.toTackle.size == 1 }.toTackle.single().task.id)
+                val stored = tasks.tasks.single { it.id == candidate.id }
+                assertEquals(TaskStatus.DONE, stored.status)
+                assertEquals(candidate.content, stored.content)
+                tasks.replaceTasks(tasks.tasks + candidate.copy(id = "hidden", deadline = 300L))
+                awaitMatching { it.dueOutsideCount == 1 }
+                assertEquals(6, formatter.matrixCalls.get())
+                assertEquals(1, tasks.shortlistSubscriptionCount)
+                assertEquals(0, tasks.fullTaskSubscriptionCount)
                 cancelAndIgnoreRemainingEvents()
             }
         } finally {

@@ -60,6 +60,7 @@ import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.test.runTest
+import kotlinx.datetime.LocalDate
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
@@ -113,6 +114,7 @@ class ReadStateRetryTest : MainDispatcherRule() {
             assertTrue(recovered.lists.isEmpty())
             assertEquals(2, attempts)
             assertEquals(1, tasks.allTasksSubscriptionCount)
+            assertEquals(0, tasks.fullTaskSubscriptionCount)
             cancelAndIgnoreRemainingEvents()
         }
     }
@@ -172,8 +174,9 @@ class ReadStateRetryTest : MainDispatcherRule() {
                 }
             }
 
+            val initialRows = FakeTaskRepository(listOf(selected, candidate)).observeShortlistRows().first()
             val tasks = object : TaskRepository by FakeTaskRepository() {
-                override fun getAllTasks() = read("tasks", if (fail.isCompleted) emptyList() else listOf(selected, candidate))
+                override fun observeShortlistRows() = read("tasks", if (fail.isCompleted) emptyList() else initialRows)
             }
             val categories = object : CategoryRepository by FakeCategoryRepository() {
                 override fun getAllCategories() = read("categories", listOf(category))
@@ -199,13 +202,15 @@ class ReadStateRetryTest : MainDispatcherRule() {
                     release.complete(Unit)
                     val rows = main.awaitItem()
                     assertEquals(EditorLoadState.READY, rows.loadState)
-                    assertEquals(selected, rows.toTackle.single().task)
+                    val displayed = rows.toTackle.single().task
+                    assertEquals(selected.copy(content = ""), displayed)
                     val choices = awaitMatching { it.loadState == EditorLoadState.READY }
                     val row = if (showAll) choices.allTasks.single() else choices.suggestions.single().rows.single()
-                    assertEquals(candidate, row.task)
+                    assertEquals(candidate.copy(content = ""), row.task)
                     assertEquals(category.name, row.metaText)
-                    vm.onIntent(ShortlistIntent.ToggleComplete(selected))
+                    vm.onIntent(ShortlistIntent.ToggleComplete(displayed))
                     assertEquals(selected.id, vm.taskPendingSeriesChoice.value?.taskId)
+                    assertEquals(selected.deadline, vm.taskPendingSeriesChoice.value?.expectedOccurrence)
                     fail.complete(Unit)
                     assertEquals(rows.copy(loadState = EditorLoadState.ERROR), main.awaitItem())
                     assertEquals(choices.copy(loadState = EditorLoadState.ERROR), awaitItem())
@@ -443,10 +448,10 @@ class ReadStateRetryTest : MainDispatcherRule() {
             val subscriptions = AtomicInteger()
             val task = testTask(id = "list", categoryId = "category")
             val repository = object : TaskRepository by FakeTaskRepository(listOf(task)) {
-                override fun observeTaskListRows(includeContent: Boolean, includeSyncState: Boolean) = flow {
+                override fun observeFilterCandidates(filter: TaskListFilter, today: LocalDate, includeContent: Boolean) = flow {
                     val attempt = if (source == "tasks") subscriptions.incrementAndGet() else 0
                     if (attempt == 1) { started.complete(Unit); release.await() } else if (attempt > 1) retryRelease.await()
-                    emit(FakeTaskRepository(listOf(task)).observeTaskListRows(includeContent, includeSyncState).first())
+                    emit(FakeTaskRepository(listOf(task)).observeFilterCandidates(filter, today, includeContent).first())
                     if (attempt == 1) { fail.await(); error("Injected task failure") }
                     awaitCancellation()
                 }

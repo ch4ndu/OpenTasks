@@ -137,9 +137,7 @@ class MatrixViewModel(
 
     private fun projectDetail(selection: QuadrantState, reimagined: Boolean): Flow<QuadrantState> {
         val classicList = !reimagined && selection.viewMode == TaskListViewMode.LIST
-        val tasks = observeTasksByPriority.displayRows(includeContent = classicList)
-            .map { it[selection.priority].orEmpty() }
-            .distinctUntilChanged()
+        val tasks = observeTasksByPriority.quadrantRows(selection.priority, includeContent = classicList)
         val projector = TaskRowProjector(taskDueTextProvider)
         val rows = combine(tasks, formattingContexts) { items, context ->
             val texts = projector.project(items, TaskDueStyle.MATRIX, context, includePreviews = classicList)

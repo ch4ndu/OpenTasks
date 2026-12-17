@@ -7,6 +7,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.structuralEqualityPolicy
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.Dp
 import com.udnahc.opentasks.domain.usecase.task.CalendarTaskRowProjection
 import com.udnahc.opentasks.data.extensions.MILLIS_PER_DAY
@@ -84,6 +85,48 @@ internal fun CalendarTaskRowProjection.timelineOffset(hourHeight: Dp, reimagined
 internal fun CalendarTaskRowProjection.timelineHeight(hourHeight: Dp, classicHeight: Dp, reimagined: Boolean): Dp =
     if (reimagined) hourHeight * (displayEndMinutes - layoutStartMinutes) / 60f else classicHeight
 
+/** Bucket scroll offsets by hour, including a final bucket for minimum-height bars past midnight. */
+internal class CalendarTimedRowLookup(
+    rows: List<CalendarTaskRowProjection>,
+    viewportHeightPx: Int,
+    hourHeight: Dp,
+    classicHeight: Dp,
+    density: Density,
+    reimagined: Boolean,
+) {
+    private class Bar(val row: CalendarTaskRowProjection, val offsets: IntRange)
+
+    private val hourPx = with(density) { hourHeight.roundToPx().coerceAtLeast(1) }
+    private val buckets = List(25) { mutableListOf<Bar>() }
+    private val boundaries: List<Int>
+
+    init {
+        val changes = mutableSetOf<Int>()
+        if (viewportHeightPx > 0) with(density) {
+            for (row in rows) {
+                val top = row.timelineOffset(hourHeight, reimagined).roundToPx()
+                val height = row.timelineHeight(hourHeight, classicHeight, reimagined).roundToPx()
+                val offsets = (top - viewportHeightPx + 1) until (top + height)
+                val bar = Bar(row, offsets)
+                for (bucket in bucketAt(offsets.first)..bucketAt(offsets.last)) buckets[bucket].add(bar)
+                changes.add(offsets.first)
+                changes.add(offsets.last + 1)
+            }
+        }
+        boundaries = changes.sorted()
+    }
+
+    private fun bucketAt(offset: Int) = (offset / hourPx).coerceIn(buckets.indices)
+
+    fun boundaryAt(offset: Int): Int {
+        val index = boundaries.binarySearch(offset)
+        return if (index >= 0) offset else boundaries.getOrNull(-index - 2) ?: Int.MIN_VALUE
+    }
+
+    fun visibleAt(offset: Int): List<CalendarTaskRowProjection> =
+        buckets[bucketAt(offset)].mapNotNull { if (offset in it.offsets) it.row else null }
+}
+
 @Composable
 internal fun rememberVisibleTimedRows(
     rows: List<CalendarTaskRowProjection>,
@@ -95,28 +138,14 @@ internal fun rememberVisibleTimedRows(
 ): List<CalendarTaskRowProjection> {
     if (rows.isEmpty() || viewportHeightPx == 0) return emptyList()
     val density = LocalDensity.current
-    // Each range contains the scroll offsets where at least one painted pixel is visible.
-    val ranges = remember(rows, viewportHeightPx, hourHeight, classicHeight, density, reimagined) {
-        rows.map { row ->
-            with(density) {
-                val top = row.timelineOffset(hourHeight, reimagined).roundToPx()
-                val height = row.timelineHeight(hourHeight, classicHeight, reimagined).roundToPx()
-                (top - viewportHeightPx + 1) until (top + height)
-            }
-        }
-    }
-    val boundaries = remember(ranges) {
-        ranges.flatMap { listOf(it.first, it.last + 1) }.distinct().sorted()
+    val lookup = remember(rows, viewportHeightPx, hourHeight, classicHeight, density, reimagined) {
+        CalendarTimedRowLookup(rows, viewportHeightPx, hourHeight, classicHeight, density, reimagined)
     }
     // Between bar entries and exits scrolling only moves the existing layout.
-    val boundaryIndex by remember(scrollState, boundaries) {
+    val boundary by remember(scrollState, lookup) {
         derivedStateOf(structuralEqualityPolicy()) {
-            val index = boundaries.binarySearch(scrollState.value)
-            if (index >= 0) index else -index - 2
+            lookup.boundaryAt(scrollState.value)
         }
     }
-    return remember(rows, ranges, boundaries, boundaryIndex) {
-        val offset = boundaries.getOrNull(boundaryIndex) ?: return@remember emptyList()
-        rows.filterIndexed { index, _ -> offset in ranges[index] }
-    }
+    return remember(lookup, boundary) { lookup.visibleAt(boundary) }
 }

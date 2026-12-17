@@ -15,8 +15,11 @@ import com.udnahc.opentasks.data.model.CalendarTaskRecord
 import com.udnahc.opentasks.data.model.CalendarTaskSpan
 import com.udnahc.opentasks.data.model.LinkedTaskRow
 import com.udnahc.opentasks.data.model.NoteTaskLink
+import com.udnahc.opentasks.data.model.ShortlistTaskRow
+import com.udnahc.opentasks.data.model.TaskListFilter
 import com.udnahc.opentasks.data.model.TaskListRow
 import com.udnahc.opentasks.data.model.TaskOverviewRow
+import com.udnahc.opentasks.data.model.TaskPriority
 import com.udnahc.opentasks.data.model.RecurrenceType
 import com.udnahc.opentasks.data.model.TaskEditorSnapshot
 import com.udnahc.opentasks.data.model.TaskFormData
@@ -45,6 +48,11 @@ import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.withContext
+import kotlinx.datetime.DateTimeUnit
+import kotlinx.datetime.LocalDate
+import kotlinx.datetime.TimeZone
+import kotlinx.datetime.atStartOfDayIn
+import kotlinx.datetime.plus
 import org.lighthousegames.logging.logging
 
 private val log = logging("TaskRepository")
@@ -71,7 +79,48 @@ class TaskRepositoryImpl(
         taskDao.observeTaskOverviewRows().localRows { copy(deadline = deadline?.let(::utcToLocal)) }
 
     override fun observeTaskListRows(includeContent: Boolean, includeSyncState: Boolean): Flow<List<TaskListRow>> =
-        taskDao.observeTaskListRows(includeContent, includeSyncState).localRows {
+        taskDao.observeTaskListRows(includeContent, includeSyncState).localListRows()
+
+    override fun observeShortlistRows(): Flow<List<ShortlistTaskRow>> =
+        taskDao.observeShortlistRows().localRows {
+            copy(
+                deadline = deadline?.let(::utcToLocal),
+                createdAt = utcToLocal(createdAt),
+                updatedAt = utcToLocal(updatedAt),
+            )
+        }
+
+    override fun observeFilterCandidates(
+        filter: TaskListFilter,
+        today: LocalDate,
+        includeContent: Boolean,
+    ): Flow<List<TaskListRow>> {
+        // Room can re-emit after a zone change. Allow one day for the UTC offset and one for padding.
+        val paddingDays = 2
+        fun midnightUtc(offset: Int) = today.plus(offset, DateTimeUnit.DAY)
+            .atStartOfDayIn(TimeZone.UTC).toEpochMilliseconds()
+
+        return when (filter) {
+            is TaskListFilter.Category -> taskDao.observeCategoryRows(filter.id, includeContent)
+            TaskListFilter.Starred -> taskDao.observeStarredRows(includeContent)
+            TaskListFilter.Shortlist -> taskDao.observeShortlistedListRows(includeContent)
+            TaskListFilter.NoDate -> taskDao.observeUndatedRows(includeContent)
+            TaskListFilter.HighPriority -> taskDao.observeHighPriorityRows(includeContent)
+            TaskListFilter.Today -> taskDao.observeTodayRows(
+                midnightUtc(-paddingDays), midnightUtc(1 + paddingDays), includeContent,
+            )
+            TaskListFilter.Overdue -> taskDao.observeOverdueRows(midnightUtc(paddingDays), includeContent)
+            TaskListFilter.DueThisWeek -> taskDao.observeWeekRows(
+                midnightUtc(-paddingDays), midnightUtc(7 + paddingDays), includeContent,
+            )
+        }.localListRows()
+    }
+
+    override fun observeQuadrantRows(priority: TaskPriority, includeContent: Boolean): Flow<List<TaskListRow>> =
+        taskDao.observeQuadrantRows(priority, includeContent).localListRows()
+
+    private fun Flow<List<TaskListRow>>.localListRows() =
+        localRows {
             copy(
                 deadline = deadline?.let(::utcToLocal),
                 completedAt = completedAt?.let(::utcToLocal),

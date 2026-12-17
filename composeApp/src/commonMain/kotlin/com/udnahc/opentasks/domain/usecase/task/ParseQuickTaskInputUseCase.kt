@@ -16,43 +16,33 @@ class ParseQuickTaskInputUseCase {
         context: QuickTaskCreationContext,
         suppressedTokenSignatures: Set<String> = emptySet(),
     ): QuickTaskParseResult {
-        val suffixCandidates = suffixCandidates(rawInput)
-        val selected = QuickTaskTokenKind.entries.mapNotNull { kind ->
-            suffixCandidates.lastOrNull { it.kind == kind }
-        }
-        val timeCandidate = selected.firstOrNull { it.kind == QuickTaskTokenKind.TIME }
-        val dateCandidate = selected.firstOrNull { it.kind == QuickTaskTokenKind.DATE }
-        val recurrenceCandidate = selected.firstOrNull { it.kind == QuickTaskTokenKind.RECURRENCE }
-        val signatures = selected.associateWith { it.signature(rawInput) }
-        val activeTime = timeCandidate
-            ?.takeIf { signatures.getValue(it) !in suppressedTokenSignatures }
-            ?.time
-        val resolvedDate = dateCandidate?.resolveDate(reference, activeTime)
-        val recurrenceDate = recurrenceCandidate?.resolveRecurrenceDate(reference, activeTime)
-
-        val tokens = selected.sortedBy { it.range.first }.map { candidate ->
-            val signature = signatures.getValue(candidate)
-            QuickTaskToken(
-                kind = candidate.kind,
-                sourceRange = candidate.range,
-                sourceText = rawInput.substring(candidate.range),
+        fun Candidate.toToken(resolvedDate: LocalDate? = null): QuickTaskToken {
+            val sourceText = rawInput.substring(range)
+            val signature = "${kind.name}:${sourceText.lowercase().replace(WHITESPACE_REGEX, " ").trim()}"
+            return QuickTaskToken(
+                kind = kind,
+                sourceRange = range,
+                sourceText = sourceText,
                 signature = signature,
-                resolvedDate = when (candidate.kind) {
-                    QuickTaskTokenKind.DATE -> resolvedDate
-                    QuickTaskTokenKind.RECURRENCE -> recurrenceDate
-                    QuickTaskTokenKind.TIME -> null
-                },
-                resolvedTime = candidate.time,
-                recurrenceType = candidate.recurrenceType,
+                resolvedDate = resolvedDate,
+                resolvedTime = time,
+                recurrenceType = recurrenceType,
                 isActive = signature !in suppressedTokenSignatures,
             )
         }
 
-        val activeDate = tokens.firstOrNull { it.kind == QuickTaskTokenKind.DATE && it.isActive }
-            ?.resolvedDate
-        val activeRecurrence = tokens.firstOrNull {
-            it.kind == QuickTaskTokenKind.RECURRENCE && it.isActive
+        val selected = selectSuffixCandidates(rawInput)
+        val timeToken = selected[QuickTaskTokenKind.TIME]?.toToken()
+        val activeTime = timeToken?.takeIf { it.isActive }?.resolvedTime
+        val dateToken = selected[QuickTaskTokenKind.DATE]?.let {
+            it.toToken(it.resolveDate(reference, activeTime))
         }
+        val recurrenceToken = selected[QuickTaskTokenKind.RECURRENCE]?.let {
+            it.toToken(it.resolveRecurrenceDate(reference, activeTime))
+        }
+        val tokens = listOfNotNull(timeToken, dateToken, recurrenceToken).sortedBy { it.sourceRange.first }
+        val activeDate = dateToken?.takeIf { it.isActive }?.resolvedDate
+        val activeRecurrence = recurrenceToken?.takeIf { it.isActive }
         val deadlineDate = activeDate
             ?: activeRecurrence?.resolvedDate
             ?: context.fallbackDate
@@ -80,21 +70,22 @@ class ParseQuickTaskInputUseCase {
         )
     }
 
-    private fun suffixCandidates(input: String): List<Candidate> {
-        val candidates = buildCandidates(input)
-        val suffix = mutableListOf<Candidate>()
+    private fun selectSuffixCandidates(input: String): Map<QuickTaskTokenKind, Candidate> {
+        val candidates = buildCandidates(input).sortedWith(
+            compareByDescending<Candidate> { it.range.last }.thenBy { it.range.first }
+        )
+        val selected = mutableMapOf<QuickTaskTokenKind, Candidate>()
         var suffixStart = input.length
-        while (true) {
-            val candidate = candidates
-                .asSequence()
-                .filter { it.range.last < suffixStart }
-                .filter { onlySeparators(input, it.range.last + 1, suffixStart) }
-                .maxWithOrNull(compareBy<Candidate> { it.range.last }.thenByDescending { it.range.first })
-                ?: break
-            suffix += candidate
+        for (candidate in candidates) {
+            if (candidate.range.last >= suffixStart) continue
+            if (!onlySeparators(input, candidate.range.last + 1, suffixStart)) break
+
+            // A displaced token stays literal but still connects earlier clauses to the suffix.
+            selected.getOrPut(candidate.kind) { candidate }
+            if (selected.size == QuickTaskTokenKind.entries.size) break
             suffixStart = candidate.range.first
         }
-        return suffix.sortedBy { it.range.first }
+        return selected
     }
 
     private fun buildCandidates(input: String): List<Candidate> = buildList {
@@ -236,9 +227,6 @@ class ParseQuickTaskInputUseCase {
             reference.date.plus(1, DateTimeUnit.DAY)
         }
 
-    private fun Candidate.signature(input: String): String =
-        "${kind.name}:${input.substring(range).lowercase().replace(WHITESPACE_REGEX, " ").trim()}"
-
     private fun cleanTitle(input: String, ranges: List<IntRange>): String {
         if (ranges.isEmpty()) return normalizeTitle(input)
         val removed = buildString(input.length) {
@@ -257,10 +245,11 @@ class ParseQuickTaskInputUseCase {
         .trim()
 
     private fun onlySeparators(input: String, start: Int, endExclusive: Int): Boolean {
-        if (start >= endExclusive) return true
-        return input.substring(start, endExclusive).all {
-            it.isWhitespace() || it == ',' || it == ';' || it == ':' || it == '-' || it == '\u2013' || it == '\u2014'
+        for (index in start until endExclusive) {
+            val character = input[index]
+            if (!character.isWhitespace() && character !in ",;:-\u2013\u2014") return false
         }
+        return true
     }
 
     private fun weekdayFromName(value: String?): DayOfWeek? = when (value?.lowercase()) {

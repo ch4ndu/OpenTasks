@@ -24,6 +24,7 @@ import com.udnahc.opentasks.domain.usecase.countdown.ObserveAllCountdownsUseCase
 import com.udnahc.opentasks.domain.usecase.settings.ObserveCalendarListDisplayModePreferenceUseCase
 import com.udnahc.opentasks.domain.usecase.settings.ObserveCalendarViewPreferenceUseCase
 import com.udnahc.opentasks.domain.usecase.task.CalendarRenderState
+import com.udnahc.opentasks.domain.usecase.task.CalendarVisibleRange
 import com.udnahc.opentasks.domain.usecase.task.CountingCalendarFormatter
 import com.udnahc.opentasks.domain.usecase.task.ObserveTasksByDayUseCase
 import com.udnahc.opentasks.testutil.FakeAppSettingsRepository
@@ -261,16 +262,60 @@ class CalendarViewModelProjectionTest : MainDispatcherRule() {
             localDaySignal = LocalDaySignal(currentDate = { LocalDate(2026, 5, 4) }),
         )
         val pages = CalendarPages(day = DAY_PAGER_CENTRE + 2)
-        model.state.map { it.render }.test {
-            val initial = awaitMatching { it.taskDayKeys == setOf(dayKey(today)) }
+        model.state.test {
+            val initial = awaitMatching { it.render.taskDayKeys == setOf(dayKey(today)) }.render
             assertEquals(start, initial.calendarDaysByDay.getValue(dayKey(today)).rows.single().task.deadline)
             model.onIntent(CalendarIntent.Viewport(pages))
-            assertTrue(awaitItem().taskDayKeys.isEmpty())
+            assertTrue(awaitItem().render.taskDayKeys.isEmpty())
             model.onIntent(CalendarIntent.Viewport(pages.copy(reimagined = true)))
-            val continued = awaitItem()
+            val continued = awaitItem().render
             assertEquals(setOf(dayKey(today) + 1, dayKey(today) + 2), continued.taskDayKeys)
             assertEquals(start, continued.calendarDaysByDay.getValue(dayKey(today) + 2).rows.single().task.deadline)
+            model.onIntent(CalendarIntent.DayStrip(CalendarVisibleRange(LocalDate(2026, 5, 4), LocalDate(2026, 5, 8))))
+            val withStrip = awaitItem()
+            assertEquals(setOf(dayKey(today), dayKey(today) + 1, dayKey(today) + 2), withStrip.stripTaskDayKeys)
+            assertEquals(continued.taskDayKeys, withStrip.render.taskDayKeys)
             assertEquals(1, tasks.allTasksSubscriptionCount)
+            cancelAndIgnoreRemainingEvents()
+        }
+    }
+
+    @Test
+    fun onlyReimaginedTimelinesPositionOverlapsAndModeChangesReuseText() = runTest(dispatcher) {
+        val start = startOfDayLocalMillis(2026, 5, 4) + 10 * MILLIS_PER_HOUR
+        val key = dayKey(start)
+        val formatter = CountingCalendarFormatter()
+        val settings = FakeAppSettingsRepository(mapOf("calendar_view_preference" to CalendarViewPreference.DAY.name))
+        val model = calendarViewModel(
+            taskRepository = FakeTaskRepository(listOf(
+                testTask(id = "first", deadline = start),
+                testTask(id = "second", deadline = start),
+            )),
+            settingsRepository = settings,
+            localDaySignal = LocalDaySignal(currentDate = { LocalDate(2026, 5, 4) }),
+            formatter = formatter,
+        )
+        model.state.test {
+            val classic = awaitMatching { it.loadState == CalendarLoadState.READY }
+            assertEquals(listOf(1, 1), classic.render.calendarDaysByDay.getValue(key).timedRows.map { it.laneCount })
+            model.onIntent(CalendarIntent.Viewport(CalendarPages(reimagined = true)))
+            val day = awaitMatching { it.reimagined && it.loadState == CalendarLoadState.READY }
+            val positioned = day.render.calendarDaysByDay.getValue(key)
+            assertEquals(listOf(0, 1), positioned.timedRows.map { it.laneIndex })
+            assertEquals(listOf(2, 2), positioned.timedRows.map { it.laneCount })
+            formatter.clearRecordedWork()
+            for (view in listOf(CalendarViewPreference.MONTH, CalendarViewPreference.THREE_DAY, CalendarViewPreference.WEEK)) {
+                settings.setValue("calendar_view_preference", view.name)
+                val ready = awaitMatching { it.loadState == CalendarLoadState.READY && it.render.viewPreference == view }
+                val projection = ready.render.calendarDaysByDay.getValue(key)
+                val expected = if (view == CalendarViewPreference.THREE_DAY) positioned.timedRows else
+                    positioned.timedRows.map { it.copy(laneIndex = 0, laneCount = 1) }
+                assertEquals(expected, projection.timedRows)
+                assertEquals(expected, projection.rows)
+                assertEquals(expected, projection.monthPreview.rows)
+                assertTrue(formatter.formattedMillis.none { dayKey(it) == key })
+            }
+            assertEquals(24, formatter.hourFormatCalls)
             cancelAndIgnoreRemainingEvents()
         }
     }

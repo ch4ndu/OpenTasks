@@ -10,10 +10,22 @@ import com.udnahc.opentasks.data.model.CalendarTaskRecord
 import com.udnahc.opentasks.data.model.CalendarTaskSpan
 import com.udnahc.opentasks.data.model.LinkedTaskRow
 import com.udnahc.opentasks.data.model.NoteTaskLink
+import com.udnahc.opentasks.data.model.ShortlistTaskRow
 import com.udnahc.opentasks.data.model.Task
 import com.udnahc.opentasks.data.model.TaskListRow
 import com.udnahc.opentasks.data.model.TaskOverviewRow
+import com.udnahc.opentasks.data.model.TaskPriority
 import kotlinx.coroutines.flow.Flow
+
+private const val FILTER_ROWS = """
+    SELECT id, title, CASE WHEN :includeContent THEN content ELSE '' END AS content,
+           priority, deadline, recurrenceType, status, completedAt, isStarred, isShortlisted,
+           categoryId, createdAt, updatedAt, NULL AS pbId, 0 AS isSynced
+    FROM tasks WHERE isDeleted = 0 AND
+"""
+
+// Match the reverse scan of the (isDeleted, updatedAt) index even when a filter uses another index.
+private const val UPDATE_ORDER = " ORDER BY updatedAt DESC, rowid DESC"
 
 @Dao
 interface TaskDao {
@@ -45,6 +57,50 @@ interface TaskDao {
         FROM tasks WHERE isDeleted = 0 ORDER BY updatedAt DESC
     """)
     fun observeTaskListRows(includeContent: Boolean, includeSyncState: Boolean): Flow<List<TaskListRow>>
+
+    @Query("""
+        SELECT id, title, categoryId, status, deadline, recurrenceType, priority, isShortlisted,
+               createdAt, updatedAt
+        FROM tasks WHERE isDeleted = 0 AND status != 'DONE'
+    """ + UPDATE_ORDER)
+    fun observeShortlistRows(): Flow<List<ShortlistTaskRow>>
+
+    @Query(FILTER_ROWS + "categoryId = :categoryId" + UPDATE_ORDER)
+    fun observeCategoryRows(categoryId: String, includeContent: Boolean): Flow<List<TaskListRow>>
+
+    @Query(FILTER_ROWS + "isStarred != 0" + UPDATE_ORDER)
+    fun observeStarredRows(includeContent: Boolean): Flow<List<TaskListRow>>
+
+    @Query(FILTER_ROWS + "status != 'DONE' AND isShortlisted != 0" + UPDATE_ORDER)
+    fun observeShortlistedListRows(includeContent: Boolean): Flow<List<TaskListRow>>
+
+    @Query(FILTER_ROWS + "status != 'DONE' AND deadline IS NULL" + UPDATE_ORDER)
+    fun observeUndatedRows(includeContent: Boolean): Flow<List<TaskListRow>>
+
+    @Query(FILTER_ROWS + "status != 'DONE' AND priority = 'HIGH'" + UPDATE_ORDER)
+    fun observeHighPriorityRows(includeContent: Boolean): Flow<List<TaskListRow>>
+
+    @Query(FILTER_ROWS + """
+        ((status != 'DONE' AND deadline < :endUtc)
+         OR (status = 'DONE' AND completedAt >= :startUtc AND completedAt < :endUtc))
+    """ + UPDATE_ORDER)
+    fun observeTodayRows(startUtc: Long, endUtc: Long, includeContent: Boolean): Flow<List<TaskListRow>>
+
+    @Query(FILTER_ROWS + "status != 'DONE' AND deadline < :endUtc" + UPDATE_ORDER)
+    fun observeOverdueRows(endUtc: Long, includeContent: Boolean): Flow<List<TaskListRow>>
+
+    @Query(FILTER_ROWS + "status != 'DONE' AND deadline >= :startUtc AND deadline < :endUtc" + UPDATE_ORDER)
+    fun observeWeekRows(startUtc: Long, endUtc: Long, includeContent: Boolean): Flow<List<TaskListRow>>
+
+    // Mirror Converters.toTaskPriority for unrecognized stored values.
+    @Query("""
+        SELECT id, title, CASE WHEN :includeContent THEN content ELSE '' END AS content,
+               priority, deadline, recurrenceType, status, completedAt, isStarred, isShortlisted,
+               categoryId, createdAt, updatedAt, pbId, isSynced
+        FROM tasks WHERE isDeleted = 0 AND
+            (priority = :priority OR (:priority = 'NONE' AND priority NOT IN ('HIGH', 'MEDIUM', 'LOW')))
+    """ + UPDATE_ORDER)
+    fun observeQuadrantRows(priority: TaskPriority, includeContent: Boolean): Flow<List<TaskListRow>>
 
     @Query("""
         SELECT id, title, priority, deadline, endDeadline, isAllDay, notifyBeforeValue,

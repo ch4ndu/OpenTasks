@@ -71,6 +71,7 @@ import com.udnahc.opentasks.domain.usecase.task.ObserveActiveTaskIdsUseCase
 import com.udnahc.opentasks.domain.usecase.task.ObserveAllTasksUseCase
 import com.udnahc.opentasks.domain.usecase.task.ObserveLinkedTasksUseCase
 import com.udnahc.opentasks.domain.usecase.task.ObserveNoteTaskLinksUseCase
+import com.udnahc.opentasks.domain.usecase.task.ObserveShortlistUseCase
 import com.udnahc.opentasks.domain.usecase.task.ObserveTaskByIdUseCase
 import com.udnahc.opentasks.domain.usecase.task.ObserveTaskOverviewCountsUseCase
 import com.udnahc.opentasks.domain.usecase.task.ObserveTasksByDayUseCase
@@ -501,6 +502,11 @@ class PersistenceTest {
         )
         val filtered = ObserveTasksForFilterUseCase(repository, signal)
         val list = full.map { it.copy(pbId = null, isSynced = false) }
+        val shortlist = ObserveShortlistUseCase(repository, signal)().first()
+        assertEquals(listOf(overdue.copy(content = "", isStarred = false, pbId = null, isSynced = false)), shortlist.shortlisted)
+        assertEquals(listOf(due, later, undated).map { it.copy(content = "") }, shortlist.candidates)
+        assertEquals(1, shortlist.dueOutsideCount)
+        assertEquals(setOf(overdue.id), shortlist.overdueIds)
         assertEquals(list, filtered.displayRows(category, includeContent = true).first())
         val board = list.map { it.copy(content = "") }
         assertEquals(board, ObserveAllTasksUseCase(repository).displayRows().first())
@@ -512,10 +518,101 @@ class PersistenceTest {
         val groups = matrix().first()
         assertEquals(listOf(overdue, done), groups[TaskPriority.HIGH])
         assertEquals(groups, matrix.displayRows(includeContent = true).first())
+        assertEquals(listOf(overdue, done), matrix.quadrantRows(TaskPriority.HIGH, includeContent = true).first())
         assertEquals(
             groups.mapValues { (_, tasks) -> tasks.map { it.copy(content = "") } },
             matrix.displayRows(includeContent = false).first(),
         )
+    }
+
+    @Test
+    fun weekReadKeepsNewLocalMidnightAfterZoneChangeOnSameSubscription() = runTest {
+        val previousZone = java.util.TimeZone.getDefault()
+        try {
+            java.util.TimeZone.setDefault(java.util.TimeZone.getTimeZone("GMT-12:00"))
+            val dao = database.taskDao()
+            val repository = TaskRepositoryImpl(dao, NoOpSyncTrigger, database, mutationGate = mutationGate)
+            val day = LocalDaySignal(currentDate = { LocalDate(2026, 5, 4) })
+            val filtered = ObserveTasksForFilterUseCase(repository, day)
+            val late = testTask(id = "late", deadline = computeLocalMillis(2026, 5, 10, 23, 30))
+            dao.insert(late.withUtcTimestamps())
+
+            filtered.displayRows(TaskListFilter.DueThisWeek, includeContent = true).test {
+                assertEquals(listOf(late), awaitItem())
+                // The new midnight is 26 hours earlier. The previously visible deadline moves past week end.
+                java.util.TimeZone.setDefault(java.util.TimeZone.getTimeZone("GMT+14:00"))
+                val early = testTask(id = "early", deadline = computeLocalMillis(2026, 5, 4, 0, 30))
+                dao.insert(early.withUtcTimestamps())
+                assertEquals(listOf(early), awaitItem())
+                cancelAndIgnoreRemainingEvents()
+            }
+        } finally {
+            java.util.TimeZone.setDefault(previousZone)
+        }
+    }
+
+    @Test
+    fun filteredRowsMatchLocalPredicatesAcrossDstAndUnknownStoredEnums() = runTest {
+        val previousZone = java.util.TimeZone.getDefault()
+        try {
+            java.util.TimeZone.setDefault(java.util.TimeZone.getTimeZone("America/Chicago"))
+            val dao = database.taskDao()
+            val repository = TaskRepositoryImpl(dao, NoOpSyncTrigger, database, mutationGate = mutationGate)
+            val category = TaskListFilter.Category("work")
+            val filters = listOf(
+                category, TaskListFilter.Starred, TaskListFilter.Shortlist, TaskListFilter.HighPriority,
+                TaskListFilter.NoDate, TaskListFilter.Today, TaskListFilter.Overdue, TaskListFilter.DueThisWeek,
+            )
+            for (date in listOf(LocalDate(2026, 3, 8), LocalDate(2026, 11, 1))) {
+                dao.deleteAll()
+                val start = computeLocalMillis(date.year, date.monthNumber, date.dayOfMonth, hour = 0)
+                val tomorrow = start + MILLIS_PER_DAY
+                val weekEnd = start + 7 * MILLIS_PER_DAY
+                val work = testTask(categoryId = category.id, priority = TaskPriority.HIGH, isStarred = true)
+                val done = work.copy(status = TaskStatus.DONE, deadline = null)
+                val tasks = listOf(
+                    work.copy(id = "overdue", deadline = start - 1, isShortlisted = true),
+                    work.copy(id = "unknown", deadline = start),
+                    work.copy(id = "late", deadline = tomorrow - 1, status = TaskStatus.IN_PROGRESS),
+                    work.copy(id = "tomorrow", deadline = tomorrow),
+                    work.copy(id = "week", deadline = weekEnd - 1),
+                    work.copy(id = "next-week", deadline = weekEnd),
+                    testTask(id = "distant", deadline = weekEnd + 3 * MILLIS_PER_DAY),
+                    testTask(id = "undated"),
+                    done.copy(id = "before", completedAt = start - 1),
+                    done.copy(id = "today", completedAt = start),
+                    done.copy(id = "after", completedAt = tomorrow),
+                    done.copy(id = "missing", deadline = start),
+                    work.copy(id = "deleted", deadline = start, isDeleted = true),
+                )
+                for (task in tasks) dao.insert(task.withUtcTimestamps())
+                database.useWriterConnection { connection ->
+                    connection.usePrepared("UPDATE tasks SET status = 'future', priority = 'future' WHERE id = 'unknown'") {
+                        it.step()
+                    }
+                }
+                val filtered = ObserveTasksForFilterUseCase(repository, LocalDaySignal(currentDate = { date }))
+                for (filter in filters) {
+                    val expected = filtered(filter).first()
+                    assertEquals(expected, filtered.displayRows(filter, includeContent = true).first(), "$date $filter")
+                    val candidates = repository.observeFilterCandidates(filter, date, includeContent = false).first()
+                    assertTrue(candidates.all { it.content.isEmpty() && it.id != "distant" }, "$date $filter")
+                    val ids = candidates.map { it.id }
+                    when (filter) {
+                        TaskListFilter.Today -> assertTrue("before" in ids && "after" in ids && "tomorrow" in ids)
+                        TaskListFilter.Overdue -> assertTrue("late" in ids)
+                        TaskListFilter.DueThisWeek -> assertTrue("overdue" in ids && "next-week" in ids)
+                        else -> assertEquals(expected.map { it.id }, ids, "$date $filter")
+                    }
+                }
+                val none = ObserveTasksByPriorityUseCase(repository).quadrantRows(TaskPriority.NONE, false).first()
+                assertEquals(setOf("unknown", "distant", "undated"), none.map { it.id }.toSet())
+                assertEquals(TaskStatus.TODO, none.single { it.id == "unknown" }.status)
+                assertTrue(none.all { it.content.isEmpty() })
+            }
+        } finally {
+            java.util.TimeZone.setDefault(previousZone)
+        }
     }
 
     @Test

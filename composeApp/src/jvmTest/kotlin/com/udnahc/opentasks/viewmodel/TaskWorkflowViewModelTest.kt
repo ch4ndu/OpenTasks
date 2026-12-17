@@ -108,6 +108,48 @@ class TaskWorkflowViewModelTest : MainDispatcherRule() {
     }
 
     @Test
+    fun bulkApplySkipsRemovedRowsAndClearAlsoForgetsHiddenIds() = runTest(dispatcher) {
+        val hidden = testTask(id = "hidden")
+        val visible = testTask(id = "visible")
+        val repository = FakeTaskRepository(listOf(hidden, visible))
+        val categories = FakeCategoryRepository()
+        val viewModel = BulkTasksViewModel(
+            null, ObserveAllTasksUseCase(repository), ObserveAllCategoriesUseCase(categories),
+            LocalDaySignal(), PlainTaskDueTextProvider, BulkUpdateTasksAction(repository, categories), boundary().first,
+        )
+        viewModel.state.test {
+            val initial = awaitMatching { it.rows.size == 2 }
+            viewModel.onIntent(BulkTasksIntent.SelectAll)
+            val renamed = hidden.copy(title = "Zebra")
+            repository.replaceTasks(listOf(renamed, visible))
+            val reordered = awaitMatching { it.rows.lastOrNull()?.task?.title == renamed.title }
+            assertSame(initial.visibleIds, reordered.visibleIds)
+            assertEquals(setOf(hidden.id, visible.id), viewModel.selectedIds.value)
+
+            repository.replaceTasks(listOf(visible))
+            awaitMatching { it.rows.singleOrNull()?.task?.id == visible.id }
+            assertEquals(setOf(visible.id), viewModel.selectedIds.value)
+            viewModel.onIntent(BulkTasksIntent.Apply(BulkTaskChange.Shortlist(true)))
+            val result = viewModel.result.first { it != null }
+            assertEquals(BulkTaskResult(setOf(visible.id), emptySet()), result)
+            assertEquals(1, repository.mutateExistingCalls)
+            assertTrue(viewModel.selectedIds.value.isEmpty())
+
+            val updated = repository.tasks.single()
+            repository.replaceTasks(listOf(hidden, updated))
+            awaitMatching { it.rows.size == 2 }
+            assertEquals(setOf(hidden.id), viewModel.selectedIds.value)
+            repository.replaceTasks(listOf(updated))
+            awaitMatching { it.rows.size == 1 }
+            viewModel.onIntent(BulkTasksIntent.Clear)
+            repository.replaceTasks(listOf(hidden, updated))
+            awaitMatching { it.rows.size == 2 }
+            assertTrue(viewModel.selectedIds.value.isEmpty())
+            cancelAndIgnoreRemainingEvents()
+        }
+    }
+
+    @Test
     fun bulkBusySurvivesSuspendedMutationAndPublishesPartialResult() = runTest(dispatcher) {
         val first = testTask(id = "first")
         val second = testTask(id = "second")
@@ -127,7 +169,12 @@ class TaskWorkflowViewModelTest : MainDispatcherRule() {
         viewModel.state.test {
             awaitMatching { !it.loading && it.rows.size == 2 }
             viewModel.onIntent(BulkTasksIntent.SelectAll)
-            viewModel.selectedIds.first { it.size == 2 }
+            val all = viewModel.selectedIds.value
+            assertEquals(setOf(first.id, second.id), all)
+            viewModel.onIntent(BulkTasksIntent.Toggle(first.id))
+            assertEquals(setOf(second.id), viewModel.selectedIds.value)
+            assertEquals(setOf(first.id, second.id), all)
+            viewModel.onIntent(BulkTasksIntent.Toggle(first.id))
             viewModel.onIntent(BulkTasksIntent.Apply(BulkTaskChange.Shortlist(true)))
             entered.await()
             assertTrue(viewModel.busy.value)

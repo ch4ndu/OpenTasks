@@ -186,6 +186,7 @@ class SharedViewModelTest : MainDispatcherRule() {
 
         useCase(TaskListFilter.Today).test {
             assertEquals(listOf("completed-now"), awaitItem().map { it.id })
+            assertEquals(1, repository.fullTaskSubscriptionCount)
             cancelAndIgnoreRemainingEvents()
         }
     }
@@ -413,6 +414,8 @@ class SharedViewModelTest : MainDispatcherRule() {
             assertEquals(listOf("todo"), byStatus.getValue(TaskStatus.TODO).map { it.id })
             assertEquals(listOf("starred"), byStatus.getValue(TaskStatus.IN_PROGRESS).map { it.id })
             assertEquals(listOf("done"), byStatus.getValue(TaskStatus.DONE).map { it.id })
+            assertTrue(byStatus.values.flatten().all { it.content.isEmpty() })
+            assertEquals(0, taskRepository.fullTaskSubscriptionCount)
             taskRepository.replaceTasks(listOf(
                 testTask(id = "z", categoryId = "inbox", title = "Z", updatedAt = 60),
                 testTask(id = "a", categoryId = "inbox", title = "A", updatedAt = 30),
@@ -471,6 +474,8 @@ class SharedViewModelTest : MainDispatcherRule() {
             localDaySignal.refresh()
 
             assertEquals(listOf("due-may-fifth"), awaitMatching { it.isNotEmpty() }.map { it.id })
+            assertEquals(2, taskRepository.filterSubscriptionCount)
+            assertEquals(0, taskRepository.fullTaskSubscriptionCount)
             cancelAndIgnoreRemainingEvents()
         }
     }
@@ -564,14 +569,24 @@ class SharedViewModelTest : MainDispatcherRule() {
             cancelAndIgnoreRemainingEvents()
         }
         assertEquals(1, taskRepository.allTasksSubscriptionCount)
+        assertEquals(0, taskRepository.fullTaskSubscriptionCount)
+        viewModel.reimaginedState.test {
+            val overview = awaitMatching { it.loadState == MatrixLoadState.READY }
+            assertEquals(7, overview.projections.getValue(TaskPriority.HIGH).visibleTasks.size)
+            assertEquals(7, overview.totalCount)
+            cancelAndIgnoreRemainingEvents()
+        }
         viewModel.classicDetailState.test {
             val high = awaitMatching { it.loadState == MatrixLoadState.READY }
             assertEquals(7, high.tasks.size)
+            assertEquals(1, taskRepository.quadrantSubscriptionCount)
             viewModel.onIntent(MatrixIntent.SelectPriority(TaskPriority.MEDIUM))
             val medium = awaitMatching { it.priority == TaskPriority.MEDIUM && it.loadState == MatrixLoadState.READY }
             assertTrue(medium.tasks.isEmpty())
             assertTrue(medium.dueText.isEmpty())
             assertTrue(medium.previews.isEmpty())
+            assertEquals(2, taskRepository.quadrantSubscriptionCount)
+            assertEquals(0, taskRepository.fullTaskSubscriptionCount)
             cancelAndIgnoreRemainingEvents()
         }
     }

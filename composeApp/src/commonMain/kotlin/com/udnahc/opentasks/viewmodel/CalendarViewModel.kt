@@ -23,8 +23,7 @@ import com.udnahc.opentasks.domain.usecase.countdown.projectCountdownCalendarTas
 import com.udnahc.opentasks.domain.usecase.countdown.projectCountdownOccurrence
 import com.udnahc.opentasks.domain.usecase.settings.ObserveCalendarListDisplayModePreferenceUseCase
 import com.udnahc.opentasks.domain.usecase.settings.ObserveCalendarViewPreferenceUseCase
-import com.udnahc.opentasks.domain.usecase.task.calendarVisibleTaskDayKeys
-import com.udnahc.opentasks.domain.usecase.task.calendarOccupancyDayKeys
+import com.udnahc.opentasks.domain.usecase.task.CalendarDayLookup
 import com.udnahc.opentasks.domain.usecase.task.CalendarVisibleRange
 import com.udnahc.opentasks.domain.usecase.task.CalendarProjectionCache
 import com.udnahc.opentasks.domain.usecase.task.CalendarRenderState
@@ -197,31 +196,33 @@ class CalendarViewModel(
         }
     }
 
-    private fun yearStates(): Flow<CalendarState> = combine(
-        observeTasksByDay.occupancy(),
-        observeAllCountdowns(),
-        localDaySignal.dates,
-        calendarListDisplayModePreferenceSource,
-        pages,
-    ) { spans, countdowns, today, listMode, viewport ->
-        val anchor = CalendarPagerAnchor(today.year, today.monthNumber, today.dayOfMonth)
-        val window = viewport.window(CalendarViewPreference.YEAR, anchor)
-        val countdownSpans = countdowns.asSequence().map {
-            CalendarTaskSpan(projectCountdownOccurrence(it, today).effectiveTargetDate, null)
+    private fun yearStates(): Flow<CalendarState> {
+        val source = combine(
+            observeTasksByDay.occupancy(),
+            observeAllCountdowns(),
+            localDaySignal.dates,
+        ) { spans, countdowns, today ->
+            val countdownSpans = countdowns.asSequence().map {
+                CalendarTaskSpan(projectCountdownOccurrence(it, today).effectiveTargetDate, null)
+            }
+            today to CalendarDayLookup.occupancy(spans.asSequence() + countdownSpans)
         }
-        CalendarState(
-            render = CalendarRenderState(
-                viewPreference = CalendarViewPreference.YEAR,
-                listDisplayModePreference = listMode,
-                today = today,
-                taskDayKeys = calendarOccupancyDayKeys(
-                    spans.asSequence() + countdownSpans, window, viewport.reimagined,
+        return combine(source, calendarListDisplayModePreferenceSource, pages) { snapshot, listMode, viewport ->
+            val (today, lookup) = snapshot
+            val anchor = CalendarPagerAnchor(today.year, today.monthNumber, today.dayOfMonth)
+            val window = viewport.window(CalendarViewPreference.YEAR, anchor)
+            CalendarState(
+                render = CalendarRenderState(
+                    viewPreference = CalendarViewPreference.YEAR,
+                    listDisplayModePreference = listMode,
+                    today = today,
+                    taskDayKeys = lookup.occupiedKeys(window, viewport.reimagined),
                 ),
-            ),
-            loadState = CalendarLoadState.READY,
-            reimagined = viewport.reimagined,
-        )
-    }.combine(selection) { state, dates -> state.copy(selection = dates) }
+                loadState = CalendarLoadState.READY,
+                reimagined = viewport.reimagined,
+            )
+        }.combine(selection) { state, dates -> state.copy(selection = dates) }
+    }
 
     private fun rowStates(view: CalendarViewPreference): Flow<CalendarState> {
         val source = combine(
@@ -259,7 +260,7 @@ class CalendarViewModel(
                 selection = dates,
                 loadState = CalendarLoadState.READY,
                 stripTaskDayKeys = if (view == CalendarViewPreference.DAY && strip != null) {
-                    calendarVisibleTaskDayKeys(snapshot.dayInputs, strip, viewport.reimagined)
+                    projectionCache.occupiedKeys(snapshot.dayInputs, strip, viewport.reimagined)
                 } else emptySet(),
                 reimagined = viewport.reimagined,
             )

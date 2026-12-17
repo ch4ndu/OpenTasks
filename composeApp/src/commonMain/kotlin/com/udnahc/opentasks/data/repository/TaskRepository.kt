@@ -4,13 +4,17 @@ import com.udnahc.opentasks.data.model.CalendarTaskRecord
 import com.udnahc.opentasks.data.model.CalendarTaskSpan
 import com.udnahc.opentasks.data.model.LinkedTaskRow
 import com.udnahc.opentasks.data.model.NoteTaskLink
+import com.udnahc.opentasks.data.model.ShortlistTaskRow
+import com.udnahc.opentasks.data.model.TaskListFilter
 import com.udnahc.opentasks.data.model.TaskListRow
 import com.udnahc.opentasks.data.model.TaskOverviewRow
+import com.udnahc.opentasks.data.model.TaskPriority
 import com.udnahc.opentasks.data.model.TaskCompletion
 import com.udnahc.opentasks.data.model.Task
 import com.udnahc.opentasks.data.model.TaskEditorSnapshot
 import com.udnahc.opentasks.data.model.TaskFormData
 import kotlinx.coroutines.flow.Flow
+import kotlinx.datetime.LocalDate
 
 /** Exact source instants supplied by an importer. Omitted fields retain their normalized defaults. */
 data class ImportedTaskTimes(
@@ -24,6 +28,10 @@ interface TaskRepository {
     fun getAllTasks(): Flow<List<Task>>
     fun observeTaskOverviewRows(): Flow<List<TaskOverviewRow>>
     fun observeTaskListRows(includeContent: Boolean, includeSyncState: Boolean = false): Flow<List<TaskListRow>>
+    fun observeShortlistRows(): Flow<List<ShortlistTaskRow>>
+    /** Date filters return candidates. Apply exact local membership for the same day after conversion. */
+    fun observeFilterCandidates(filter: TaskListFilter, today: LocalDate, includeContent: Boolean): Flow<List<TaskListRow>>
+    fun observeQuadrantRows(priority: TaskPriority, includeContent: Boolean): Flow<List<TaskListRow>>
     fun observeCalendarTasks(): Flow<List<CalendarTaskRecord>>
     fun observeCalendarSpans(): Flow<List<CalendarTaskSpan>>
     fun observeActiveTaskIds(): Flow<Set<String>>

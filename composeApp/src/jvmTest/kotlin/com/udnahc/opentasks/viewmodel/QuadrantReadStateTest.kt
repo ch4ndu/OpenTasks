@@ -100,13 +100,13 @@ class QuadrantReadStateTest : MainDispatcherRule() {
         val taskSubscriptions = AtomicInteger()
         val categorySubscriptions = AtomicInteger()
         val repository = object : TaskRepository by FakeTaskRepository() {
-            override fun observeTaskListRows(includeContent: Boolean, includeSyncState: Boolean) = flow {
+            override fun observeQuadrantRows(priority: TaskPriority, includeContent: Boolean) = flow {
                 if (taskSubscriptions.incrementAndGet() == 1) {
-                    emit(FakeTaskRepository(listOf(task)).observeTaskListRows(includeContent, includeSyncState).first())
+                    emit(FakeTaskRepository(listOf(task)).observeQuadrantRows(priority, includeContent).first())
                     failure.await()
                     error("Injected task read failure")
                 }
-                emit(FakeTaskRepository(listOf(recovered)).observeTaskListRows(includeContent, includeSyncState).first())
+                emit(FakeTaskRepository(listOf(recovered)).observeQuadrantRows(priority, includeContent).first())
                 awaitCancellation()
             }
         }

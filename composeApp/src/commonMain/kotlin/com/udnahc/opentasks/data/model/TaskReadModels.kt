@@ -9,6 +9,25 @@ data class TaskOverviewRow(
     val isShortlisted: Boolean,
 )
 
+data class ShortlistTaskRow(
+    val id: String,
+    val title: String,
+    val categoryId: String,
+    val status: TaskStatus,
+    val deadline: Long?,
+    val recurrenceType: RecurrenceType,
+    val priority: TaskPriority,
+    val isShortlisted: Boolean,
+    val createdAt: Long,
+    val updatedAt: Long,
+) {
+    fun toDisplayTask() = Task(
+        id = id, title = title, content = "", categoryId = categoryId, status = status,
+        deadline = deadline, recurrenceType = recurrenceType, priority = priority,
+        isShortlisted = isShortlisted, createdAt = createdAt, updatedAt = updatedAt,
+    )
+}
+
 /** Only preview-bearing lists request content. Matrix callbacks also track sync acknowledgements. */
 data class TaskListRow(
     val id: String,

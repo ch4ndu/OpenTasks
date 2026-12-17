@@ -228,11 +228,95 @@ class ParseQuickTaskInputUseCaseTest {
     }
 
     @Test
+    fun generatedSuffixesMatchOriginalSelectionAndCleanedTitles() {
+        val clauses = listOf("today", "every Monday", "at 4pm", "literal")
+        for (first in clauses) for (second in clauses) for (third in clauses) {
+            val candidates = mutableListOf<KnownToken>()
+            val input = buildString {
+                append("Review")
+                for (clause in listOf(first, second, third)) {
+                    append(' ')
+                    val start = length
+                    append(clause)
+                    val range = start until length
+                    when (clause) {
+                        "today" -> candidates += KnownToken(QuickTaskTokenKind.DATE, range)
+                        "at 4pm" -> candidates += KnownToken(QuickTaskTokenKind.TIME, range)
+                        "every Monday" -> {
+                            candidates += KnownToken(QuickTaskTokenKind.RECURRENCE, range)
+                            candidates += KnownToken(QuickTaskTokenKind.DATE, length - "Monday".length until length)
+                        }
+                    }
+                }
+            }
+            val expected = originalSelection(input, candidates)
+            val expectedTitle = expected.asReversed().fold(input) { title, token ->
+                title.removeRange(token.range)
+            }.trim().replace(Regex(" +"), " ")
+
+            val parsed = parser(input, reference, context)
+            assertEquals(expected, parsed.recognizedTokens.map { KnownToken(it.kind, it.sourceRange) }, input)
+            assertEquals(expected.map { input.substring(it.range) }, parsed.recognizedTokens.map { it.sourceText }, input)
+            assertEquals(expectedTitle, parsed.cleanedTitle, input)
+        }
+    }
+
+    @Test
+    fun densePasteKeepsDisplacedDatesAndDismissedWeekdayRecurrenceLiteral() {
+        val displaced = "today ".repeat(256)
+        val input = "Plan at 4pm ${displaced}tomorrow every Monday"
+        val parsed = parser(input, reference, context, setOf("RECURRENCE:every monday"))
+
+        assertEquals("Plan ${displaced}every Monday", parsed.cleanedTitle)
+        assertEquals(listOf("at 4pm", "tomorrow", "every Monday"), parsed.recognizedTokens.map { it.sourceText })
+        assertFalse(parsed.recognizedTokens.last().isActive)
+        assertEquals(RecurrenceType.NONE, parsed.recurrenceType)
+        assertEquals(LocalDateTime(2028, 2, 28, 16, 0), parsed.deadlineDateTime())
+    }
+
+    @Test
+    fun dismissedTimeLeavesTheWeekdayAtItsNextAllDayOccurrence() {
+        val parsed = parser("Plan Sunday at 4pm", reference, context, setOf("TIME:at 4pm"))
+
+        assertEquals("Plan at 4pm", parsed.cleanedTitle)
+        assertTrue(parsed.isAllDay)
+        assertEquals(LocalDateTime(2028, 3, 5, 8, 0), parsed.deadlineDateTime())
+    }
+
+    @Test
+    fun separatorsConnectClausesUntilTheFirstLiteralGap() {
+        val parsed = parser("Plan today! every Monday,;:-\u2013\u2014\t at 4pm", reference, context)
+
+        assertEquals("Plan today!", parsed.cleanedTitle)
+        assertEquals(listOf("every Monday", "at 4pm"), parsed.recognizedTokens.map { it.sourceText })
+        assertEquals(RecurrenceType.WEEKLY, parsed.recurrenceType)
+    }
+
+    @Test
     fun fullyConsumedInferenceCannotProduceASavableTitle() {
         val parsed = parser("tomorrow at 3pm", reference, context)
 
         assertEquals("", parsed.cleanedTitle)
         assertTrue(parsed.recognizedTokens.all { it.isActive })
+    }
+
+    private data class KnownToken(val kind: QuickTaskTokenKind, val range: IntRange)
+
+    private fun originalSelection(input: String, candidates: List<KnownToken>): List<KnownToken> {
+        val suffix = mutableListOf<KnownToken>()
+        var suffixStart = input.length
+        while (true) {
+            val candidate = candidates
+                .filter { it.range.last < suffixStart }
+                .filter { token ->
+                    input.substring(token.range.last + 1, suffixStart).all { it.isWhitespace() || it in ",;:-\u2013\u2014" }
+                }
+                .maxWithOrNull(compareBy<KnownToken> { it.range.last }.thenByDescending { it.range.first })
+                ?: break
+            suffix += candidate
+            suffixStart = candidate.range.first
+        }
+        return suffix.distinctBy { it.kind }.asReversed()
     }
 
     private fun QuickTaskParseResult.deadlineDateTime(): LocalDateTime? =

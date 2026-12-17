@@ -20,6 +20,7 @@ Load this for Room, DAOs, repositories, migrations, sync, import/export, reminde
 - Countdown updates reread raw persisted truth under the account mutation gate, reject missing or deleted rows, and overlay editor fields while preserving identity, sync identity, completion state, and raw UTC creation time. Enforce strictly increasing stored UTC update time after converting the submitted timestamp; a pseudo-local round trip cannot preserve every instant in a repeated daylight-saving hour.
 - A retained soft-delete path must stamp `updatedAt` with `localNow()` before storage conversion. Remove repository delete methods with no callers rather than retaining stale write paths.
 - Treat task display projections as partial records. Reload authoritative data before editing or writing. Keep timestamp conversion in repositories and use the dedicated link counts and active IDs for consumers that need only membership.
+- Shortlist reads unfinished display fields without descriptions. Scope list and quadrant reads before fetching HTML. For date filters, use conservative UTC query bounds and apply the exact local predicate for the same civil day. Preserve converter fallbacks and completed rows wherever the filter includes them.
 - Read `Flow`s apply `distinctUntilChanged()` after timestamp conversion so Room re-emissions with identical content do not propagate to ViewModels or trigger recomposition.
 
 ## Date/Time
