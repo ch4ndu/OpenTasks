@@ -159,7 +159,9 @@ Keystore paths may be absolute or relative to `androidApp/`; keep local signing 
 
 ### Bundle a macOS Release
 
-Run the release packaging task on macOS with JDK 17 or newer:
+Use JDK 17 or newer, Python 3 and the Xcode Command Line Tools. Packaging gives
+the shared Java launcher an OpenTasks-specific UUID so macOS can distinguish the
+app from other Java apps when applying Local Network permissions.
 
 ```bash
 ./gradlew :composeApp:packageReleaseDmg
@@ -169,8 +171,9 @@ The DMG is written to `composeApp/build/compose/binaries/main-release/dmg/`. The
 architecture of the Mac and JDK used to build it. Its package name, version, icon, and release
 ProGuard configuration come from `composeApp/build.gradle.kts`.
 
-The current project configuration does not sign or notarize the DMG. Configure Apple code signing
-and notarization before distributing it to users without macOS Gatekeeper warnings.
+The launcher helper renews only ad hoc app signatures. The DMG is unsigned and
+unnotarized. For Developer ID distribution, set the launcher UUID before signing
+with the certificate and notarizing the package.
 
 For **iOS**, open `iosApp/iosApp.xcodeproj` in Xcode and build the `iosApp` scheme. The minimum
 deployment target remains iOS 18.2.

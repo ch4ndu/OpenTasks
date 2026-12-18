@@ -71,6 +71,11 @@ Apply these rules when a context agent or implementation worker assists the mana
   - If Room, repositories, sync, timestamps, date/time, or migrations changed, also load `docs/ai/data-sync-time.md`.
   - Treat unresolved audit findings as incomplete work unless the user explicitly accepts the gap.
 - Run `./gradlew :composeApp:compileKotlinJvm` for normal changes.
+- For macOS packaging changes, build `:composeApp:createDistributable` and
+  `:composeApp:createReleaseDistributable`. Both launchers must use the same
+  OpenTasks UUID for a given JDK, distinct from the stock `jpackage` launcher.
+  Check `dwarfdump --uuid`, the PocketBase local network description, and
+  `codesign --verify --deep --strict` on both apps.
 - For shared domain, ViewModel, parser/import/export, sync, or settings changes, run `./gradlew :composeApp:jvmTest`.
 - For broad shared-core changes, prefer `./gradlew :composeApp:allTests` when the local Kotlin/Native/iOS toolchain is available.
 - For platform-sensitive changes, also run the relevant Android or iOS compile task.

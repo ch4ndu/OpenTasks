@@ -1,4 +1,5 @@
 import org.jetbrains.compose.desktop.application.dsl.TargetFormat
+import org.jetbrains.compose.desktop.application.tasks.AbstractJPackageTask
 import org.jetbrains.kotlin.gradle.dsl.JvmTarget
 import org.gradle.api.tasks.JavaExec
 
@@ -176,6 +177,12 @@ compose.desktop {
             macOS {
                 bundleID = "com.udnahc.opentasks"
                 iconFile.set(project.file("src/jvmMain/resources/opentasks-macos.icns"))
+                infoPlist {
+                    extraKeysRawXml = """
+                        <key>NSLocalNetworkUsageDescription</key>
+                        <string>OpenTasks connects to the PocketBase server you choose on your local network to sync tasks and images.</string>
+                    """.trimIndent()
+                }
             }
             windows {
                 iconFile.set(project.file("src/jvmMain/resources/ic_launcher.png"))
@@ -184,6 +191,20 @@ compose.desktop {
                 packageName = "opentasks"
                 iconFile.set(project.file("src/jvmMain/resources/ic_launcher.png"))
             }
+        }
+    }
+}
+
+// Both macOS DMGs consume the app image after Compose has signed it.
+tasks.withType<AbstractJPackageTask>().configureEach {
+    if (targetFormat == TargetFormat.AppImage && System.getProperty("os.name") == "Mac OS X") {
+        val launcherScript = layout.projectDirectory.file("packaging/macos/set-launcher-uuid.py").asFile
+        inputs.file(launcherScript)
+        doLast {
+            val app = destinationDir.get().asFile.resolve("${packageName.get()}.app")
+            val process = ProcessBuilder("python3", launcherScript.absolutePath, app.absolutePath)
+                .inheritIO().start()
+            check(process.waitFor() == 0) { "Could not set the macOS launcher UUID for $app" }
         }
     }
 }
