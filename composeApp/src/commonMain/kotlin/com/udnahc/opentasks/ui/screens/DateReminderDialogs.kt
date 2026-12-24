@@ -1,5 +1,7 @@
 package com.udnahc.opentasks.ui.screens
 
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -90,7 +92,7 @@ internal fun <T> MultiSelectReminderDialog(
         onDismissRequest = onDismiss,
         title = { Text(stringResource(Res.string.reminder), fontWeight = FontWeight.Bold) },
         text = {
-            Column {
+            Column(modifier = Modifier.verticalScroll(rememberScrollState())) {
                 options.forEach { option ->
                     val isSelected = if (option == noneOption) {
                         localSelected.isEmpty()
@@ -149,15 +151,16 @@ internal fun RepeatDialog(
     selected: RecurrenceType,
     onSelected: (RecurrenceType) -> Unit,
     onDismiss: () -> Unit,
+    optionLabel: @Composable (RecurrenceType) -> String = { recurrenceLabel(it) },
 ) {
     AlertDialog(
         onDismissRequest = onDismiss,
         title = { Text(stringResource(Res.string.repeat), fontWeight = FontWeight.Bold) },
         text = {
-            Column {
+            Column(modifier = Modifier.verticalScroll(rememberScrollState())) {
                 RecurrenceType.entries.forEach { option ->
                     SelectedOptionRow(
-                        label = recurrenceLabel(option),
+                        label = optionLabel(option),
                         isSelected = option == selected,
                         onClick = { onSelected(option) },
                     )
@@ -284,7 +287,7 @@ internal fun DurationTimeRangeDialog(
                 TextButton(onClick = { selectedTab = 0 }) {
                     Text(
                         stringResource(Res.string.start),
-                        color = if (selectedTab == 0) PrimaryBlue else MaterialTheme.colorScheme.onSurfaceVariant,
+                        color = if (selectedTab == 0) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
                         fontWeight = if (selectedTab == 0) FontWeight.Bold else FontWeight.Normal,
                     )
                 }
@@ -292,7 +295,7 @@ internal fun DurationTimeRangeDialog(
                 TextButton(onClick = { selectedTab = 1 }) {
                     Text(
                         stringResource(Res.string.end),
-                        color = if (selectedTab == 1) PrimaryBlue else MaterialTheme.colorScheme.onSurfaceVariant,
+                        color = if (selectedTab == 1) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
                         fontWeight = if (selectedTab == 1) FontWeight.Bold else FontWeight.Normal,
                     )
                 }
@@ -324,47 +327,27 @@ internal fun DurationRepeatDialog(
     onSelected: (RecurrenceType) -> Unit,
     onDismiss: () -> Unit,
 ) {
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        title = { Text(stringResource(Res.string.repeat), fontWeight = FontWeight.Bold) },
-        text = {
-            Column {
-                RecurrenceType.entries.forEach { option ->
-                    val label = when (option) {
-                        RecurrenceType.NONE -> stringResource(Res.string.none)
-                        RecurrenceType.DAILY -> stringResource(Res.string.daily)
-                        RecurrenceType.WEEKLY -> {
-                            val dow = dayOfWeekName(
-                                dayOfWeekIndex(selectedYear, selectedMonth, 1),
-                                selectedDay
-                            )
-                            stringResource(Res.string.weekly_with_day, dow)
-                        }
-
-                        RecurrenceType.MONTHLY -> stringResource(
-                            Res.string.monthly_with_day,
-                            selectedDay
-                        )
-
-                        RecurrenceType.YEARLY -> stringResource(
-                            Res.string.yearly_with_date,
-                            monthNameShort(selectedMonth),
-                            selectedDay
-                        )
-
-                        RecurrenceType.EVERY_WEEKDAY -> stringResource(Res.string.every_weekday)
-                    }
-                    SelectedOptionRow(
-                        label = label,
-                        isSelected = option == selected,
-                        onClick = { onSelected(option) },
-                    )
-                }
+    val firstDow = remember(selectedYear, selectedMonth) { dayOfWeekIndex(selectedYear, selectedMonth, 1) }
+    RepeatDialog(
+        selected = selected,
+        onSelected = onSelected,
+        onDismiss = onDismiss,
+        optionLabel = { option ->
+            when (option) {
+                RecurrenceType.NONE -> stringResource(Res.string.none)
+                RecurrenceType.DAILY -> stringResource(Res.string.daily)
+                RecurrenceType.WEEKLY -> stringResource(
+                    Res.string.weekly_with_day,
+                    dayOfWeekName(firstDow, selectedDay),
+                )
+                RecurrenceType.MONTHLY -> stringResource(Res.string.monthly_with_day, selectedDay)
+                RecurrenceType.YEARLY -> stringResource(
+                    Res.string.yearly_with_date,
+                    monthNameShort(selectedMonth),
+                    selectedDay,
+                )
+                RecurrenceType.EVERY_WEEKDAY -> stringResource(Res.string.every_weekday)
             }
-        },
-        confirmButton = {},
-        dismissButton = {
-            DialogCancelTextButton(onClick = onDismiss)
         },
     )
 }

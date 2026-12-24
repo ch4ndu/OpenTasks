@@ -65,6 +65,7 @@ fun ImportCalendarDialog(
         isAvailable = viewModel.isAvailable,
         supportsExplicitImportWithoutPermissionRequest =
             viewModel.supportsExplicitImportWithoutPermissionRequest,
+        onRangeTextChange = { viewModel.onIntent(ImportCalendarIntent.RangeText(it)) },
         onRangeValueChange = { viewModel.onIntent(ImportCalendarIntent.RangeValue(it)) },
         onRangeUnitChange = { viewModel.onIntent(ImportCalendarIntent.RangeUnit(it)) },
         onRequestPermission = requestPermission,
@@ -88,6 +89,7 @@ internal fun ImportCalendarDialogContent(
     onRequestPermission: () -> Unit,
     onImport: () -> Unit,
     onDismiss: () -> Unit,
+    onRangeTextChange: ((String) -> Unit)? = null,
     supportsExplicitImportWithoutPermissionRequest: Boolean = false,
 ) {
     val dimens = OpenTasksTheme.dimens
@@ -158,10 +160,15 @@ internal fun ImportCalendarDialogContent(
                             modifier = Modifier.fillMaxWidth(),
                         ) {
                             OutlinedTextField(
-                                value = uiState.rangeValue.toString(),
+                                value = uiState.rangeText,
                                 onValueChange = { text ->
-                                    text.toIntOrNull()?.let { onRangeValueChange(it) }
+                                    if (onRangeTextChange != null) {
+                                        onRangeTextChange(text)
+                                    } else if (text.all(Char::isDigit)) {
+                                        text.toIntOrNull()?.takeIf { it > 0 }?.let(onRangeValueChange)
+                                    }
                                 },
+                                isError = !uiState.isRangeValid,
                                 keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
                                 singleLine = true,
                                 modifier = Modifier.weight(1f),
@@ -201,6 +208,7 @@ internal fun ImportCalendarDialogContent(
                     PrimaryDialogTextButton(
                         text = stringResource(Res.string.import_button),
                         onClick = onImport,
+                        enabled = uiState.isRangeValid,
                     )
                 }
             }
@@ -222,20 +230,13 @@ private fun RangeUnitDropdown(
 ) {
     var expanded by remember { mutableStateOf(false) }
 
-    val unitLabels = mapOf(
-        ImportRangeUnit.DAYS to stringResource(Res.string.days),
-        ImportRangeUnit.WEEKS to stringResource(Res.string.weeks),
-        ImportRangeUnit.MONTHS to stringResource(Res.string.months),
-        ImportRangeUnit.YEARS to stringResource(Res.string.years),
-    )
-
     ExposedDropdownMenuBox(
         expanded = expanded,
         onExpandedChange = { expanded = it },
         modifier = modifier,
     ) {
         OutlinedTextField(
-            value = unitLabels[selectedUnit] ?: "",
+            value = selectedUnit.label(),
             onValueChange = {},
             readOnly = true,
             singleLine = true,
@@ -250,7 +251,7 @@ private fun RangeUnitDropdown(
         ) {
             ImportRangeUnit.entries.forEach { unit ->
                 DropdownMenuItem(
-                    text = { Text(unitLabels[unit] ?: unit.name) },
+                    text = { Text(unit.label()) },
                     onClick = {
                         onUnitSelected(unit)
                         expanded = false
@@ -259,4 +260,12 @@ private fun RangeUnitDropdown(
             }
         }
     }
+}
+
+@Composable
+private fun ImportRangeUnit.label(): String = when (this) {
+    ImportRangeUnit.DAYS -> stringResource(Res.string.days)
+    ImportRangeUnit.WEEKS -> stringResource(Res.string.weeks)
+    ImportRangeUnit.MONTHS -> stringResource(Res.string.months)
+    ImportRangeUnit.YEARS -> stringResource(Res.string.years)
 }

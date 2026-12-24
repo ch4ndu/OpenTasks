@@ -64,16 +64,23 @@ private data class CalendarSourceSnapshot(
 
 enum class CalendarLoadState { LOADING, READY, ERROR }
 
-internal fun calendarUsesCategoryNames(view: CalendarViewPreference, reimagined: Boolean): Boolean =
-    view == CalendarViewPreference.LIST || view == CalendarViewPreference.MONTH ||
-        (reimagined && view != CalendarViewPreference.YEAR)
+internal fun calendarUsesCategoryNames(
+    view: CalendarViewPreference,
+    reimagined: Boolean,
+    listDisplayMode: CalendarListDisplayModePreference? = null,
+): Boolean = when {
+    view == CalendarViewPreference.MONTH -> true
+    view == CalendarViewPreference.LIST -> listDisplayMode != CalendarListDisplayModePreference.TIMELINE
+    else -> reimagined && view != CalendarViewPreference.YEAR
+}
 
 internal fun calendarLoadStateForView(
     content: CalendarLoadState,
     categories: CalendarLoadState,
     view: CalendarViewPreference,
     reimagined: Boolean,
-): CalendarLoadState = if (calendarUsesCategoryNames(view, reimagined)) {
+    listDisplayMode: CalendarListDisplayModePreference? = null,
+): CalendarLoadState = if (calendarUsesCategoryNames(view, reimagined, listDisplayMode)) {
     combineCalendarLoadStates(content, categories)
 } else content
 

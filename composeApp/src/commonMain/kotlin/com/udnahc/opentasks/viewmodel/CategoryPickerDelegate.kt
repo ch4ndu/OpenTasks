@@ -6,6 +6,7 @@ import com.udnahc.opentasks.data.model.Category
 import com.udnahc.opentasks.domain.action.category.AddCategoryAction
 import com.udnahc.opentasks.domain.usecase.category.ObserveAllCategoriesUseCase
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -65,6 +66,7 @@ class CategoryPickerDelegate(
     private val addCategoryAction: AddCategoryAction,
     private val scope: CoroutineScope,
     private val accountBoundaryExecutor: AccountBoundaryExecutor? = addCategoryAction.accountBoundaryExecutor,
+    filterDispatcher: CoroutineDispatcher = Dispatchers.Default,
 ) {
     private val openingBoundary = accountBoundaryExecutor?.captureForegroundBoundary()
     private val generation = MutableStateFlow(0L)
@@ -82,14 +84,13 @@ class CategoryPickerDelegate(
     private val searchQuery = MutableStateFlow("")
     val categorySearchQuery: StateFlow<String> = searchQuery.asStateFlow()
 
-    internal val pickerState = combine(categories, searchQuery, loadState) { _, query, status ->
-        val rows = categories.value
+    internal val pickerState = combine(categories, searchQuery, loadState) { rows, query, status ->
         CategoryPickerState(
             query = query,
             categories = if (query.isBlank()) rows else rows.filter { it.name.contains(query, ignoreCase = true) },
             loadState = status,
         )
-    }.flowOn(Dispatchers.Default)
+    }.flowOn(filterDispatcher)
         .stateIn(scope, SharingStarted.WhileSubscribed(0, 0), CategoryPickerState())
 
     val filteredCategories: StateFlow<List<Category>> = pickerState.map { it.categories }

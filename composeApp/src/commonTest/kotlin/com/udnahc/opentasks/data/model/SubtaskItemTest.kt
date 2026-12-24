@@ -122,5 +122,18 @@ class SubtaskItemTest {
         assertEquals(emptyList(), "   ".toSubtaskItems())
         assertEquals(emptyList(), "not json".toSubtaskItems())
         assertEquals(emptyList(), """{"id":"not-an-array"}""".toSubtaskItems())
+        assertEquals(SubtaskDecodeResult.Valid(emptyList()), "".decodeSubtaskItems())
+        assertEquals(SubtaskDecodeResult.Valid(emptyList()), "   ".decodeSubtaskItems())
+        assertEquals(SubtaskDecodeResult.Malformed("not json"), "not json".decodeSubtaskItems())
+        assertEquals(
+            SubtaskDecodeResult.Malformed("""{"id":"not-an-array"}"""),
+            """{"id":"not-an-array"}""".decodeSubtaskItems(),
+        )
+        val withUnknownField = """[{"id":"x","text":"Buy","isChecked":true,"future":7}]"""
+        assertEquals(SubtaskDecodeResult.Malformed(withUnknownField), withUnknownField.decodeSubtaskItems())
+        val withMissingField = """[{"id":"x","text":"Buy"}]"""
+        assertEquals(SubtaskDecodeResult.Malformed(withMissingField), withMissingField.decodeSubtaskItems())
+        val withDuplicateIds = """[{"id":"dup","text":"A","isChecked":false},{"id":"dup","text":"B","isChecked":true}]"""
+        assertEquals(SubtaskDecodeResult.Malformed(withDuplicateIds), withDuplicateIds.decodeSubtaskItems())
     }
 }

@@ -1,5 +1,7 @@
 package com.udnahc.opentasks.data.repository
 
+import com.udnahc.opentasks.data.extensions.computeNextDeadlineLocal
+import com.udnahc.opentasks.data.extensions.utcToLocal
 import com.udnahc.opentasks.data.model.CalendarTaskRecord
 import com.udnahc.opentasks.data.model.CalendarTaskSpan
 import com.udnahc.opentasks.data.model.LinkedTaskRow
@@ -13,6 +15,8 @@ import com.udnahc.opentasks.data.model.TaskCompletion
 import com.udnahc.opentasks.data.model.Task
 import com.udnahc.opentasks.data.model.TaskEditorSnapshot
 import com.udnahc.opentasks.data.model.TaskFormData
+import com.udnahc.opentasks.data.model.TaskStatus
+import com.udnahc.opentasks.domain.action.task.isTaskOccurrence
 import kotlinx.coroutines.flow.Flow
 import kotlinx.datetime.LocalDate
 
@@ -52,6 +56,17 @@ interface TaskRepository {
         transform: (Task) -> Task?,
     ): CommittedMutation<TaskMutationResult>
 
+    suspend fun mutateNotificationOccurrence(
+        id: String,
+        expectedOccurrenceUtc: Long?,
+        completion: ((Task, Task) -> TaskCompletion?)?,
+        transform: (Task) -> Task?,
+    ): CommittedMutation<TaskMutationResult> = mutateExisting(id, completion) { task ->
+        if (expectedOccurrenceUtc == null || task.status == TaskStatus.DONE ||
+            isTaskOccurrence(task, utcToLocal(expectedOccurrenceUtc), ::computeNextDeadlineLocal)
+        ) transform(task) else null
+    }
+
     suspend fun mutateFromEditor(
         id: String,
         form: TaskFormData?,
@@ -82,7 +97,11 @@ interface TaskRepository {
 sealed interface TaskMutationResult {
     data object Missing : TaskMutationResult
     data object DraftRetained : TaskMutationResult
-    data class Existing(val previous: Task, val next: Task?) : TaskMutationResult
+    data class Existing(
+        val previous: Task,
+        val next: Task?,
+        val committedSnapshot: TaskEditorSnapshot? = null,
+    ) : TaskMutationResult
 }
 
 sealed interface TaskGraphDeletionResult {

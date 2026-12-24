@@ -2,7 +2,7 @@ package com.udnahc.opentasks.navigation
 
 import androidx.navigation3.runtime.NavBackStack
 import androidx.navigation3.runtime.NavKey
-import com.diamondedge.logging.logging
+import org.lighthousegames.logging.logging
 
 class AppNavController(private val backStack: NavBackStack<NavKey>) {
 

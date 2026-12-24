@@ -19,12 +19,18 @@ import com.udnahc.opentasks.data.sync.SyncService
 import com.udnahc.opentasks.data.sync.findSyncAuthenticationRejected
 import com.udnahc.opentasks.data.sync.hasBackendFailure
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Deferred
+import kotlinx.coroutines.ExperimentalForInheritanceCoroutinesApi
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.FlowCollector
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.withContext
 import kotlin.time.Clock
 
@@ -91,29 +97,55 @@ internal class AccountRepositoryImpl(
     private val sessionFactory: BackendSessionFactory,
     private val backendSetup: BackendSetup,
 ) : AccountRepository {
-    private val state = MutableStateFlow<AccountSessionState>(AccountSessionState.Restoring)
-    override val sessionState: StateFlow<AccountSessionState> = state.asStateFlow()
+    private data class SessionSnapshot(
+        val session: AccountSessionState,
+        val pendingInitialRestore: CompletableDeferred<AccountBoundary?>?,
+    )
+
+    private val snapshot = MutableStateFlow(
+        SessionSnapshot(AccountSessionState.Restoring, CompletableDeferred()),
+    )
+
+    @OptIn(ExperimentalForInheritanceCoroutinesApi::class)
+    override val sessionState: StateFlow<AccountSessionState> = object : StateFlow<AccountSessionState> {
+        override val value: AccountSessionState get() = snapshot.value.session
+        override val replayCache: List<AccountSessionState> get() = listOf(value)
+        override suspend fun collect(collector: FlowCollector<AccountSessionState>): Nothing {
+            snapshot.map { it.session }.distinctUntilChanged().collect(collector)
+            error("StateFlow collection terminated unexpectedly")
+        }
+    }
     private val pass = MutableStateFlow<SyncPassContext?>(null)
     private var active: BackendSessionProvider? = null
     private var prepared: PreparedUpload? = null
 
+    override fun captureOrAwaitInitialRestoreBoundary(): Deferred<AccountBoundary?> {
+        val current = snapshot.value
+        current.session.activeBindingOrNull()?.asAccountBoundary()?.let { return CompletableDeferred(it) }
+        if (current.session is AccountSessionState.Restoring) {
+            current.pendingInitialRestore?.let { return it }
+        }
+        return CompletableDeferred(null)
+    }
+
     internal fun activePass(): SyncPassContext? = pass.value?.takeIf {
-        val current = state.value as? AccountSessionState.Authenticated ?: return@takeIf false
+        val current = snapshot.value.session as? AccountSessionState.Authenticated ?: return@takeIf false
         it.boundary.matches(current.binding)
     }
 
     internal suspend fun onDestinationChanged(expected: SyncPassContext, changed: Boolean) {
         mutationGate.withExclusive {
-            val current = state.value as? AccountSessionState.Authenticated ?: return@withExclusive
+            val current = snapshot.value.session as? AccountSessionState.Authenticated ?: return@withExclusive
             if (current.account.destinationChanged == changed || activePass() !== expected ||
                 stateStore.readCacheBinding() != current.binding || stateStore.readTransition() != null
             ) return@withExclusive
-            state.value = current.copy(account = current.account.copy(destinationChanged = changed))
+            val updated = current.copy(account = current.account.copy(destinationChanged = changed))
+            snapshot.update { it.copy(session = updated) }
         }
     }
 
     internal suspend fun onAuthenticationRejected(expected: SyncPassContext): Boolean = mutationGate.withExclusive {
-        val current = state.value as? AccountSessionState.Authenticated ?: return@withExclusive false
+        val current = snapshot.value.session as? AccountSessionState.Authenticated ?: return@withExclusive false
         if (activePass() !== expected || stateStore.readCacheBinding() != current.binding ||
             stateStore.readTransition() != null) return@withExclusive false
         val credential = tokenStore.readActiveToken()
@@ -123,17 +155,47 @@ internal class AccountRepositoryImpl(
         true
     }
 
+    private suspend fun <T : AccountSessionState?> runInitialRestoreAttempt(
+        block: suspend () -> T,
+    ): T {
+        val attempt = snapshot.value.pendingInitialRestore
+        var restoredBoundary: AccountBoundary? = null
+        return try {
+            val result = block()
+            restoredBoundary = result?.activeBindingOrNull()?.asAccountBoundary()
+            result
+        } finally {
+            if (attempt != null) {
+                snapshot.update { current ->
+                    if (current.pendingInitialRestore === attempt) {
+                        current.copy(pendingInitialRestore = null)
+                    } else {
+                        current
+                    }
+                }
+                attempt.complete(restoredBoundary)
+            }
+        }
+    }
+
     override suspend fun restoreSession(): AccountSessionState = accountAction {
-        val stored = classify() ?: return@accountAction blockLegacy()
-        restore(stored)
+        runInitialRestoreAttempt {
+            val stored = classify() ?: return@runInitialRestoreAttempt blockLegacy()
+            restore(stored)
+        }
     }
 
     override suspend fun restoreForBoundary(expected: AccountBoundary): AccountSessionState? = accountAction {
         // Repeat inside the gate so a switch between callback validation and restoration cannot start recovery.
+        // Stale expected-boundary calls return null without consuming the initial restoration attempt.
         if (AccountBoundaryGuard(stateStore).activeBoundary() != expected) return@accountAction null
-        val stored = classify() ?: return@accountAction null
-        if (stored.transition != null || stored.binding?.asAccountBoundary() != expected) return@accountAction null
-        restore(stored)
+        runInitialRestoreAttempt {
+            val stored = classify() ?: return@runInitialRestoreAttempt null
+            if (stored.transition != null || stored.binding?.asAccountBoundary() != expected) {
+                return@runInitialRestoreAttempt null
+            }
+            restore(stored)
+        }
     }
 
     override suspend fun startLocalOnly(): AccountSessionState = accountAction {
@@ -157,7 +219,7 @@ internal class AccountRepositoryImpl(
     }
 
     override suspend fun resetLegacyCache(): AccountSessionState = accountAction {
-        if (state.value !is AccountSessionState.LegacyBlocked || classify() != null) {
+        if (snapshot.value.session !is AccountSessionState.LegacyBlocked || classify() != null) {
             accountFailure(AccountFailure.SOURCE_CHANGED)
         }
         val epoch = try {
@@ -338,7 +400,7 @@ internal class AccountRepositoryImpl(
             stored.active == owner -> BackendSlot.ACTIVE
             else -> return reauthentication(target, AccountReauthenticationReason.TOKEN_UNAVAILABLE)
         }
-        if (marker == null && activePass()?.owner == owner) return state.value
+        if (marker == null && activePass()?.owner == owner) return snapshot.value.session
         val provider = sessionFactory.open(config, target.boundaryEpoch, slot, binding, marker, target.accountId)
         return try {
             provider.restore()
@@ -659,7 +721,7 @@ internal class AccountRepositoryImpl(
     }
 
     private fun requireLocal(stored: StoredAccount): CacheBinding =
-        stored.binding?.takeIf { it.isValidLocalBinding() && state.value.activeBindingOrNull() == it }
+        stored.binding?.takeIf { it.isValidLocalBinding() && snapshot.value.session.activeBindingOrNull() == it }
             ?: accountFailure(AccountFailure.SOURCE_CHANGED)
 
     private fun requireAuthenticated(stored: StoredAccount): CacheBinding {
@@ -766,7 +828,7 @@ internal class AccountRepositoryImpl(
 
     private fun publish(value: AccountSessionState): AccountSessionState {
         if (value !is AccountSessionState.Authenticated) disconnect()
-        state.value = value
+        snapshot.update { it.copy(session = value) }
         return value
     }
 

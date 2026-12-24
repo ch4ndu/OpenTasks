@@ -49,6 +49,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.lifecycle.compose.LifecycleResumeEffect
+import com.udnahc.opentasks.data.auth.TokenStorageWarning
 import com.udnahc.opentasks.data.auth.AuthenticatedAccount
 import com.udnahc.opentasks.data.auth.BackendConfig
 import com.udnahc.opentasks.data.auth.CacheBinding
@@ -90,7 +91,7 @@ internal fun SettingsScreen(
     onImportCsv: () -> Unit = {},
     currentAccount: AuthenticatedAccount? = null,
     binding: CacheBinding,
-    storageWarning: String?,
+    storageWarning: TokenStorageWarning?,
     loadConfig: suspend () -> BackendConfig?,
     testBackend: suspend (String) -> BackendConfig.PocketBase,
     conflictReview: ConflictReviewViewModel?,
@@ -208,7 +209,7 @@ private class ExportSnackbarVisuals(
 internal fun SettingsContent(
     currentEndpoint: CacheBinding?,
     syncStatus: SyncStatus,
-    storageWarning: String? = null,
+    storageWarning: TokenStorageWarning? = null,
     loadConfig: suspend () -> BackendConfig? = { null },
     testBackend: suspend (String) -> BackendConfig.PocketBase = { error("Missing connection test") },
     uiExperience: UiExperience = UiExperience.CLASSIC,
@@ -349,15 +350,29 @@ internal fun SettingsContent(
                 SettingsCategoryHeader(stringResource(Res.string.appearance))
             }
             item(key = "ui_experience") {
-                SettingsCategoryHeader(stringResource(Res.string.ui_experience))
-                Row {
-                    UiExperience.entries.forEach { experience ->
-                        FilterChip(
-                            selected = experience == uiExperience,
-                            onClick = { onUiExperienceChanged(experience) },
-                            label = { Text(stringResource(if (experience == UiExperience.CLASSIC) Res.string.ui_classic else Res.string.ui_reimagined)) },
-                            modifier = Modifier.padding(horizontal = dimens.paddingSmall),
-                        )
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = dimens.paddingXLarge, vertical = dimens.paddingSmall),
+                ) {
+                    Text(
+                        text = stringResource(Res.string.ui_experience),
+                        style = MaterialTheme.typography.labelLarge,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    Spacer(Modifier.height(dimens.spacerSmall))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(dimens.spacerMedium),
+                    ) {
+                        UiExperience.entries.forEach { experience ->
+                            FilterChip(
+                                selected = experience == uiExperience,
+                                onClick = { onUiExperienceChanged(experience) },
+                                label = { Text(stringResource(if (experience == UiExperience.CLASSIC) Res.string.ui_classic else Res.string.ui_reimagined)) },
+                                modifier = Modifier.heightIn(min = dimens.minimumInteractiveTargetSize),
+                            )
+                        }
                     }
                 }
             }
@@ -612,50 +627,28 @@ internal fun SettingsContent(
 
     // Logout confirmation dialog
     if (showLogoutConfirm) {
-        AlertDialog(
-            onDismissRequest = { showLogoutConfirm = false },
-            title = { Text(stringResource(Res.string.logout_confirm_title)) },
-            text = { Text(stringResource(Res.string.logout_confirm_message)) },
-            confirmButton = {
-                TextButton(onClick = {
-                    showLogoutConfirm = false
-                    onLogout()
-                }) {
-                    Text(
-                        stringResource(Res.string.logout),
-                        color = MaterialTheme.colorScheme.error,
-                    )
-                }
+        ConfirmDestructiveDialog(
+            title = stringResource(Res.string.logout_confirm_title),
+            message = stringResource(Res.string.logout_confirm_message),
+            confirmLabel = stringResource(Res.string.logout),
+            onConfirm = {
+                showLogoutConfirm = false
+                onLogout()
             },
-            dismissButton = {
-                TextButton(onClick = { showLogoutConfirm = false }) {
-                    Text(stringResource(Res.string.cancel))
-                }
-            },
+            onDismiss = { showLogoutConfirm = false },
         )
     }
 
     if (showClearLocalDataConfirm) {
-        AlertDialog(
-            onDismissRequest = { showClearLocalDataConfirm = false },
-            title = { Text(stringResource(Res.string.clear_local_data_confirm_title)) },
-            text = { Text(stringResource(Res.string.clear_local_data_confirm_message)) },
-            confirmButton = {
-                TextButton(onClick = {
-                    showClearLocalDataConfirm = false
-                    onClearLocalData()
-                }) {
-                    Text(
-                        stringResource(Res.string.clear_local_data),
-                        color = MaterialTheme.colorScheme.error,
-                    )
-                }
+        ConfirmDestructiveDialog(
+            title = stringResource(Res.string.clear_local_data_confirm_title),
+            message = stringResource(Res.string.clear_local_data_confirm_message),
+            confirmLabel = stringResource(Res.string.clear_local_data),
+            onConfirm = {
+                showClearLocalDataConfirm = false
+                onClearLocalData()
             },
-            dismissButton = {
-                TextButton(onClick = { showClearLocalDataConfirm = false }) {
-                    Text(stringResource(Res.string.cancel))
-                }
-            },
+            onDismiss = { showClearLocalDataConfirm = false },
         )
     }
 
@@ -835,7 +828,7 @@ internal fun SettingsCategoryHeader(title: String) {
     Text(
         text = title,
         style = MaterialTheme.typography.labelLarge,
-        color = if (isReimagined) MaterialTheme.colorScheme.onSurfaceVariant else PrimaryBlue,
+        color = if (isReimagined) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.primary,
         modifier = Modifier.padding(
             start = dimens.paddingXLarge,
             end = dimens.paddingXLarge,
@@ -854,41 +847,55 @@ internal fun SettingsRow(
 ) {
     val dimens = OpenTasksTheme.dimens
     if (isReimagined) {
-        Surface(Modifier.fillMaxWidth().padding(horizontal = dimens.paddingXLarge, vertical = dimens.paddingTiny).clickable(enabled = enabled, onClick = onClick), color = MaterialTheme.colorScheme.surface, shape = RoundedCornerShape(dimens.cornerXLarge)) {
+        Surface(
+            onClick = onClick,
+            enabled = enabled,
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = dimens.paddingXLarge, vertical = dimens.paddingTiny),
+            color = MaterialTheme.colorScheme.surface,
+            shape = RoundedCornerShape(dimens.cornerXLarge),
+        ) {
             Row(Modifier.heightIn(min = dimens.minimumInteractiveTargetSize).padding(dimens.paddingLarge), verticalAlignment = Alignment.CenterVertically) {
                 Column(Modifier.weight(1f)) {
                     Text(title, style = MaterialTheme.typography.bodyLarge, color = MaterialTheme.colorScheme.onSurface.copy(alpha = if (enabled) 1f else 0.38f))
                     if (summary != null) Text(summary, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = if (enabled) 1f else 0.38f))
                 }
-                Icon(painterResource(opentasks.composeapp.generated.resources.Res.drawable.ic_chevron_right), contentDescription = null, tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                if (enabled) {
+                    Icon(painterResource(opentasks.composeapp.generated.resources.Res.drawable.ic_chevron_right), contentDescription = null, tint = MaterialTheme.colorScheme.onSurfaceVariant)
+                }
             }
         }
         return
     }
-    Column(
-        modifier = Modifier
-            .fillMaxWidth()
-            .clickable(enabled = enabled, onClick = onClick)
-            .padding(horizontal = dimens.paddingXLarge, vertical = dimens.paddingLarge),
-    ) {
-        Text(
-            text = title,
-            style = MaterialTheme.typography.bodyLarge,
-            color = MaterialTheme.colorScheme.onBackground.copy(alpha = if (enabled) 1f else 0.38f),
-        )
-        if (summary != null) {
-            Spacer(Modifier.height(dimens.spacerTiny))
+    Column(modifier = Modifier.fillMaxWidth()) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(min = dimens.minimumInteractiveTargetSize)
+                .clickable(enabled = enabled, onClick = onClick)
+                .padding(horizontal = dimens.paddingXLarge, vertical = dimens.paddingLarge),
+            verticalArrangement = Arrangement.Center,
+        ) {
             Text(
-                text = summary,
-                style = MaterialTheme.typography.bodyMedium,
-                color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = if (enabled) 1f else 0.38f),
+                text = title,
+                style = MaterialTheme.typography.bodyLarge,
+                color = MaterialTheme.colorScheme.onBackground.copy(alpha = if (enabled) 1f else 0.38f),
             )
+            if (summary != null) {
+                Spacer(Modifier.height(dimens.spacerTiny))
+                Text(
+                    text = summary,
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = if (enabled) 1f else 0.38f),
+                )
+            }
         }
+        HorizontalDivider(
+            color = MaterialTheme.colorScheme.surfaceVariant,
+            modifier = Modifier.padding(horizontal = dimens.paddingXLarge),
+        )
     }
-    HorizontalDivider(
-        color = MaterialTheme.colorScheme.surfaceVariant,
-        modifier = Modifier.padding(horizontal = dimens.paddingXLarge),
-    )
 }
 
 @Composable
@@ -897,30 +904,20 @@ private fun ThemePickerDialog(
     onThemeSelected: (ThemeMode) -> Unit,
     onDismiss: () -> Unit,
 ) {
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        title = { Text(stringResource(Res.string.theme)) },
-        text = {
-            Column {
-                ThemeMode.entries.forEach { mode ->
-                    val label = when (mode) {
-                        ThemeMode.SYSTEM -> stringResource(Res.string.theme_system)
-                        ThemeMode.LIGHT -> stringResource(Res.string.theme_light)
-                        ThemeMode.DARK -> stringResource(Res.string.theme_dark)
-                    }
-                    RadioOptionRow(
-                        label = label,
-                        isSelected = mode == currentTheme,
-                        onClick = { onThemeSelected(mode) },
-                    )
-                }
+    SingleChoicePickerDialog(
+        title = stringResource(Res.string.theme),
+        options = ThemeMode.entries,
+        selected = currentTheme,
+        label = { mode ->
+            when (mode) {
+                ThemeMode.SYSTEM -> stringResource(Res.string.theme_system)
+                ThemeMode.LIGHT -> stringResource(Res.string.theme_light)
+                ThemeMode.DARK -> stringResource(Res.string.theme_dark)
             }
         },
-        confirmButton = {
-            TextButton(onClick = onDismiss) {
-                Text(stringResource(Res.string.cancel))
-            }
-        },
+        onSelect = onThemeSelected,
+        onDismiss = onDismiss,
+        useRadio = true,
     )
 }
 
@@ -930,25 +927,14 @@ private fun TextSizePickerDialog(
     onTextSizeSelected: (TextSizePreference) -> Unit,
     onDismiss: () -> Unit,
 ) {
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        title = { Text(stringResource(Res.string.text_size)) },
-        text = {
-            Column {
-                TextSizePreference.entries.forEach { preference ->
-                    RadioOptionRow(
-                        label = preference.label(),
-                        isSelected = preference == currentTextSize,
-                        onClick = { onTextSizeSelected(preference) },
-                    )
-                }
-            }
-        },
-        confirmButton = {
-            TextButton(onClick = onDismiss) {
-                Text(stringResource(Res.string.cancel))
-            }
-        },
+    SingleChoicePickerDialog(
+        title = stringResource(Res.string.text_size),
+        options = TextSizePreference.entries,
+        selected = currentTextSize,
+        label = { it.label() },
+        onSelect = onTextSizeSelected,
+        onDismiss = onDismiss,
+        useRadio = true,
     )
 }
 

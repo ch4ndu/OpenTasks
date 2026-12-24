@@ -10,6 +10,7 @@ import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.padding
@@ -222,7 +223,6 @@ internal fun CountdownContent(
             title = stringResource(Res.string.countdown_title),
             containerStyle = OpenTasksTopBarContainerStyle.Translucent,
             actions = {
-                if (com.udnahc.opentasks.ui.theme.isReimagined) com.udnahc.opentasks.ui.screens.ReimaginedAddButton(onCreateCountdown)
                 OpenTasksSettingsButton(onClick = onSettingsClick)
             },
         )
@@ -247,12 +247,14 @@ private fun FilterChipRow(
             onClick = { onFilterSelected(null) },
             label = { Text(stringResource(Res.string.countdown_filter_all)) },
             colors = FilterChipDefaults.filterChipColors(
-                selectedContainerColor = (if (isReimagined) MaterialTheme.colorScheme.primary else PrimaryBlue).copy(alpha = 0.2f),
-                selectedLabelColor = if (isReimagined) MaterialTheme.colorScheme.primary else PrimaryBlue,
+                selectedContainerColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.2f),
+                selectedLabelColor = MaterialTheme.colorScheme.primary,
                 containerColor = MaterialTheme.colorScheme.surface,
                 labelColor = MaterialTheme.colorScheme.onSurfaceVariant,
             ),
-            modifier = Modifier.padding(end = dimens.spacerSmall),
+            modifier = Modifier
+                .padding(end = dimens.spacerSmall)
+                .heightIn(min = dimens.minimumInteractiveTargetSize),
         )
         CountdownType.entries.forEach { type ->
             FilterChip(
@@ -265,7 +267,9 @@ private fun FilterChipRow(
                     containerColor = MaterialTheme.colorScheme.surface,
                     labelColor = MaterialTheme.colorScheme.onSurfaceVariant,
                 ),
-                modifier = Modifier.padding(end = dimens.spacerSmall),
+                modifier = Modifier
+                    .padding(end = dimens.spacerSmall)
+                    .heightIn(min = dimens.minimumInteractiveTargetSize),
             )
         }
     }
@@ -282,10 +286,10 @@ internal fun CountdownCard(
     val isCountUp = countdown.countingMode == CountingMode.COUNT_UP
     val displayDays = abs(daysLeft)
     val subtitle = when {
+        daysLeft == 0 -> stringResource(Res.string.today)
         isCountUp && daysLeft < 0 -> stringResource(Res.string.countdown_days_since)
         isCountUp -> stringResource(Res.string.countdown_days_until)
         daysLeft < 0 -> stringResource(Res.string.countdown_days_ago)
-        daysLeft == 0 -> stringResource(Res.string.today)
         else -> stringResource(Res.string.countdown_days_left)
     }
     val typeColor = countdownTypeColor(countdown.countdownType)
@@ -343,7 +347,7 @@ internal fun CountdownCard(
                     text = if (daysLeft == 0) "0" else displayDays.toString(),
                     style = MaterialTheme.typography.headlineMedium,
                     fontWeight = FontWeight.Bold,
-                    color = if (daysLeft < 0 && !isCountUp) MaterialTheme.colorScheme.onSurfaceVariant else (if (isReimagined) MaterialTheme.colorScheme.primary else PrimaryBlue),
+                    color = if (daysLeft < 0 && !isCountUp) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.primary,
                 )
                 Text(
                     text = subtitle,

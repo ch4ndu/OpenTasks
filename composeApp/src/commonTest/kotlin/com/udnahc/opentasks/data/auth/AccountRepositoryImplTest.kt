@@ -72,6 +72,7 @@ internal class AccountFixture(remembered: BackendConfig? = testFirebaseConfig) :
         seedExecutor: ServerSeedExecutor = ServerSeedExecutor(adapters),
         factory: BackendSessionFactory? = null,
         setup: BackendSetup = BackendSetup { error("Unexpected connection test") },
+        tokenStoreOverride: AuthTokenStore = tokens,
     ): AccountRepositoryImpl {
         val gate = MutexAccountMutationGate()
         lateinit var repository: AccountRepositoryImpl
@@ -79,9 +80,9 @@ internal class AccountFixture(remembered: BackendConfig? = testFirebaseConfig) :
             { repository.onAuthenticationRejected(it) },
             { pass, changed -> repository.onDestinationChanged(pass, changed) })
         repository = AccountRepositoryImpl(
-            tokens, store, AccountCacheInspectorContract { snapshot }, resetter, gate, sync,
+            tokenStoreOverride, store, AccountCacheInspectorContract { snapshot }, resetter, gate, sync,
             seedExecutor, { calls += "reminders" },
-            factory ?: FirebaseSessionFactory(store, tokens, gate, ::client), setup,
+            factory ?: FirebaseSessionFactory(store, tokenStoreOverride, gate, ::client), setup,
         )
         return repository
     }
@@ -621,5 +622,89 @@ class AccountRepositoryImplTest {
         first.await()
         second.await()
         assertEquals(listOf("first-start", "first-end", "second"), events)
+    }
+
+    @Test
+    fun initialRestoreBoundarySettlesOnceAcrossRestoreForBoundaryFailureAndIgnoresStaleCalls() = runTest {
+        AccountFixture().use { f ->
+            val loginRepo = f.repository()
+            val loggedIn = assertIs<AccountSessionState.Authenticated>(loginRepo.login("a@example.test", "example"))
+            val expectedBoundary = loggedIn.binding.asAccountBoundary()
+
+            // 1) Stale restoreForBoundary must NOT consume the initial attempt; subsequent restoreSession succeeds.
+            val repo1 = f.repository()
+            val captured1 = repo1.captureOrAwaitInitialRestoreBoundary()
+            val staleBoundary = expectedBoundary.copy(boundaryEpoch = expectedBoundary.boundaryEpoch + 99L)
+            assertNull(repo1.restoreForBoundary(staleBoundary))
+            assertFalse(captured1.isCompleted)
+            assertIs<AccountSessionState.Authenticated>(repo1.restoreSession())
+            assertEquals(expectedBoundary, captured1.await())
+            assertEquals(expectedBoundary, repo1.captureOrAwaitInitialRestoreBoundary().await())
+
+            // 2) Failed restoreForBoundary settles the initial attempt to null so a later restoreSession retry cannot bind.
+            val repo2 = f.repository()
+            val captured2 = repo2.captureOrAwaitInitialRestoreBoundary()
+            f.unavailable = true
+            assertFailsWith<AccountProblem> { repo2.restoreForBoundary(expectedBoundary) }
+            assertTrue(captured2.isCompleted)
+            assertNull(captured2.await())
+
+            f.unavailable = false
+            assertIs<AccountSessionState.Authenticated>(repo2.restoreSession())
+            // Original pre-failure capture stays null; new capture after success gets the active boundary.
+            assertNull(captured2.await())
+            assertEquals(expectedBoundary, repo2.captureOrAwaitInitialRestoreBoundary().await())
+
+            // 3) Classification failure inside valid restoreForBoundary settles the initial attempt
+            //    even when a second restoreSession() is queued behind it and later succeeds.
+            val enteredClassify = CompletableDeferred<Unit>()
+            val releaseClassify = CompletableDeferred<Boolean>()
+            var failFirstRead = true
+            val suspendingTokens = object : AuthTokenStore by f.tokens {
+                override suspend fun readActiveToken(): String? {
+                    if (failFirstRead) {
+                        failFirstRead = false
+                        enteredClassify.complete(Unit)
+                        if (releaseClassify.await()) {
+                            throw SecureTokenStoreException("transient keystore failure")
+                        }
+                    }
+                    return f.tokens.readActiveToken()
+                }
+            }
+            val repo3 = f.repository(tokenStoreOverride = suspendingTokens)
+            val firstRestore = async { runCatching { repo3.restoreForBoundary(expectedBoundary) } }
+            enteredClassify.await()
+            val capturedDuringClassify = repo3.captureOrAwaitInitialRestoreBoundary()
+            val queuedForegroundRestore = async { repo3.restoreSession() }
+            releaseClassify.complete(true)
+            assertIs<AccountProblem>(firstRestore.await().exceptionOrNull())
+            assertIs<AccountSessionState.Authenticated>(queuedForegroundRestore.await())
+            assertNull(capturedDuringClassify.await())
+
+            // 4) Classification cancellation inside valid restoreForBoundary also settles the initial attempt to null.
+            val enteredCancelClassify = CompletableDeferred<Unit>()
+            val neverFinish = CompletableDeferred<Unit>()
+            var blockCancelRead = true
+            val cancellingTokens = object : AuthTokenStore by f.tokens {
+                override suspend fun readActiveToken(): String? {
+                    if (blockCancelRead) {
+                        blockCancelRead = false
+                        enteredCancelClassify.complete(Unit)
+                        neverFinish.await()
+                    }
+                    return f.tokens.readActiveToken()
+                }
+            }
+            val repo4 = f.repository(tokenStoreOverride = cancellingTokens)
+            val cancelledRestore = async { repo4.restoreForBoundary(expectedBoundary) }
+            enteredCancelClassify.await()
+            val capturedBeforeCancel = repo4.captureOrAwaitInitialRestoreBoundary()
+            val queuedAfterCancel = async { repo4.restoreSession() }
+            cancelledRestore.cancel()
+            assertFailsWith<CancellationException> { cancelledRestore.await() }
+            assertIs<AccountSessionState.Authenticated>(queuedAfterCancel.await())
+            assertNull(capturedBeforeCancel.await())
+        }
     }
 }

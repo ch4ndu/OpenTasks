@@ -15,8 +15,10 @@ import java.nio.file.Path
 import java.nio.file.StandardOpenOption
 import java.nio.file.attribute.BasicFileAttributes
 import opentasks.composeapp.generated.resources.Res
+import opentasks.composeapp.generated.resources.app_name
 import opentasks.composeapp.generated.resources.ic_launcher
 import org.jetbrains.compose.resources.painterResource
+import org.jetbrains.compose.resources.stringResource
 
 fun main() {
     val instanceLease = acquireDesktopInstanceLease() ?: return
@@ -25,7 +27,7 @@ fun main() {
         application {
             Window(
                 onCloseRequest = ::exitApplication,
-                title = "OpenTasks",
+                title = stringResource(Res.string.app_name),
                 icon = painterResource(Res.drawable.ic_launcher),
             ) {
                 App()

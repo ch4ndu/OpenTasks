@@ -16,6 +16,22 @@ import org.jetbrains.compose.resources.StringResource
 import org.jetbrains.compose.resources.painterResource
 import org.jetbrains.compose.resources.stringResource
 
+private val REIMAGINED_TAB_LABELS = listOf(
+    Res.string.matrix,
+    Res.string.tasks,
+    Res.string.calendar,
+    Res.string.notes,
+    Res.string.countdown_title,
+)
+
+private val REIMAGINED_TAB_ICONS = listOf(
+    Res.drawable.ic_grid_view,
+    Res.drawable.ic_check_box,
+    Res.drawable.ic_calendar,
+    Res.drawable.ic_note,
+    Res.drawable.ic_schedule,
+)
+
 /** Overlay rail; navigation content retains its parent and lifecycle. */
 @Composable
 internal fun ReimaginedNavigation(selectedTab: Int, onTabSelected: (Int) -> Unit, onSettings: () -> Unit) {
@@ -23,14 +39,12 @@ internal fun ReimaginedNavigation(selectedTab: Int, onTabSelected: (Int) -> Unit
     Surface(Modifier.fillMaxHeight().width(d.reimaginedRailWidth), color = MaterialTheme.colorScheme.background) {
         Column(Modifier.fillMaxSize().statusBarsPadding().navigationBarsPadding().padding(d.paddingMedium), horizontalAlignment = Alignment.CenterHorizontally) {
             Text(stringResource(Res.string.app_name), style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis, textAlign = TextAlign.Center, modifier = Modifier.fillMaxWidth().padding(vertical = d.paddingLarge))
-            val labels = listOf(Res.string.matrix, Res.string.tasks, Res.string.calendar, Res.string.notes, Res.string.countdown_title)
-            val icons = listOf(Res.drawable.ic_grid_view, Res.drawable.ic_check_box, Res.drawable.ic_calendar, Res.drawable.ic_note, Res.drawable.ic_schedule)
             Column(Modifier.weight(1f).fillMaxWidth().verticalScroll(rememberScrollState()), horizontalAlignment = Alignment.CenterHorizontally) {
-                labels.forEachIndexed { index, label ->
+                REIMAGINED_TAB_LABELS.forEachIndexed { index, label ->
                     NavigationRailItem(
                         selected = selectedTab == index,
                         onClick = { onTabSelected(index) },
-                        icon = { Icon(painterResource(icons[index]), contentDescription = null) },
+                        icon = { Icon(painterResource(REIMAGINED_TAB_ICONS[index]), contentDescription = null) },
                         label = { Text(stringResource(label)) },
                         modifier = Modifier.padding(vertical = d.paddingSmall),
                     )

@@ -14,6 +14,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.*
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 sealed interface BulkTasksIntent {
@@ -53,7 +54,7 @@ class BulkTasksViewModel(
     private val update: BulkUpdateTasksAction,
     boundary: AccountBoundaryExecutor,
 ) : ViewModel() {
-    // Main owns both sets. Keep hidden IDs across read failures and publish only immutable snapshots.
+    // Main owns both sets. Keep hidden IDs across read failures and publish O(1) immutable snapshots.
     private val selection = mutableStateSetOf<String>()
     private val visibleSelection = mutableStateSetOf<String>()
     private var visibleIds: Set<String> = emptySet()
@@ -133,8 +134,10 @@ class BulkTasksViewModel(
         if (ids.isEmpty() || !_busy.compareAndSet(false, true)) return
         _result.value = null
         fun failed() {
-            _result.value = BulkTaskResult(emptySet(), ids)
-            _busy.value = false
+            viewModelScope.launch(Dispatchers.Main.immediate) {
+                _result.value = BulkTaskResult(emptySet(), ids)
+                _busy.value = false
+            }
         }
         launcher.launch(onBoundaryRejected = ::failed, onFailure = { failed() }) {
             try {

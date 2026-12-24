@@ -10,6 +10,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.navigationBars
@@ -32,7 +33,6 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateMapOf
@@ -56,6 +56,7 @@ import com.udnahc.opentasks.ui.theme.PrimaryBlue
 import com.udnahc.opentasks.ui.theme.priorityColor
 import com.udnahc.opentasks.viewmodel.MatrixLoadState
 import com.udnahc.opentasks.viewmodel.MatrixIntent
+import com.udnahc.opentasks.viewmodel.MatrixSurface
 import com.udnahc.opentasks.viewmodel.MatrixViewModel
 import opentasks.composeapp.generated.resources.*
 import opentasks.composeapp.generated.resources.Res
@@ -88,13 +89,15 @@ fun QuadrantDetailScreen(
     onTaskMutationFailure: () -> Unit = {},
     onModalBusyChanged: (Boolean) -> Unit = {},
 ) {
-    LaunchedEffect(viewModel, priority) { viewModel.onIntent(MatrixIntent.SelectPriority(priority)) }
     val taskPendingSeriesChoice by viewModel.taskPendingSeriesChoice.collectAsState()
     ModalBusyEffect(taskPendingSeriesChoice != null, onModalBusyChanged)
 
-    val onComplete: (Task) -> Unit = { viewModel.onIntent(MatrixIntent.ToggleComplete(it)) }
-    val onRetry: () -> Unit = { viewModel.onIntent(MatrixIntent.Retry) }
     val reimagined = isReimagined
+    val surface = if (reimagined) MatrixSurface.REIMAGINED_DETAIL else MatrixSurface.CLASSIC_DETAIL
+    val onComplete: (Task) -> Unit = {
+        viewModel.onIntent(MatrixIntent.ToggleComplete(it, surface = surface, priority = priority))
+    }
+    val onRetry: () -> Unit = { viewModel.onIntent(MatrixIntent.Retry) }
     val state = if (reimagined) viewModel.reimaginedDetailState.collectAsState().value
         else viewModel.classicDetailState.collectAsState().value
     val loadState = if (state.priority == priority) state.loadState else MatrixLoadState.LOADING
@@ -137,8 +140,10 @@ fun QuadrantDetailScreen(
             loadState = loadState,
             onBack = onBack,
             onTaskClick = onTaskClick,
-            onStatusChange = { task, status -> viewModel.onIntent(MatrixIntent.MoveToStatus(task, status)) },
-            onToggleStar = { viewModel.onIntent(MatrixIntent.ToggleStar(it)) },
+            onStatusChange = { task, status ->
+                viewModel.onIntent(MatrixIntent.MoveToStatus(task, status, surface = surface, priority = priority))
+            },
+            onToggleStar = { viewModel.onIntent(MatrixIntent.ToggleStar(it, surface = surface, priority = priority)) },
             onViewModeToggle = { viewModel.onIntent(MatrixIntent.SetViewMode(TaskListViewMode.LIST)) },
             onCreateTask = { onCreateTask(priority) },
             onRetry = onRetry,
@@ -146,7 +151,9 @@ fun QuadrantDetailScreen(
     }
 
     taskPendingSeriesChoice?.let { choice ->
-        TaskSeriesDialog(choice) { viewModel.onIntent(MatrixIntent.ResolveSeries(it)) }
+        TaskSeriesDialog(choice) {
+            viewModel.onIntent(MatrixIntent.ResolveSeries(it, surface = surface, priority = priority))
+        }
     }
 
     TaskMutationFailureEffect(
@@ -196,12 +203,38 @@ private fun ReimaginedQuadrantDetailContent(
                     onToggleComplete = { onToggleComplete(task) },
                     onClick = { onTaskClick(task) },
                 )
-                Spacer(Modifier.padding(bottom = dimens.paddingLarge))
+                Spacer(Modifier.height(dimens.spacerLarge))
             }
-            if (tasks.isEmpty()) item {
-                TextButton(onClick = onCreateTask) { Text(stringResource(Res.string.add_task)) }
+            if (tasks.isEmpty()) item(key = "empty_quadrant") {
+                EmptyPlaceholder(
+                    text = stringResource(Res.string.no_tasks),
+                    actionLabel = stringResource(Res.string.add_task),
+                    onAction = onCreateTask,
+                    modifier = Modifier.fillMaxWidth().padding(vertical = dimens.paddingXXLarge),
+                )
             }
         }
+    }
+}
+
+@Composable
+private fun QuadrantAddFab(
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val contentColor = if (isReimagined) MaterialTheme.colorScheme.onPrimary else Color.White
+    FloatingActionButton(
+        onClick = onClick,
+        shape = CircleShape,
+        containerColor = MaterialTheme.colorScheme.primary,
+        contentColor = contentColor,
+        modifier = modifier,
+    ) {
+        Icon(
+            painter = painterResource(Res.drawable.ic_add),
+            contentDescription = stringResource(Res.string.add_task),
+            tint = contentColor,
+        )
     }
 }
 
@@ -261,22 +294,13 @@ private fun QuadrantDetailBoardContent(
             },
         )
 
-        FloatingActionButton(
+        QuadrantAddFab(
             onClick = onCreateTask,
-            shape = CircleShape,
-            containerColor = PrimaryBlue,
-            contentColor = Color.White,
             modifier = Modifier
                 .align(Alignment.BottomEnd)
                 .navigationBarsPadding()
                 .padding(dimens.paddingXLarge),
-        ) {
-            Icon(
-                painter = painterResource(Res.drawable.ic_add),
-                contentDescription = stringResource(Res.string.add_task),
-                tint = Color.White,
-            )
-        }
+        )
     }
 }
 
@@ -307,18 +331,7 @@ internal fun QuadrantDetailContent(
     Scaffold(
         containerColor = MaterialTheme.colorScheme.background,
         floatingActionButton = {
-            FloatingActionButton(
-                onClick = onAddTask,
-                shape = CircleShape,
-                containerColor = PrimaryBlue,
-                contentColor = Color.White,
-            ) {
-                Icon(
-                    painter = painterResource(Res.drawable.ic_add),
-                    contentDescription = stringResource(Res.string.add_task),
-                    tint = Color.White,
-                )
-            }
+            QuadrantAddFab(onClick = onAddTask)
         },
         topBar = {
             OpenTasksTopBar(

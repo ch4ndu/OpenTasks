@@ -50,7 +50,7 @@ internal fun SelectedOptionRow(
         }
         Text(
             text = label,
-            color = if (isSelected) PrimaryBlue else MaterialTheme.colorScheme.onBackground,
+            color = if (isSelected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onBackground,
             style = MaterialTheme.typography.bodyMedium,
             modifier = Modifier.weight(1f),
         )
@@ -58,7 +58,7 @@ internal fun SelectedOptionRow(
             Icon(
                 painter = painterResource(Res.drawable.ic_check),
                 contentDescription = null,
-                tint = PrimaryBlue,
+                tint = MaterialTheme.colorScheme.primary,
                 modifier = Modifier.size(dimens.iconDefault),
             )
         }
@@ -98,14 +98,15 @@ internal fun IconLabelActionRow(
     label: String,
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
-    iconTint: Color = PrimaryBlue,
-    labelColor: Color = PrimaryBlue,
+    iconTint: Color = MaterialTheme.colorScheme.primary,
+    labelColor: Color = MaterialTheme.colorScheme.primary,
 ) {
     val dimens = OpenTasksTheme.dimens
     Row(
         modifier = modifier
             .fillMaxWidth()
             .clickable(onClick = onClick)
+            .minimumInteractiveTargetSize()
             .padding(horizontal = dimens.paddingXLarge, vertical = dimens.paddingLarge),
         verticalAlignment = Alignment.CenterVertically,
     ) {
@@ -126,30 +127,33 @@ internal fun IconLabelActionRow(
 
 @Composable
 internal fun LabelValueNavigationRow(
-    icon: DrawableResource,
+    icon: DrawableResource?,
     label: String,
     value: String,
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
     valueColor: Color = MaterialTheme.colorScheme.onSurfaceVariant,
+    enabled: Boolean = true,
     trailingContent: (@Composable () -> Unit)? = null,
 ) {
     val dimens = OpenTasksTheme.dimens
     Row(
         modifier = modifier
             .fillMaxWidth()
-            .clickable(onClick = onClick)
+            .clickable(enabled = enabled, onClick = onClick)
             .minimumInteractiveTargetSize()
             .padding(vertical = dimens.paddingLarge),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        Icon(
-            painter = painterResource(icon),
-            contentDescription = null,
-            tint = MaterialTheme.colorScheme.onSurfaceVariant,
-            modifier = Modifier.size(dimens.iconDefault),
-        )
-        Spacer(Modifier.width(dimens.spacerXLarge))
+        if (icon != null) {
+            Icon(
+                painter = painterResource(icon),
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.size(dimens.iconDefault),
+            )
+            Spacer(Modifier.width(dimens.spacerXLarge))
+        }
         Text(
             text = label,
             color = MaterialTheme.colorScheme.onBackground,
@@ -185,33 +189,13 @@ internal fun NoIconLabelValueNavigationRow(
     valueColor: Color = MaterialTheme.colorScheme.onSurfaceVariant,
     enabled: Boolean = true,
 ) {
-    val dimens = OpenTasksTheme.dimens
-    Row(
-        modifier = modifier
-            .fillMaxWidth()
-            .clickable(enabled = enabled, onClick = onClick)
-            .minimumInteractiveTargetSize()
-            .padding(horizontal = dimens.paddingXLarge, vertical = dimens.paddingLarge),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        Text(
-            text = label,
-            color = MaterialTheme.colorScheme.onBackground,
-            style = MaterialTheme.typography.bodyMedium,
-        )
-        Spacer(Modifier.weight(1f))
-        Text(
-            text = value,
-            color = valueColor,
-            style = MaterialTheme.typography.bodyMedium,
-            fontWeight = FontWeight.Normal,
-        )
-        Spacer(Modifier.width(dimens.spacerSmall))
-        Icon(
-            painter = painterResource(Res.drawable.ic_chevron_right),
-            contentDescription = null,
-            tint = MaterialTheme.colorScheme.onSurfaceVariant,
-            modifier = Modifier.size(dimens.iconMedium),
-        )
-    }
+    LabelValueNavigationRow(
+        icon = null,
+        label = label,
+        value = value,
+        onClick = onClick,
+        modifier = modifier.padding(horizontal = OpenTasksTheme.dimens.paddingXLarge),
+        valueColor = valueColor,
+        enabled = enabled,
+    )
 }

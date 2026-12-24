@@ -9,6 +9,7 @@ import com.udnahc.opentasks.data.auth.AuthenticatedAccount
 import com.udnahc.opentasks.data.auth.BackendConfig
 import com.udnahc.opentasks.data.auth.CacheBinding
 import com.udnahc.opentasks.data.auth.SecureTokenStoreException
+import com.udnahc.opentasks.data.auth.TokenStorageWarning
 import com.udnahc.opentasks.data.auth.canonicalPocketBaseOrigin
 import com.udnahc.opentasks.domain.action.account.CancelLocalUploadAction
 import com.udnahc.opentasks.domain.action.account.ConfirmLocalUploadAction
@@ -70,7 +71,7 @@ class AuthViewModel(
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
 ) : ViewModel() {
     val sessionState: StateFlow<AccountSessionState> = observeAccountSession()
-    val storageWarning: String? = observeTokenStorageWarning()
+    val storageWarning: TokenStorageWarning? = observeTokenStorageWarning()
     private val mutableState = MutableStateFlow(AuthUiState())
     internal val uiState = mutableState.asStateFlow()
     private class SetupRequest(val intent: AuthIntent.Setup, val session: AccountSessionState)

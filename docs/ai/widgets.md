@@ -14,8 +14,11 @@ Load this for Android widget changes under `androidMain`.
 - Use `actionStartActivity(Intent)` with `ComponentName` for click actions.
 - Do not rely on `LocalContext.current` for widget click launch behavior.
 - Widget taps publish a `WidgetNavigationEvent` through `MainActivity` on both creation and every new intent. Its monotonic ID makes repeated identical actions observable; `view_calendar` carries its exact civil date, while `view_task` carries its task ID.
+- Use `SINGLE_TOP` with `CLEAR_TOP` for widget and notification taps so the current Activity can defer navigation during bulk work. Retain pending widget events across recreation. Acknowledge only the matching event after delivery or boundary rejection. Calendar acknowledges after applying the date.
 - Calendar and week widget ranges include DONE tasks through the dedicated DAO range query. Task-list widgets remain DONE-exclusive. Countdown rows must be projected to their effective recurring occurrence before day bucketing.
-- Widget settings do not support opacity or grouping. Do not restore their preference fields, storage keys, controls, or preview behavior.
+- Widget settings do not support opacity or grouping. Do not restore their preference fields, storage keys, controls, or preview behavior. Share top-bar, card, divider, and dropdown setting rows through `WidgetSettingsComponents.kt`, and load widget settings data (including categories) inside the Activity's active-cache boundary before rendering.
+- Calendar widget month-navigation intents must carry a unique `data` URI per widget ID, delta, and boundary so `-1` and `+1` PendingIntents never collide.
+- On a failed preference write, keep the settings draft or filter selection and show a localized retry message. Retire it on account change. A failed Glance refresh after a successful write does not undo the save.
 
 ## Data Refresh
 

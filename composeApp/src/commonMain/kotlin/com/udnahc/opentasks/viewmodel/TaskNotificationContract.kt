@@ -9,6 +9,7 @@ sealed interface TaskNotificationIntent {
     sealed interface Action : TaskNotificationIntent
 
     data class Show(val event: NotificationDeepLinkEvent) : Action
+    data object RetryLoad : Action
     data class Clear(val event: NotificationDeepLinkEvent) : TaskNotificationIntent
     data class MarkDone(
         val event: NotificationDeepLinkEvent,

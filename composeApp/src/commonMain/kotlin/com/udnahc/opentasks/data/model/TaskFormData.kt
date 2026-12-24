@@ -5,7 +5,11 @@ import com.udnahc.opentasks.data.attachment.PickedImage
 /** Raw endpoints from the same stored row as the editor's civil task projection. */
 data class StoredTaskRange(val startUtc: Long, val endUtc: Long?)
 
-data class TaskEditorSnapshot(val task: Task, val storedRange: StoredTaskRange?)
+data class TaskEditorSnapshot(
+    val task: Task,
+    val storedRange: StoredTaskRange?,
+    val completedAtUtc: Long? = null,
+)
 
 data class TaskFormData(
     val title: String,
@@ -31,4 +35,6 @@ data class TaskFormData(
     /** Existing callers submit complete forms. An untouched editor keeps the latest stored reminders. */
     val remindersEdited: Boolean = true,
     val openingTask: Task? = null,
+    val openingRange: StoredTaskRange? = null,
+    val openingCompletedAtUtc: Long? = null,
 )

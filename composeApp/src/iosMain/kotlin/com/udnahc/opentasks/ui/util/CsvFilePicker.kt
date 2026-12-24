@@ -1,6 +1,7 @@
 package com.udnahc.opentasks.ui.util
 
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
@@ -39,33 +40,44 @@ actual fun rememberFileImportLauncher(
     val launcher = remember {
         IosFileImportLauncher(
             onResult = { currentOnResult.value(it) },
-            readFile = { url, type ->
+            readFile = { url, type, onDone ->
                 scope.launch {
-                    val result = try {
-                        withContext(Dispatchers.Default) {
-                            readImportedFile(url, type)
+                    try {
+                        val result = try {
+                            withContext(Dispatchers.Default) {
+                                readImportedFile(url, type)
+                            }
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (_: Exception) {
+                            FileImportResult.Error(ExternalInputFailure.UNREADABLE)
                         }
-                    } catch (e: CancellationException) {
-                        throw e
-                    } catch (_: Exception) {
-                        FileImportResult.Error(ExternalInputFailure.UNREADABLE)
+                        currentCoroutineContext().ensureActive()
+                        currentOnResult.value(result)
+                    } finally {
+                        onDone()
                     }
-                    currentCoroutineContext().ensureActive()
-                    currentOnResult.value(result)
                 }
             },
         )
+    }
+    DisposableEffect(launcher) {
+        onDispose { launcher.dispose() }
     }
     return remember(launcher) { { type -> launcher.launch(type) } }
 }
 
 private class IosFileImportLauncher(
     private val onResult: (FileImportResult) -> Unit,
-    private val readFile: (NSURL, ImportFileType) -> Unit,
+    private val readFile: (NSURL, ImportFileType, () -> Unit) -> Unit,
 ) {
     private var activeDelegate: IosDocumentImportDelegate? = null
+    private var activePicker: UIDocumentPickerViewController? = null
+    private var busy = false
+    private var disposed = false
 
     fun launch(type: ImportFileType) {
+        if (disposed || busy) return
         val presenter = activeViewController()
         if (presenter == null) {
             onResult(FileImportResult.Error())
@@ -82,15 +94,38 @@ private class IosFileImportLauncher(
             inMode = if (type == ImportFileType.FIREBASE_JSON) UIDocumentPickerMode.UIDocumentPickerModeOpen
                 else UIDocumentPickerMode.UIDocumentPickerModeImport,
         )
+        busy = true
+        activePicker = picker
         val delegate = IosDocumentImportDelegate(
             expectedType = type,
-            onResult = onResult,
-            readFile = readFile,
-            onFinished = { activeDelegate = null },
+            onResult = { result ->
+                activeDelegate = null
+                activePicker = null
+                busy = false
+                if (!disposed) onResult(result)
+            },
+            readFile = { url, expectedType ->
+                activeDelegate = null
+                activePicker = null
+                if (disposed) {
+                    busy = false
+                } else {
+                    readFile(url, expectedType) { busy = false }
+                }
+            },
         )
         activeDelegate = delegate
         picker.delegate = delegate
         presenter.presentViewController(picker, animated = true, completion = null)
+    }
+
+    fun dispose() {
+        disposed = true
+        activeDelegate = null
+        val picker = activePicker
+        activePicker = null
+        busy = false
+        picker?.dismissViewControllerAnimated(flag = false, completion = null)
     }
 }
 
@@ -98,7 +133,6 @@ private class IosDocumentImportDelegate(
     private val expectedType: ImportFileType,
     private val onResult: (FileImportResult) -> Unit,
     private val readFile: (NSURL, ImportFileType) -> Unit,
-    private val onFinished: () -> Unit,
 ) : NSObject(), UIDocumentPickerDelegateProtocol {
 
     @OptIn(ExperimentalForeignApi::class)
@@ -112,12 +146,10 @@ private class IosDocumentImportDelegate(
         } else {
             readFile(url, expectedType)
         }
-        onFinished()
     }
 
     override fun documentPickerWasCancelled(controller: UIDocumentPickerViewController) {
         onResult(FileImportResult.Cancelled)
-        onFinished()
     }
 }
 
@@ -158,8 +190,9 @@ private sealed interface BoundedRead {
 private suspend fun readBoundedFile(path: String, maxBytes: Int): BoundedRead {
     val file = platform.posix.fopen(path, "rb") ?: return BoundedRead.Unreadable
     return try {
-        val contentBytes = ByteArray(maxBytes)
-        val buffer = ByteArray(minOf(maxBytes + 1, 8192))
+        val chunkSize = minOf(maxBytes + 1, 8192)
+        val buffer = ByteArray(chunkSize)
+        var contentBytes = ByteArray(minOf(maxBytes, 8192).coerceAtLeast(1))
         var total = 0
         while (total <= maxBytes) {
             currentCoroutineContext().ensureActive()
@@ -178,11 +211,16 @@ private suspend fun readBoundedFile(path: String, maxBytes: Int): BoundedRead {
                 break
             }
             if (count > maxBytes - total) return BoundedRead.TooLarge
+            val required = total + count
+            if (required > contentBytes.size) {
+                val nextSize = maxOf(required, minOf(maxBytes, contentBytes.size * 2))
+                contentBytes = contentBytes.copyOf(nextSize)
+            }
             buffer.copyInto(contentBytes, destinationOffset = total, endIndex = count)
             total += count
         }
         currentCoroutineContext().ensureActive()
-        val bytes = contentBytes.copyOf(total)
+        val bytes = if (total == contentBytes.size) contentBytes else contentBytes.copyOf(total)
         if (!ExternalInputPolicy.isStrictUtf8(bytes)) return BoundedRead.InvalidUtf8
         if (bytes.isEmpty()) return BoundedRead.Success("")
         val data = bytes.usePinned { pinned ->

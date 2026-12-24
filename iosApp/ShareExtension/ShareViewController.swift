@@ -14,10 +14,17 @@ private enum ProviderReadFailure: Error {
 
 final class ShareViewController: UIViewController {
     private let handoffQueue = DispatchQueue(label: "com.udnahc.opentasks.share.handoff")
+    private var hasStartedCollection = false
 
     override func viewDidLoad() {
         super.viewDidLoad()
         view.backgroundColor = .systemBackground
+    }
+
+    override func viewDidAppear(_ animated: Bool) {
+        super.viewDidAppear(animated)
+        guard !hasStartedCollection else { return }
+        hasStartedCollection = true
 
         collectPayload { [weak self] result in
             guard let self else { return }
@@ -29,7 +36,7 @@ final class ShareViewController: UIViewController {
                 }
                 self.showPublishConfirmation(.accepted(payload))
             case .failure(let failure):
-                self.showPublishConfirmation(.rejected(failure))
+                self.showRejectionAlert(failure)
             }
         }
     }
@@ -282,19 +289,59 @@ final class ShareViewController: UIViewController {
         present(alert, animated: true)
     }
 
+    private func showRejectionAlert(_ failure: ShareHandoffRejectionCode) {
+        let message: String
+        switch failure {
+        case .tooLarge:
+            message = localized(
+                "share.rejected.too_large",
+                "This shared item is too large to import into OpenTasks."
+            )
+        case .tooManyItems:
+            message = localized(
+                "share.rejected.too_many",
+                "Too many items were shared at once. Share fewer items and try again."
+            )
+        case .invalidUTF8:
+            message = localized(
+                "share.rejected.invalid_utf8",
+                "This shared item contains unsupported text encoding and could not be imported into OpenTasks."
+            )
+        case .unreadable:
+            message = localized(
+                "share.rejected.unreadable",
+                "This shared item could not be read by OpenTasks."
+            )
+        }
+        let alert = UIAlertController(
+            title: localized("share.title", "OpenTasks"),
+            message: message,
+            preferredStyle: .alert,
+        )
+        alert.addAction(
+            UIAlertAction(
+                title: localized("share.ok", "OK"),
+                style: .default,
+            ) { [weak self] _ in
+                self?.extensionContext?.completeRequest(returningItems: nil)
+            }
+        )
+        present(alert, animated: true)
+    }
+
     private func publishForReview(_ envelope: ShareHandoffEnvelope) {
-        handoffQueue.async {
+        handoffQueue.async { [weak self] in
             do {
                 _ = try ShareHandoffStore.publish(envelope)
             } catch {
                 DispatchQueue.main.async {
-                    self.showPublishFailure(envelope)
+                    self?.showPublishFailure(envelope)
                 }
                 return
             }
 
             DispatchQueue.main.async {
-                self.showSavedForReview()
+                self?.showSavedForReview()
             }
         }
     }

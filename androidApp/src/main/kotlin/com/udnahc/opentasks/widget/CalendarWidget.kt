@@ -4,6 +4,7 @@ import com.udnahc.opentasks.data.extensions.startOfWeekLocalMillis
 import com.udnahc.opentasks.data.extensions.MILLIS_PER_DAY
 import android.content.Context
 import androidx.compose.runtime.produceState
+import androidx.compose.runtime.remember
 import androidx.datastore.preferences.core.Preferences
 import androidx.datastore.preferences.core.intPreferencesKey
 import androidx.datastore.preferences.core.longPreferencesKey
@@ -156,6 +157,7 @@ class CalendarWidget : GlanceAppWidget() {
                     val manager = GlanceAppWidgetManager(context)
                     val glanceId = manager.getGlanceIds(CalendarWidget::class.java)
                         .firstOrNull { manager.getAppWidgetId(it) == appWidgetId } ?: return@withActiveCacheBoundary
+                    var updated = false
                     updateAppWidgetState(context, PreferencesGlanceStateDefinition, glanceId) { prefs ->
                         if (!WidgetBoundaryMarker.matches(prefs, boundary)) return@updateAppWidgetState prefs
                         val today = todayLocal()
@@ -170,13 +172,17 @@ class CalendarWidget : GlanceAppWidget() {
                             newMonth = 1
                             newYear++
                         }
+                        updated = true
                         prefs.toMutablePreferences().apply {
                             this[CAL_DISPLAYED_YEAR_KEY] = newYear
                             this[CAL_DISPLAYED_MONTH_KEY] = newMonth
-                            this[CAL_REFRESH_TRIGGER_KEY] = System.currentTimeMillis()
+                            this[CAL_REFRESH_TRIGGER_KEY] = WidgetBoundaryMarker.nextTrigger(
+                                this[CAL_REFRESH_TRIGGER_KEY] ?: 0L,
+                                System.currentTimeMillis(),
+                            )
                         }
                     }
-                    instance.update(context, glanceId)
+                    if (updated) instance.update(context, glanceId)
                 }
                 if (navigated == null) log.d { "Skipped calendar navigation without an active cache boundary" }
             } catch (error: CancellationException) {
@@ -188,9 +194,6 @@ class CalendarWidget : GlanceAppWidget() {
     }
 
     override suspend fun provideGlance(context: Context, id: GlanceId) {
-        val dateTimeFormatter = LocalizedDateTimeFormatter(context)
-        val sunday = startOfWeekLocalMillis(0L)
-        val dayHeaders = List(7) { day -> dateTimeFormatter.formatShortWeekday(sunday + day * MILLIS_PER_DAY) }
         val appWidgetId = try {
             GlanceAppWidgetManager(context).getAppWidgetId(id)
         } catch (error: CancellationException) {
@@ -204,6 +207,12 @@ class CalendarWidget : GlanceAppWidget() {
             val glancePrefs = currentState<Preferences>()
             val refreshTrigger = glancePrefs[CAL_REFRESH_TRIGGER_KEY] ?: 0L
             val marker = WidgetBoundaryMarker.read(glancePrefs)
+            val dateTimeFormatter = remember(refreshTrigger) { LocalizedDateTimeFormatter(context) }
+            val formattingKey = dateTimeFormatter.formattingContextKey
+            val dayHeaders = remember(refreshTrigger, formattingKey) {
+                val sunday = startOfWeekLocalMillis(0L)
+                List(7) { day -> dateTimeFormatter.formatShortWeekday(sunday + day * MILLIS_PER_DAY) }
+            }
             val today = todayLocal()
             val displayedYear = glancePrefs[CAL_DISPLAYED_YEAR_KEY] ?: today.year
             val displayedMonth = glancePrefs[CAL_DISPLAYED_MONTH_KEY] ?: today.monthNumber

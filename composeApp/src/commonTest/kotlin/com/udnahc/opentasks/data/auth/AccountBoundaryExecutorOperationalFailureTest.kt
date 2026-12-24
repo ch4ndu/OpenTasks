@@ -3,14 +3,22 @@ package com.udnahc.opentasks.data.auth
 import com.udnahc.opentasks.data.settings.AccountStateStore
 import com.udnahc.opentasks.data.settings.LegacyCacheIdentity
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Deferred
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.async
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
+import kotlin.test.assertFalse
+import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertSame
+import kotlin.test.assertTrue
 
 class AccountBoundaryExecutorOperationalFailureTest {
     private val binding = CacheBinding(
@@ -87,6 +95,67 @@ class AccountBoundaryExecutorOperationalFailureTest {
         }
 
         assertSame(cancellation, thrown)
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test
+    fun accountBoundaryExecutorSerializesActiveAndConfirmedInactiveAndSkipsTransientFailures() = runTest {
+        val gate = MutexAccountMutationGate()
+        val activeBinding = CacheBinding("", "", LOCAL_CACHE_OWNER_ID, 0, 1L, CacheMode.LOCAL_ONLY)
+        val baseStore = FakeAccountStateStore(binding = activeBinding)
+        var failReads = false
+        val fakeRepo = FakeAccountRepository(AccountSessionState.LocalOnly(activeBinding), gate)
+        val stateStore = object : AccountStateStore by baseStore {
+            override suspend fun readCacheBinding(): CacheBinding? {
+                if (failReads) throw IllegalStateException("transient Room failure")
+                return baseStore.readCacheBinding()
+            }
+        }
+        val executor = AccountBoundaryExecutor(fakeRepo, AccountBoundaryGuard(stateStore), gate)
+        val events = mutableListOf<String>()
+        val competingScope = CoroutineScope(coroutineContext)
+
+        var activeCompetingEntered = false
+        var activeCompetingJob: Deferred<Unit>? = null
+        executor.withActiveCacheBoundaryOrConfirmedInactive(
+            onActive = { boundary ->
+                activeCompetingJob = competingScope.async { gate.withExclusive { activeCompetingEntered = true } }
+                runCurrent()
+                assertFalse(activeCompetingEntered)
+                events += "active:${boundary.accountId}"
+            },
+            onConfirmedInactive = { events += "inactive" },
+        )
+        assertNotNull(activeCompetingJob).await()
+        assertTrue(activeCompetingEntered)
+        assertEquals(listOf("active:${activeBinding.accountId}"), events)
+
+        failReads = true
+        executor.withActiveCacheBoundaryOrConfirmedInactive({ events += "active-err" }, { events += "inactive-err" })
+        executor.withForegroundBoundaryOrConfirmedInactive({ events += "fg-active-err" }, { events += "fg-inactive-err" })
+        assertEquals(listOf("active:${activeBinding.accountId}"), events)
+
+        failReads = false
+        fakeRepo.publishState(AccountSessionState.Restoring)
+        executor.withForegroundBoundaryOrConfirmedInactive({ events += "fg-restoring-active" }, { events += "fg-restoring-inactive" })
+        assertEquals(listOf("active:${activeBinding.accountId}"), events)
+
+        baseStore.binding = null
+        fakeRepo.publishState(AccountSessionState.SignedOut)
+        var inactiveCompetingEntered = false
+        var inactiveCompetingJob: Deferred<Unit>? = null
+        executor.withActiveCacheBoundaryOrConfirmedInactive(
+            onActive = { events += "active-signedout" },
+            onConfirmedInactive = {
+                inactiveCompetingJob = competingScope.async { gate.withExclusive { inactiveCompetingEntered = true } }
+                runCurrent()
+                assertFalse(inactiveCompetingEntered)
+                events += "inactive-held"
+            },
+        )
+        assertNotNull(inactiveCompetingJob).await()
+        assertTrue(inactiveCompetingEntered)
+        assertEquals(listOf("active:${activeBinding.accountId}", "inactive-held"), events)
     }
 }
 

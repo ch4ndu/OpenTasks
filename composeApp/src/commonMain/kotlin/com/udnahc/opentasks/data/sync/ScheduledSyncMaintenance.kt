@@ -2,9 +2,57 @@ package com.udnahc.opentasks.data.sync
 
 import com.udnahc.opentasks.data.auth.AccountBoundary
 import com.udnahc.opentasks.data.auth.AccountBoundaryRejectedException
+import com.udnahc.opentasks.data.auth.ActiveBoundaryResult
 import com.udnahc.opentasks.data.auth.CacheMode
 import com.udnahc.opentasks.data.auth.isRemote
 import kotlin.coroutines.cancellation.CancellationException
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+
+enum class BackgroundRefreshOutcome {
+    EXECUTED,
+    CONFIRMED_INACTIVE,
+    FAILED,
+}
+
+suspend fun executeBackgroundRefreshWithReschedule(
+    withActiveBoundaryAndReschedule: suspend (onActiveBoundary: () -> Unit) -> AccountBoundary?,
+    onActiveBoundary: () -> Unit,
+    runMaintenance: suspend (AccountBoundary) -> Unit,
+): Boolean {
+    val capturedBoundary = withActiveBoundaryAndReschedule(onActiveBoundary) ?: return false
+    currentCoroutineContext().ensureActive()
+    runMaintenance(capturedBoundary)
+    return true
+}
+
+/**
+ * Distinguishes confirmed inactivity from indeterminate boundary failures with one bounded retry,
+ * and propagates successor-scheduling failures so background refresh never ends its chain silently.
+ */
+suspend fun executeBackgroundRefreshWithRescheduleResult(
+    withActiveBoundaryAndReschedule: suspend (
+        onActiveBoundary: () -> Boolean,
+    ) -> ActiveBoundaryResult<Pair<AccountBoundary, Boolean>>,
+    onActiveBoundary: () -> Boolean,
+    runMaintenance: suspend (AccountBoundary) -> Unit,
+): BackgroundRefreshOutcome {
+    var result = withActiveBoundaryAndReschedule(onActiveBoundary)
+    if (result is ActiveBoundaryResult.Indeterminate) {
+        currentCoroutineContext().ensureActive()
+        result = withActiveBoundaryAndReschedule(onActiveBoundary)
+    }
+    return when (result) {
+        is ActiveBoundaryResult.ConfirmedInactive -> BackgroundRefreshOutcome.CONFIRMED_INACTIVE
+        is ActiveBoundaryResult.Indeterminate -> BackgroundRefreshOutcome.FAILED
+        is ActiveBoundaryResult.Active -> {
+            val (capturedBoundary, scheduledNext) = result.value
+            currentCoroutineContext().ensureActive()
+            runMaintenance(capturedBoundary)
+            if (scheduledNext) BackgroundRefreshOutcome.EXECUTED else BackgroundRefreshOutcome.FAILED
+        }
+    }
+}
 
 suspend fun runScheduledSyncMaintenance(
     capturedBoundary: AccountBoundary,

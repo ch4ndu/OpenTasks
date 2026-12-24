@@ -8,8 +8,10 @@ import com.udnahc.opentasks.data.extensions.MILLIS_PER_HOUR
 import com.udnahc.opentasks.data.extensions.computeLocalMillis
 import com.udnahc.opentasks.data.extensions.localToUtc
 import com.udnahc.opentasks.data.model.RecurrenceType
+import com.udnahc.opentasks.data.model.SubtaskDecodeResult
 import com.udnahc.opentasks.data.model.TaskCompletion
 import com.udnahc.opentasks.data.model.TaskStatus
+import com.udnahc.opentasks.data.model.decodeSubtaskItems
 import com.udnahc.opentasks.data.notification.NotificationScheduler
 import com.udnahc.opentasks.data.repository.TaskRepository
 import com.udnahc.opentasks.data.sync.TaskSyncJournal
@@ -25,6 +27,7 @@ import com.udnahc.opentasks.domain.action.task.AddTaskAction
 import com.udnahc.opentasks.domain.action.task.DeleteTaskAction
 import com.udnahc.opentasks.domain.action.task.ScheduleTaskRemindersAction
 import com.udnahc.opentasks.domain.action.task.SetTaskShortlistedAction
+import com.udnahc.opentasks.domain.action.task.TaskWriteNormalizer
 import com.udnahc.opentasks.domain.action.task.UpdateTaskAction
 import com.udnahc.opentasks.domain.usecase.attachment.ObserveTaskImagesUseCase
 import com.udnahc.opentasks.domain.usecase.category.ObserveAllCategoriesUseCase
@@ -33,6 +36,7 @@ import com.udnahc.opentasks.testutil.FakeAttachmentFileStorage
 import com.udnahc.opentasks.testutil.FakeAttachmentRepository
 import com.udnahc.opentasks.testutil.FakeCategoryRepository
 import com.udnahc.opentasks.testutil.testTask
+import com.udnahc.opentasks.ui.screens.resolveTaskEditorTextForSave
 import com.udnahc.opentasks.ui.screens.tapTaskFormDone
 import com.udnahc.opentasks.ui.screens.toTaskFormData
 import kotlinx.coroutines.flow.first
@@ -159,5 +163,50 @@ class TaskFormViewModelTest : MainDispatcherRule() {
         assertEquals("Original", submitted.content)
         assertEquals("30", submitted.dateReminders)
         assertTrue(submitted.remindersEdited)
+    }
+
+    @Test
+    fun titleOnlyEditPreservesMalformedStructurallyInvalidAndNoncanonicalSubtasks() {
+        val malformedPayloads = listOf(
+            "{not-valid-subtask-json",
+            """[{"id":"x","text":"Buy","isChecked":true,"future":7}]""",
+            """[{"id":"x","text":"Buy"}]""",
+            """[{"id":"dup","text":"A","isChecked":false},{"id":"dup","text":"B","isChecked":true}]""",
+        )
+        for (raw in malformedPayloads) {
+            val stored = testTask(id = "malformed-subtasks-task", title = "Old Title", content = "<p>Original notes</p>").copy(subtasks = raw)
+            val seeded = stored.toTaskFormData()
+            assertEquals(SubtaskDecodeResult.Malformed(raw), seeded.subtasks.decodeSubtaskItems())
+
+            val resolved = resolveTaskEditorTextForSave(
+                preserveMalformedSubtasks = true, isSubtaskMode = false, subtasks = emptyList(),
+                openingSubtasks = emptyList(), openedInSubtaskMode = false, seededSubtasks = seeded.subtasks,
+                initialContent = seeded.content, initialHtml = "<p>Original notes</p>", currentHtml = "<p>Original notes</p>",
+            )
+            val overlaid = TaskWriteNormalizer().overlayForm(
+                stored,
+                seeded.copy(title = "Renamed Title", content = resolved.content, subtasks = resolved.subtasks, openingTask = stored),
+            )
+            assertEquals("Renamed Title", overlaid.title)
+            assertEquals(raw, overlaid.subtasks)
+            assertEquals("<p>Original notes</p>", overlaid.content)
+        }
+
+        val reorderedValid = """[ { "text" : "Buy" , "isChecked" : true , "id" : "x" } ]"""
+        val storedValid = testTask(id = "reordered-valid-subtasks", title = "Old Title", content = "<p>Original notes</p>").copy(subtasks = reorderedValid)
+        val seededValid = storedValid.toTaskFormData()
+        val decodedValid = assertIs<SubtaskDecodeResult.Valid>(seededValid.subtasks.decodeSubtaskItems())
+        val resolvedValid = resolveTaskEditorTextForSave(
+            preserveMalformedSubtasks = false, isSubtaskMode = true, subtasks = decodedValid.items,
+            openingSubtasks = decodedValid.items, openedInSubtaskMode = true, seededSubtasks = seededValid.subtasks,
+            initialContent = seededValid.content, initialHtml = "<p>Original notes</p>", currentHtml = "<p>Original notes</p>",
+        )
+        val overlaidValid = TaskWriteNormalizer().overlayForm(
+            storedValid,
+            seededValid.copy(title = "Renamed Title", content = resolvedValid.content, subtasks = resolvedValid.subtasks, openingTask = storedValid),
+        )
+        assertEquals("Renamed Title", overlaidValid.title)
+        assertEquals(reorderedValid, overlaidValid.subtasks)
+        assertEquals("<p>Original notes</p>", overlaidValid.content)
     }
 }

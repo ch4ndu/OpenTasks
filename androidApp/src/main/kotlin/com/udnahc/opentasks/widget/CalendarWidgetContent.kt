@@ -4,6 +4,7 @@ import android.annotation.SuppressLint
 import android.appwidget.AppWidgetManager
 import android.content.ComponentName
 import android.content.Intent
+import androidx.core.net.toUri
 import android.os.Build
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.unit.dp
@@ -62,7 +63,7 @@ private fun calendarDayIntent(
         putExtra(EXTRA_WIDGET_CALENDAR_DAY, day)
         if (accountId != null) putExtra(EXTRA_ACCOUNT_ID, accountId)
         putExtra(EXTRA_BOUNDARY_EPOCH, boundaryEpoch)
-        flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
+        flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP
     }
 
 private fun navigationIntent(
@@ -73,6 +74,7 @@ private fun navigationIntent(
 ): Intent =
     Intent().apply {
         component = ComponentName(PKG, "$PKG.widget.CalendarWidgetNavigationActivity")
+        data = "opentasks://calendar-widget-nav/$appWidgetId/$delta/${accountId.orEmpty()}/$boundaryEpoch".toUri()
         putExtra("appWidgetId", appWidgetId)
         putExtra("delta", delta)
         putExtra(EXTRA_ACCOUNT_ID, accountId)
@@ -80,10 +82,17 @@ private fun navigationIntent(
         flags = Intent.FLAG_ACTIVITY_NEW_TASK
     }
 
-private fun calendarSettingsIntent(appWidgetId: Int): Intent =
+private fun calendarSettingsIntent(
+    appWidgetId: Int,
+    accountId: String?,
+    boundaryEpoch: Long,
+): Intent =
     Intent().apply {
         component = ComponentName(PKG, "$PKG.widget.CalendarWidgetSettingsActivity")
+        data = "opentasks://calendar-widget-settings/$appWidgetId/${accountId.orEmpty()}/$boundaryEpoch".toUri()
         putExtra(AppWidgetManager.EXTRA_APPWIDGET_ID, appWidgetId)
+        if (accountId != null) putExtra(EXTRA_ACCOUNT_ID, accountId)
+        putExtra(EXTRA_BOUNDARY_EPOCH, boundaryEpoch)
         flags = Intent.FLAG_ACTIVITY_NEW_TASK
     }
 
@@ -191,7 +200,7 @@ fun CalendarWidgetContent(
                 style = TextStyle(color = textColor, fontSize = 20.sp, fontWeight = FontWeight.Bold),
                 modifier = GlanceModifier
                     .width(40.dp)
-                    .clickable(actionStartActivity(calendarSettingsIntent(appWidgetId))),
+                    .clickable(actionStartActivity(calendarSettingsIntent(appWidgetId, accountId, boundaryEpoch))),
             )
         }
 

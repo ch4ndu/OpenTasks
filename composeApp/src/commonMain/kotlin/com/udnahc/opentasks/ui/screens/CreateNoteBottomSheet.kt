@@ -213,26 +213,16 @@ internal fun CreateNoteBottomSheetContent(
     var showDeleteConfirm by remember { mutableStateOf(false) }
 
     if (showDeleteConfirm && onDelete != null && !isMissing) {
-        AlertDialog(
-            onDismissRequest = { if (!isBusy) showDeleteConfirm = false },
-            title = { Text(stringResource(Res.string.delete_note_title)) },
-            text = { Text(stringResource(Res.string.delete_note_message)) },
-            confirmButton = {
-                TextButton(onClick = {
-                    showDeleteConfirm = false
-                    onDelete()
-                }, enabled = !isBusy) {
-                    Text(stringResource(Res.string.delete), color = MaterialTheme.colorScheme.error)
-                }
+        ConfirmDestructiveDialog(
+            title = stringResource(Res.string.delete_note_title),
+            message = stringResource(Res.string.delete_note_message),
+            confirmLabel = stringResource(Res.string.delete),
+            enabled = !isBusy,
+            onConfirm = {
+                showDeleteConfirm = false
+                onDelete()
             },
-            dismissButton = {
-                TextButton(
-                    onClick = { showDeleteConfirm = false },
-                    enabled = !isBusy,
-                ) {
-                    Text(stringResource(Res.string.cancel))
-                }
-            },
+            onDismiss = { showDeleteConfirm = false },
         )
     }
 
@@ -299,7 +289,7 @@ internal fun CreateNoteBottomSheetContent(
                 color = MaterialTheme.colorScheme.onBackground,
                 fontWeight = FontWeight.Bold,
             ),
-            cursorBrush = SolidColor(PrimaryBlue),
+            cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
             decorationBox = { innerTextField ->
                 Box(
                     modifier = Modifier.padding(
@@ -329,7 +319,7 @@ internal fun CreateNoteBottomSheetContent(
             textStyle = MaterialTheme.typography.titleMedium.copy(
                 color = MaterialTheme.colorScheme.onBackground,
             ),
-            cursorBrush = SolidColor(PrimaryBlue),
+            cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
             modifier = Modifier
                 .fillMaxWidth()
                 .weight(1f)
@@ -391,7 +381,7 @@ internal fun CreateNoteTopBar(
             Text(
                 text = stringResource(Res.string.save),
                 style = MaterialTheme.typography.labelLarge,
-                color = PrimaryBlue,
+                color = MaterialTheme.colorScheme.primary,
                 fontWeight = FontWeight.SemiBold,
             )
         }

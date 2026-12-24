@@ -119,7 +119,7 @@ internal fun QuickAddTaskContent(
 
     Scaffold(
         containerColor = MaterialTheme.colorScheme.background,
-        snackbarHost = { SnackbarHost(snackbarHostState, modifier = if (isReimagined) Modifier.imePadding() else Modifier) },
+        snackbarHost = { SnackbarHost(snackbarHostState, modifier = Modifier.imePadding()) },
         topBar = {
             if (isReimagined) ReimaginedScreenHeader(stringResource(Res.string.quick_add), onBack) {
                 androidx.compose.material3.FilledTonalButton(onClick = onAdd, enabled = state.canSave, modifier = Modifier.heightIn(min = OpenTasksTheme.dimens.minimumInteractiveTargetSize)) {
@@ -149,7 +149,7 @@ internal fun QuickAddTaskContent(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(paddingValues)
-                .then(if (isReimagined) Modifier.imePadding() else Modifier)
+                .imePadding()
                 .padding(horizontal = OpenTasksTheme.dimens.paddingXLarge),
             contentAlignment = Alignment.TopCenter,
         ) {
@@ -158,7 +158,7 @@ internal fun QuickAddTaskContent(
                 modifier = Modifier
                     .fillMaxWidth()
                     .widthIn(max = OpenTasksTheme.dimens.authPanelMaxWidth)
-                    .then(if (isReimagined) Modifier.verticalScroll(rememberScrollState()) else Modifier)
+                    .verticalScroll(rememberScrollState())
                     .padding(top = OpenTasksTheme.dimens.paddingXXLarge),
             ) {
                 OutlinedTextField(
@@ -207,7 +207,7 @@ internal fun QuickAddTaskContent(
                     ReimaginedSectionLabel(stringResource(Res.string.calendar_view_list))
                     Text(creationListName, style = MaterialTheme.typography.bodyLarge)
                     ReimaginedSectionLabel(stringResource(Res.string.priority))
-                    Text(stringResource(when (creationPriority) { TaskPriority.HIGH -> Res.string.high_priority; TaskPriority.MEDIUM -> Res.string.medium_priority; TaskPriority.LOW -> Res.string.low_priority; TaskPriority.NONE -> Res.string.no_priority }), style = MaterialTheme.typography.bodyLarge)
+                    Text(priorityLabel(creationPriority), style = MaterialTheme.typography.bodyLarge)
                 }
                 if (isReimagined && onOpenFullEditor != null) {
                     androidx.compose.material3.OutlinedButton(onClick = onOpenFullEditor, enabled = state.canEdit) {

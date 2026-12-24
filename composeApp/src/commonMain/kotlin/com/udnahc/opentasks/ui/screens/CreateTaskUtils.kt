@@ -8,9 +8,10 @@ import com.udnahc.opentasks.data.extensions.extractMonth
 import com.udnahc.opentasks.data.extensions.extractYear
 import com.udnahc.opentasks.data.extensions.localMillisToLocalDate
 import com.udnahc.opentasks.data.extensions.localMillisToLocalDateTime
-import com.udnahc.opentasks.data.extensions.localToUtc
+import com.udnahc.opentasks.data.extensions.taskEndpointUtc
 import com.udnahc.opentasks.data.extensions.utcToLocal
 import com.udnahc.opentasks.data.model.StoredTaskRange
+import com.udnahc.opentasks.data.model.Task
 import com.udnahc.opentasks.data.model.TaskFormData
 import com.udnahc.opentasks.data.model.TaskStatus
 import kotlinx.datetime.DateTimeUnit
@@ -98,19 +99,17 @@ internal data class TaskEditorDateState(
     val endYear: Int get() = endDeadline?.let(::extractYear) ?: 0
     val endHour: Int get() = endDeadline?.let(::extractHour) ?: pendingEndHour
     val endMinute: Int get() = endDeadline?.let(::extractMinute) ?: pendingEndMinute
-    fun isValidRange(storedRange: StoredTaskRange? = null): Boolean {
+    fun isValidRange(
+        storedRange: StoredTaskRange? = null,
+        opening: Task? = null,
+        zone: TimeZone = TimeZone.currentSystemDefault(),
+    ): Boolean {
         val start = deadline ?: return endDeadline == null
         val end = endDeadline ?: return true
-        if (storedRange == null) return end >= start
-
-        val originalStart = start == utcToLocal(storedRange.startUtc)
-        val originalEndUtc = storedRange.endUtc?.takeIf { end == utcToLocal(it) }
-        if (originalStart && originalEndUtc != null) return originalEndUtc >= storedRange.startUtc
-        if (end < start) return false
-
-        // The writer retains each unchanged endpoint's exact instant, even in a repeated hour.
-        val startUtc = if (originalStart) storedRange.startUtc else localToUtc(start)
-        return (originalEndUtc ?: localToUtc(end)) >= startUtc
+        val originalStart = opening?.deadline ?: storedRange?.startUtc?.let(::utcToLocal)
+        val originalEnd = opening?.endDeadline ?: storedRange?.endUtc?.let(::utcToLocal)
+        return taskEndpointUtc(end, originalEnd, storedRange?.endUtc, zone) >=
+            taskEndpointUtc(start, originalStart, storedRange?.startUtc, zone)
     }
 
     val civilDaySpan: Int
@@ -236,13 +235,18 @@ internal fun buildTaskFormDataForSave(
     dateState: TaskEditorDateState,
     status: TaskStatus,
     storedRange: StoredTaskRange? = null,
+    opening: Task? = draft.openingTask,
+    zone: TimeZone = TimeZone.currentSystemDefault(),
 ): TaskFormBuildResult {
-    if (!dateState.isValidRange(storedRange)) return TaskFormBuildResult.InvalidDateRange
+    if (!dateState.isValidRange(storedRange ?: draft.openingRange, opening, zone)) {
+        return TaskFormBuildResult.InvalidDateRange
+    }
     return TaskFormBuildResult.Ready(
         draft.copy(
             deadline = dateState.deadline,
             endDeadline = dateState.endDeadline,
             status = status,
+            openingRange = storedRange ?: draft.openingRange,
         ),
     )
 }

@@ -122,107 +122,57 @@ fun KanbanBoardContent(
             pointerRootPosition = Offset.Zero
         }
 
-        if (isWideLayout) {
-            // Tablet/desktop: equal-width columns, no horizontal scroll
-            Row(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .padding(
-                        start = dimens.paddingMedium,
-                        end = dimens.paddingMedium,
-                        bottom = navBarHeight + dimens.fabAreaBottom,
-                    ),
-                horizontalArrangement = Arrangement.spacedBy(dimens.spacerLarge),
-            ) {
-                TaskStatus.entries.forEach { status ->
-                    KanbanColumn(
-                        status = status,
-                        tasks = tasksByStatus[status].orEmpty(),
-                        taskDueTextById = taskDueTextById,
-                        color = kanbanStatusColor(status),
-                        isDropTarget = highlightedColumn == status,
-                        draggedTaskId = draggedTask?.id,
-                        onTaskClick = onTaskClick,
-                        onDragStart = { task, offset, width, localOffset ->
-                            draggedTask = task
-                            cardStartPosition = offset
-                            draggedCardWidth = width
-                            initialTouchLocalOffset = localOffset
-                            dragOffsetState.value = Offset.Zero
-                            isDragging = true
-                            updatePointerTarget()
-                        },
-                        onDrag = { delta ->
-                            dragOffsetState.value += delta
-                            updatePointerTarget()
-                        },
-                        onDragEnd = {
-                            val target = highlightedColumn
-                            val task = draggedTask
-                            if (task != null && target != null && target != task.status) {
-                                onStatusChange(task, target)
-                            }
-                            resetDragState()
-                        },
-                        onDragCancel = { resetDragState() },
-                        onColumnPositioned = { rect -> columnBounds[status] = rect },
-                        onToggleStar = onToggleStar,
-                        modifier = Modifier.weight(1f).fillMaxHeight(),
-                    )
-                }
+        val columnWidth = if (isWideLayout) null else maxOf(dimens.kanbanColumnMinWidth, maxWidth * 0.6f)
+        Row(
+            modifier = Modifier
+                .fillMaxSize()
+                .then(if (isWideLayout) Modifier else Modifier.horizontalScroll(phoneScrollState))
+                .padding(
+                    start = dimens.paddingMedium,
+                    end = dimens.paddingMedium,
+                    bottom = navBarHeight + dimens.fabAreaBottom,
+                ),
+            horizontalArrangement = Arrangement.spacedBy(dimens.spacerLarge),
+        ) {
+            TaskStatus.entries.forEach { status ->
+                KanbanColumn(
+                    status = status,
+                    tasks = tasksByStatus[status].orEmpty(),
+                    taskDueTextById = taskDueTextById,
+                    color = kanbanStatusColor(status),
+                    isDropTarget = highlightedColumn == status,
+                    draggedTaskId = draggedTask?.id,
+                    onTaskClick = onTaskClick,
+                    onDragStart = { task, offset, width, localOffset ->
+                        draggedTask = task
+                        cardStartPosition = offset
+                        draggedCardWidth = width
+                        initialTouchLocalOffset = localOffset
+                        dragOffsetState.value = Offset.Zero
+                        isDragging = true
+                        updatePointerTarget()
+                    },
+                    onDrag = { delta ->
+                        dragOffsetState.value += delta
+                        updatePointerTarget()
+                    },
+                    onDragEnd = {
+                        val target = highlightedColumn
+                        val task = draggedTask
+                        if (task != null && target != null && target != task.status) {
+                            onStatusChange(task, target)
+                        }
+                        resetDragState()
+                    },
+                    onDragCancel = { resetDragState() },
+                    onColumnPositioned = { rect -> columnBounds[status] = rect },
+                    onToggleStar = onToggleStar,
+                    modifier = (if (columnWidth == null) Modifier.weight(1f) else Modifier.width(columnWidth))
+                        .fillMaxHeight(),
+                )
             }
-        } else {
-            // Phone: horizontally scrollable, each column ~60% of width
-            val columnWidth = maxOf(dimens.kanbanColumnMinWidth, maxWidth * 0.6f)
-            Row(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .horizontalScroll(phoneScrollState)
-                    .padding(
-                        start = dimens.paddingMedium,
-                        end = dimens.paddingMedium,
-                        bottom = navBarHeight + dimens.fabAreaBottom,
-                    ),
-                horizontalArrangement = Arrangement.spacedBy(dimens.spacerLarge),
-            ) {
-                TaskStatus.entries.forEach { status ->
-                    KanbanColumn(
-                        status = status,
-                        tasks = tasksByStatus[status].orEmpty(),
-                        taskDueTextById = taskDueTextById,
-                        color = kanbanStatusColor(status),
-                        isDropTarget = highlightedColumn == status,
-                        draggedTaskId = draggedTask?.id,
-                        onTaskClick = onTaskClick,
-                        onDragStart = { task, offset, width, localOffset ->
-                            draggedTask = task
-                            cardStartPosition = offset
-                            draggedCardWidth = width
-                            dragOffsetState.value = Offset.Zero
-                            initialTouchLocalOffset = localOffset
-                            isDragging = true
-                            updatePointerTarget()
-                        },
-                        onDrag = { delta ->
-                            dragOffsetState.value += delta
-                            updatePointerTarget()
-                        },
-                        onDragEnd = {
-                            val target = highlightedColumn
-                            val task = draggedTask
-                            if (task != null && target != null && target != task.status) {
-                                onStatusChange(task, target)
-                            }
-                            resetDragState()
-                        },
-                        onDragCancel = { resetDragState() },
-                        onColumnPositioned = { rect -> columnBounds[status] = rect },
-                        onToggleStar = onToggleStar,
-                        modifier = Modifier.width(columnWidth).fillMaxHeight(),
-                    )
-                }
-            }
-
+        }
+        if (!isWideLayout) {
             // Auto-scroll when finger is near viewport edges during drag
             val viewportWidthPx = with(density) { maxWidth.toPx() }
             val edgeZonePx = viewportWidthPx * 0.20f

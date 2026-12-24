@@ -21,6 +21,12 @@ function field(row) {
     return row.getString("mimeType").slice("image/".length)
 }
 
+function isValidAttachmentFileName(name) {
+    if (typeof name !== "string" || name === "." || name === "..") return false
+    if (/[/\\\x00-\x1f\x7f-\x9f]/.test(name)) return false
+    return /[^\u0009-\u000d\u001c-\u001f \u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000\ufeff]/.test(name)
+}
+
 function validate(c, v, old) {
     c.check(v.ownerType === "task" && v.kind === "image" && v.sortOrder >= 0)
     c.check(!old || old.ownerId === v.ownerId, "parent", 409)
@@ -31,7 +37,7 @@ function validate(c, v, old) {
         c.check(v.isDeleted && v.generation === null)
         if (!v.fileName && !v.mimeType && !v.fileSizeBytes && !v.width && !v.height) return
     }
-    c.check(v.fileName.trim() && !/[/\\]/.test(v.fileName) && v.fileName !== "." && v.fileName !== "..")
+    c.check(isValidAttachmentFileName(v.fileName))
     c.check(types.includes(v.mimeType) && v.fileSizeBytes > 0 && v.fileSizeBytes <= maxBytes &&
         v.width > 0 && v.height > 0 && v.width <= 16384 && v.height <= 16384 && v.width * v.height <= 64000000)
     if (!v.version) return

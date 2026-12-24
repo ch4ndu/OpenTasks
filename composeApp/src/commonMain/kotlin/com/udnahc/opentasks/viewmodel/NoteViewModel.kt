@@ -69,8 +69,8 @@ internal data class LinkedNoteTasks(val noteId: String?, val tasks: List<Task>) 
     val preview = tasks.take(2)
 }
 
-// A hidden panel must not replay actionable rows before a fresh observation starts.
-private val whileVisible = SharingStarted.WhileSubscribed(replayExpirationMillis = 0)
+// Panel-specific projections stop immediately when their panel/dialog closes; shared upstream reads keep 5s timeout.
+private val whileVisible = SharingStarted.WhileSubscribed(0, replayExpirationMillis = 0)
 
 private data class LibraryRequest(
     val source: NoteRead<NoteLibrarySource>,
@@ -373,7 +373,6 @@ class NoteViewModel(
         var retained: Note? = null
         readGeneration.flatMapLatest {
             flow { emitAll(observeNoteById(id)) }
-                .flowOn(Dispatchers.Default)
                 .map<Note?, NoteSelectionState> { note ->
                     retained = note
                     if (note == null) NoteSelectionState.Missing(id) else NoteSelectionState.Ready(note)
@@ -386,6 +385,7 @@ class NoteViewModel(
                     emit(retained?.let { NoteSelectionState.Ready(it, readFailed = true) }
                         ?: NoteSelectionState.ReadError(id))
                 }
+                .flowOn(Dispatchers.Default)
         }
     }.buffer(0).stateIn(
         viewModelScope,
@@ -410,7 +410,6 @@ class NoteViewModel(
                 completionHandler.dismissSeriesChoice()
             }
         }
-        .onCompletion { completionHandler.dismissSeriesChoice() }
         .stateIn(viewModelScope, whileVisible, NoteRead())
 
     val linkedTasks = linkedTaskRead.map { it.value?.tasks.orEmpty() }.stateIn(viewModelScope, whileVisible, emptyList())

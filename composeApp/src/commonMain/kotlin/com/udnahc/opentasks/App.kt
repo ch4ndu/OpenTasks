@@ -2,6 +2,7 @@ package com.udnahc.opentasks
 
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.snapshotFlow
+import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.first
 import com.udnahc.opentasks.data.auth.syncOwner
 import com.udnahc.opentasks.viewmodel.ConflictReviewIntent
@@ -49,6 +50,7 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -186,6 +188,8 @@ import com.udnahc.opentasks.viewmodel.ImportCsvIntent
 import com.udnahc.opentasks.viewmodel.ImportCsvViewModel
 import com.udnahc.opentasks.viewmodel.ImportIcsIntent
 import com.udnahc.opentasks.viewmodel.ImportIcsViewModel
+import com.udnahc.opentasks.viewmodel.MatrixIntent
+import com.udnahc.opentasks.viewmodel.MatrixSurface
 import com.udnahc.opentasks.viewmodel.MatrixViewModel
 import com.udnahc.opentasks.viewmodel.NoteMutationOperation
 import com.udnahc.opentasks.viewmodel.NoteMutationState
@@ -284,6 +288,33 @@ private val retainedWorkspaceSourceSaver = Saver<Screen?, String>(
     restore = { encoded -> encoded.takeIf { it.isNotEmpty() }?.let { Json.decodeFromString(Screen.serializer(), it) } },
 )
 
+private val notificationDeepLinkEventSaver = Saver<NotificationDeepLinkEvent?, List<Any?>>(
+    save = { event ->
+        if (event == null) emptyList()
+        else listOf(
+            event.eventId,
+            event.occurrenceDeadlineUtcMillis,
+            event.notificationAtUtcMillis,
+            event.semanticKey,
+            event.accountId,
+            event.boundaryEpoch,
+            event.deliverySequence,
+        )
+    },
+    restore = { list ->
+        if (list.size != 7) null
+        else NotificationDeepLinkEvent(
+            eventId = list[0] as? String ?: return@Saver null,
+            occurrenceDeadlineUtcMillis = list[1] as? Long,
+            notificationAtUtcMillis = list[2] as? Long,
+            semanticKey = list[3] as? String,
+            accountId = list[4] as? String,
+            boundaryEpoch = list[5] as? Long ?: return@Saver null,
+            deliverySequence = list[6] as? Long ?: return@Saver null,
+        )
+    },
+)
+
 
 @Composable
 fun App(
@@ -293,6 +324,7 @@ fun App(
     onAccountBoundaryChanged: suspend (com.udnahc.opentasks.data.auth.CacheBinding?) -> Unit = {},
     onTaskNotificationWidgetsRefresh: suspend (AccountBoundary) -> Unit = {},
     onSystemBarIconAppearanceChanged: (useDarkIcons: Boolean) -> Unit = {},
+    onWidgetNavigationEventConsumed: (WidgetNavigationEvent) -> Unit = {},
 ) {
     val appearanceViewModel: AppearanceViewModel = koinViewModel()
     val authViewModel: AuthViewModel = koinViewModel()
@@ -300,13 +332,26 @@ fun App(
     val authState = authViewModel.uiState.collectAsState()
     val sessionState by authViewModel.sessionState.collectAsState()
     LaunchedEffect(authViewModel) { authViewModel.onIntent(AuthIntent.RestoreSession) }
+    AccountEpochRetirementEffect(sessionState)
     val imageHandoff = koinInject<PendingTaskImageHandoff>()
     LaunchedEffect(sessionState) {
         val active = sessionState.activeBindingOrNull()
         if (active != null || sessionState == AccountSessionState.SignedOut) {
             imageHandoff.retireUnlessOwner(active?.asAccountBoundary())
         }
+        if (sessionState !is AccountSessionState.Restoring) {
+            retireSharedTaskIntakeUnlessBoundary(
+                accountId = active?.accountId,
+                boundaryEpoch = active?.boundaryEpoch ?: 0L,
+            )
+        }
         onAccountBoundaryChanged(active)
+    }
+    LaunchedEffect(sessionState, deepLinkNotificationEvent, widgetNavigationEvent) {
+        if (sessionState == AccountSessionState.SignedOut || sessionState is AccountSessionState.LegacyBlocked) {
+            deepLinkNotificationEvent?.let(onNotificationDeepLinkEventConsumed)
+            widgetNavigationEvent?.let(onWidgetNavigationEventConsumed)
+        }
     }
     val loadedUiExperience = appearance.uiExperience ?: return
     OpenTasksTheme(
@@ -383,6 +428,7 @@ fun App(
                         authState = authState,
                         deepLinkNotificationEvent = deepLinkNotificationEvent,
                         widgetNavigationEvent = widgetNavigationEvent,
+                        onWidgetNavigationEventConsumed = onWidgetNavigationEventConsumed,
                         onNotificationDeepLinkEventConsumed = onNotificationDeepLinkEventConsumed,
                         onTaskNotificationWidgetsRefresh = onTaskNotificationWidgetsRefresh,
                     )
@@ -399,6 +445,7 @@ private fun ActiveAppContent(
     authState: State<AuthUiState>,
     deepLinkNotificationEvent: NotificationDeepLinkEvent?,
     widgetNavigationEvent: WidgetNavigationEvent?,
+    onWidgetNavigationEventConsumed: (WidgetNavigationEvent) -> Unit,
     onNotificationDeepLinkEventConsumed: (NotificationDeepLinkEvent) -> Unit,
     onTaskNotificationWidgetsRefresh: suspend (AccountBoundary) -> Unit,
 ) {
@@ -406,7 +453,12 @@ private fun ActiveAppContent(
     val isRemoteSyncEnabled = sessionState is AccountSessionState.Authenticated
     val backStack = rememberNavBackStack(screenNavSavedStateConfiguration, Screen.Matrix)
     val navController = remember(backStack) { AppNavController(backStack) }
-    var taskNotificationEvent by remember { mutableStateOf<NotificationDeepLinkEvent?>(null) }
+    var taskNotificationEvent by rememberSaveable(
+        binding.boundaryEpoch,
+        stateSaver = notificationDeepLinkEventSaver,
+    ) {
+        mutableStateOf<NotificationDeepLinkEvent?>(null)
+    }
     val initializeSyncAction = koinInject<InitializeSyncAction>()
     val rebuildReminderQueueAction = koinInject<RebuildReminderQueueAction>()
     val retryAttachmentTombstoneFileCleanupAction =
@@ -513,6 +565,7 @@ private fun ActiveAppContent(
             )
         } else null
         val imageGuard = remember(binding.boundaryEpoch) { TaskImageNavigationGuard() }
+        val latestBinding by rememberUpdatedState(binding)
         suspend fun awaitExternalNavigation() {
             do {
                 review?.state?.first { !it.modalBusy }
@@ -520,10 +573,11 @@ private fun ActiveAppContent(
             } while (review?.state?.value?.modalBusy == true)
         }
         suspend fun handleNotificationEvent(event: NotificationDeepLinkEvent) {
-            if (!event.matches(binding)) return
+            if (!event.matches(latestBinding)) return
             awaitExternalNavigation()
+            if (!event.matches(latestBinding)) return
             if (event.eventId.startsWith(COUNTDOWN_ID_PREFIX)) {
-                event.countdownIdIfMatches(binding)?.let { countdownId ->
+                event.countdownIdIfMatches(latestBinding)?.let { countdownId ->
                     navController.navigate(Screen.CountdownDetail(countdownId))
                 }
                 return
@@ -543,11 +597,14 @@ private fun ActiveAppContent(
                 }
             }
         }
-        var calendarNavigationEvent by remember { mutableStateOf<WidgetNavigationEvent?>(null) }
-        LaunchedEffect(widgetNavigationEvent?.id) {
+        var calendarNavigationEvent by remember(widgetNavigationEvent) { mutableStateOf<WidgetNavigationEvent?>(null) }
+        LaunchedEffect(widgetNavigationEvent) {
             val event = widgetNavigationEvent ?: return@LaunchedEffect
-            if (!event.matches(binding)) return@LaunchedEffect
-            awaitExternalNavigation()
+            if (event.matches(latestBinding)) awaitExternalNavigation()
+            if (!event.matches(latestBinding)) {
+                onWidgetNavigationEventConsumed(event)
+                return@LaunchedEffect
+            }
             when (event.action) {
                 WidgetNavigationAction.CREATE_TASK -> navController.navigate(Screen.CreateTask())
                 WidgetNavigationAction.VIEW_LIST -> navController.navigateToTab(Screen.TaskList)
@@ -557,11 +614,15 @@ private fun ActiveAppContent(
                     }
                 }
                 WidgetNavigationAction.VIEW_CALENDAR -> {
-                    val date = event.calendarDate?.takeIf { it.isValid } ?: return@LaunchedEffect
-                    calendarNavigationEvent = event.copy(calendarDate = date)
-                    navController.navigateToTab(Screen.Calendar)
+                    if (event.calendarDate?.isValid == true) {
+                        calendarNavigationEvent = event
+                        navController.navigateToTab(Screen.Calendar)
+                        // Calendar acknowledges the date after its pager and selection settle.
+                        return@LaunchedEffect
+                    }
                 }
             }
+            onWidgetNavigationEventConsumed(event)
         }
         MainScreen(
             imageGuard = imageGuard,
@@ -572,7 +633,10 @@ private fun ActiveAppContent(
             currentDate = currentDate,
             calendarNavigationEvent = calendarNavigationEvent,
             onCalendarNavigationConsumed = { eventId ->
-                calendarNavigationEvent = consumeCalendarNavigationEvent(calendarNavigationEvent, eventId)
+                calendarNavigationEvent?.let { pending ->
+                    calendarNavigationEvent = consumeCalendarNavigationEvent(pending, eventId)
+                    if (calendarNavigationEvent == null) onWidgetNavigationEventConsumed(pending)
+                }
             },
             taskNotificationEvent = taskNotificationEvent,
             onTaskNotificationDismiss = { expected ->
@@ -619,17 +683,24 @@ internal fun dismissTaskNotificationIfCurrent(
 
 /** Keep external events suspended through picker delivery and unsaved image review. */
 internal class TaskImageNavigationGuard {
-    private var owner: Any? = null
-    private var blocked by mutableStateOf<(() -> Boolean)?>(null)
+    private val guards = mutableStateMapOf<Any, () -> Boolean>()
+    var bulkBusy: StateFlow<Boolean>? = null
 
     fun register(entry: Any, guard: (() -> Boolean)?) {
-        if (guard == null && owner !== entry) return
-        owner = if (guard == null) null else entry
-        blocked = guard
+        if (guard == null) {
+            guards.remove(entry)
+        } else {
+            guards[entry] = guard
+        }
     }
 
     suspend fun awaitIdle() {
-        snapshotFlow { blocked?.invoke() != true }.first { it }
+        while (true) {
+            snapshotFlow { guards.values.none { it() } }.first { it }
+            // Admission changes the model before Compose can collect the busy flag.
+            val busy = bulkBusy?.takeIf { it.value } ?: return
+            busy.first { !it }
+        }
     }
 }
 
@@ -676,20 +747,19 @@ internal fun taskListCreationCategoryId(currentScreen: NavKey): String =
     ((currentScreen as? Screen.TaskListDestination)?.filter as? TaskListFilter.Category)?.id
         ?: AppConstants.DEFAULT_INBOX_ID
 
-/** Keeps a departing form from unregistering the handler that replaced it. */
+/** Maintains a stack of active form back handlers so nested forms restore their predecessor on exit. */
 internal class TaskFormBackHandlerRegistry {
-    private var handler: TaskFormBackHandler? = null
+    private val handlers = mutableListOf<TaskFormBackHandler>()
 
     fun register(owner: Any, onBack: (() -> Unit)?) {
-        if (onBack == null) {
-            if (handler?.owner == owner) handler = null
-        } else {
-            handler = TaskFormBackHandler(owner, onBack)
+        handlers.removeAll { it.owner == owner }
+        if (onBack != null) {
+            handlers.add(TaskFormBackHandler(owner, onBack))
         }
     }
 
     fun handle(fallback: () -> Unit) {
-        handler?.onBack?.invoke() ?: fallback()
+        handlers.lastOrNull()?.onBack?.invoke() ?: fallback()
     }
 }
 
@@ -763,16 +833,19 @@ private fun MainScreen(
     val syncOutcome = if (isRemoteSyncEnabled) syncAction.outcome.collectAsState().value else SyncOutcome.Idle
     val noteViewModel: NoteViewModel = koinViewModel()
     val matrixViewModel: MatrixViewModel = koinViewModel()
-    val taskNotificationViewModel: TaskNotificationViewModel = koinViewModel()
     val appViewModel: AppViewModel = koinViewModel()
     val noteMutationState by noteViewModel.mutationState.collectAsState()
-    val uploadPreview = authState.value.uploadPreviewFor(binding)
+    val uploadPreview by remember(authState, binding) {
+        derivedStateOf { authState.value.uploadPreviewFor(binding) }
+    }
+    val authOperationActive by remember(authState) {
+        derivedStateOf { authState.value.operation != null }
+    }
     val reviewState = review?.state?.collectAsState()
     val reviewing by remember(reviewState) { derivedStateOf { reviewState?.value?.modalBusy == true } }
     val isRefreshing by appViewModel.isRefreshing.collectAsState()
     val sharedIcs by appViewModel.sharedIcs.collectAsState()
     val sharedPayloadEvent by sharedTaskPayload.collectAsState()
-    val sharedIntakeStatus by sharedTaskIntakeStatus.collectAsState()
     val onPullToRefresh = remember(appViewModel, isRemoteSyncEnabled) {
         if (isRemoteSyncEnabled) ({ appViewModel.onIntent(AppIntent.TriggerSync) }) else ({})
     }
@@ -858,7 +931,7 @@ private fun MainScreen(
     var noteSheetRequestToken by rememberSaveable(binding.boundaryEpoch) { mutableStateOf(0L) }
     var editNoteMissing by rememberSaveable(binding.boundaryEpoch) { mutableStateOf(false) }
     val workspaceActive = reimagined && (showCreateNote || editNoteId != null)
-    var showImportCalendar by remember { mutableStateOf(false) }
+    var showImportCalendar by rememberSaveable(binding.boundaryEpoch) { mutableStateOf(false) }
     var showImportIcs by rememberSaveable(binding.boundaryEpoch) { mutableStateOf(false) }
     var showImportCsv by rememberSaveable(binding.boundaryEpoch) { mutableStateOf(false) }
     var pendingTaskCreation by remember { mutableStateOf<Screen.CreateTask?>(null) }
@@ -1060,6 +1133,18 @@ private fun MainScreen(
 
     // Derive selected tab and visibility from the back stack
     val currentScreen = backStack.last()
+    SideEffect {
+        val surface = when (currentScreen) {
+            Screen.Matrix -> if (reimagined) MatrixSurface.REIMAGINED_OVERVIEW else MatrixSurface.CLASSIC_OVERVIEW
+            is Screen.QuadrantDetail -> {
+                val priority = TaskPriority.entries.getOrElse(currentScreen.priorityOrdinal) { TaskPriority.NONE }
+                matrixViewModel.onIntent(MatrixIntent.SelectPriority(priority))
+                if (reimagined) MatrixSurface.REIMAGINED_DETAIL else MatrixSurface.CLASSIC_DETAIL
+            }
+            else -> null
+        }
+        matrixViewModel.onIntent(MatrixIntent.SetActiveSurface(surface))
+    }
     LaunchedEffect(currentScreen, quickAddEditorSeed) {
         val pending = quickAddEditorSeed
         if (pending != null && currentScreen != pending.first && currentScreen !is Screen.QuickAddTask) quickAddEditorSeed = null
@@ -1104,7 +1189,8 @@ private fun MainScreen(
         if (source != null && source !in backStack) clearRetainedWorkspaceSource()
     }
 
-    val isSharedIntakeUiBusy = isWorkflowScreen || currentScreen is Screen.CreateTask ||
+    val isSharedIntakeUiBusy = isWorkflowScreen || retainedWorkspaceSource != null ||
+        currentScreen is Screen.CreateTask ||
         currentScreen is Screen.QuickAddTask ||
         currentScreen is Screen.EditTask ||
         currentScreen is Screen.CreateCountdown ||
@@ -1116,110 +1202,78 @@ private fun MainScreen(
         showImportCsv ||
         pendingTaskCreation != null ||
         taskNotificationEvent != null ||
-        authState.value.operation != null ||
+        authOperationActive ||
         uploadPreview != null || reviewing ||
         pendingGlobalPostSaveReminderCheck != null ||
         sharedIcs.isBusy ||
         childModalBusyRoute == currentScreen
 
-    LaunchedEffect(binding.accountId, binding.boundaryEpoch, isSharedIntakeUiBusy) {
+    val sharedIntakeHostId = remember { nextSharedTaskIntakeHostId() }
+    val latestIsSharedIntakeUiBusy by rememberUpdatedState(isSharedIntakeUiBusy)
+    var isSharedIntakeHostResumed by remember(sharedIntakeHostId, binding.accountId, binding.boundaryEpoch) {
+        mutableStateOf(false)
+    }
+    LifecycleResumeEffect(sharedIntakeHostId, binding.accountId, binding.boundaryEpoch) {
+        isSharedIntakeHostResumed = true
+        updateSharedTaskIntakeReadiness(
+            accountId = binding.accountId,
+            boundaryEpoch = binding.boundaryEpoch,
+            isMounted = true,
+            isUiBusy = latestIsSharedIntakeUiBusy,
+            hostId = sharedIntakeHostId,
+        )
+        onPauseOrDispose {
+            isSharedIntakeHostResumed = false
+            detachSharedTaskIntakeHost(sharedIntakeHostId, binding.accountId, binding.boundaryEpoch)
+        }
+    }
+    LaunchedEffect(
+        sharedIntakeHostId,
+        isSharedIntakeHostResumed,
+        binding.accountId,
+        binding.boundaryEpoch,
+        isSharedIntakeUiBusy,
+    ) {
+        if (!isSharedIntakeHostResumed) return@LaunchedEffect
         updateSharedTaskIntakeReadiness(
             accountId = binding.accountId,
             boundaryEpoch = binding.boundaryEpoch,
             isMounted = true,
             isUiBusy = isSharedIntakeUiBusy,
+            hostId = sharedIntakeHostId,
         )
-    }
-
-    DisposableEffect(binding.accountId, binding.boundaryEpoch) {
-        onDispose {
-            deactivateSharedTaskIntake(binding.accountId, binding.boundaryEpoch)
-        }
     }
 
     LaunchedEffect(currentScreen, sharedTaskReviewId) {
         val reviewId = sharedTaskReviewId ?: return@LaunchedEffect
         if (currentScreen !is Screen.CreateTask) {
-            completeSharedTaskReview(reviewId)
+            appViewModel.onIntent(AppIntent.CompleteSharedTaskReview(reviewId))
             sharedTaskReviewId = null
         }
     }
 
     val onSettingsClick = remember { { navController.navigate(Screen.Settings) } }
 
-    LaunchedEffect(
-        sharedPayloadEvent?.id,
-        sharedIntakeStatus.revision,
-        isSharedIntakeUiBusy,
-        binding.accountId,
-        binding.boundaryEpoch,
-    ) {
-        val event = sharedPayloadEvent ?: return@LaunchedEffect
-        if (isSharedIntakeUiBusy ||
-            !sharedIntakeStatus.isAppActive ||
-            !sharedIntakeStatus.isMounted ||
-            sharedIntakeStatus.accountId != binding.accountId ||
-            sharedIntakeStatus.boundaryEpoch != binding.boundaryEpoch
-        ) {
-            return@LaunchedEffect
-        }
-        when (event) {
-            is SharedTaskPayloadEvent.Rejected -> {
-                val rejection = claimSharedTaskRejectionForReview(
-                    event.id,
-                    binding.accountId,
-                    binding.boundaryEpoch,
-                ) ?: return@LaunchedEffect
-                snackbarScope.launchSharedTaskRejectionFeedback(event.id) {
-                    val message = when (rejection.reason) {
-                        ExternalInputFailure.TOO_LARGE -> getString(Res.string.shared_content_too_large)
-                        ExternalInputFailure.TOO_MANY_ITEMS -> getString(Res.string.shared_content_too_many_items)
-                        else -> getString(Res.string.shared_content_invalid)
-                    }
-                    snackbarHostState.showSnackbar(message)
-                }
-            }
-
-            is SharedTaskPayloadEvent.Accepted -> {
-                val payload = event.payload
-                when {
-                    payload.hasIcsContent -> {
-                        val claimed = claimSharedIcsPayloadForReview(
-                            payload.id,
-                            binding.accountId,
-                            binding.boundaryEpoch,
-                        )
-                        if (claimed != null && !appViewModel.onIntent(AppIntent.RequestSharedIcsImport(claimed))) {
-                            completeSharedTaskReview(claimed.id)
-                        }
-                    }
-
-                    payload.hasTaskContent -> {
-                        val claimed = claimSharedTaskPayloadForReview(
-                            payload.id,
-                            binding.accountId,
-                            binding.boundaryEpoch,
-                        )
-                        if (claimed != null) {
-                            try {
-                                navController.navigate(
-                                    Screen.CreateTask(
-                                        description = claimed.description,
-                                        url = claimed.url,
-                                    )
-                                )
-                                sharedTaskReviewId = claimed.id
-                            } catch (error: Exception) {
-                                completeSharedTaskReview(claimed.id)
-                                throw error
-                            }
-                        }
-                    }
-
-                    else -> clearSharedTaskPayload(payload.id)
-                }
-            }
-        }
+    if (sharedPayloadEvent != null) {
+        ShareIntakeEffectHost(
+            sharedPayloadEvent = sharedPayloadEvent,
+            isSharedIntakeUiBusy = isSharedIntakeUiBusy,
+            binding = binding,
+            hostId = sharedIntakeHostId,
+            snackbarScope = snackbarScope,
+            snackbarHostState = snackbarHostState,
+            appViewModel = appViewModel,
+            onNavigateToSharedTask = { claimed ->
+                appViewModel.onIntent(AppIntent.TrackSharedTaskReview(claimed.id))
+                navController.navigate(
+                    Screen.CreateTask(
+                        description = claimed.description,
+                        url = claimed.url,
+                    )
+                )
+                sharedTaskReviewId = claimed.id
+            },
+        )
     }
 
     val sharedIcsResult = sharedIcs.result
@@ -1366,7 +1420,11 @@ private fun MainScreen(
                     val onBack = { if (!model.busy.value) popBackStackWithWorkspaceReturn() }
                     DisposableEffect(model, bulkBackOwner) {
                         taskFormBackHandlerRegistry.register(bulkBackOwner, onBack)
-                        onDispose { taskFormBackHandlerRegistry.register(bulkBackOwner, null) }
+                        imageGuard.bulkBusy = model.busy
+                        onDispose {
+                            taskFormBackHandlerRegistry.register(bulkBackOwner, null)
+                            if (imageGuard.bulkBusy === model.busy) imageGuard.bulkBusy = null
+                        }
                     }
                     PlatformBackHandler(enabled = isBusy, onBack = {})
                     BulkTasksScreen(model, onBack)
@@ -1459,7 +1517,7 @@ private fun MainScreen(
                 }
 
                 entry<Screen.QuadrantDetail> { screen ->
-                    val priority = TaskPriority.entries[screen.priorityOrdinal]
+                    val priority = TaskPriority.entries.getOrElse(screen.priorityOrdinal) { TaskPriority.NONE }
                     val quadrantTitle = quadrantTitle(priority)
                     QuadrantDetailScreen(
                         title = quadrantTitle,
@@ -1626,7 +1684,7 @@ private fun MainScreen(
                     }
                     CreateTaskScreen(
                         onBack = { popBackStackWithWorkspaceReturn() },
-                        initialPriority = TaskPriority.entries[screen.priorityOrdinal],
+                        initialPriority = TaskPriority.entries.getOrElse(screen.priorityOrdinal) { TaskPriority.NONE },
                         initialCategoryId = screen.categoryId,
                         initialTitle = screen.title,
                         retainedFormData = editorSeed?.second,
@@ -1756,6 +1814,7 @@ private fun MainScreen(
                             onBack = { popBackStackWithWorkspaceReturn() },
                             editTask = task,
                             storedRange = (destinationState as? TaskFormDestinationState.Ready)?.storedRange,
+                            openingCompletedAtUtc = (destinationState as? TaskFormDestinationState.Ready)?.completedAtUtc,
                             onOpenSourceNote = task.sourceNoteId?.let { noteId -> { navController.navigate(Screen.NoteTasks(noteId)) } },
                             currentDate = currentDate,
                             categories = categories,
@@ -2272,6 +2331,7 @@ private fun MainScreen(
     }
 
     if (taskNotificationEvent != null) {
+        val taskNotificationViewModel: TaskNotificationViewModel = koinViewModel()
         TaskNotificationSheetHost(
             viewModel = taskNotificationViewModel,
             event = taskNotificationEvent,
@@ -2407,8 +2467,8 @@ private fun BottomNavBar(
                 label = { Text(stringResource(item.labelRes)) },
                 alwaysShowLabel = true,
                 colors = NavigationBarItemDefaults.colors(
-                    selectedIconColor = if (isReimagined) MaterialTheme.colorScheme.primary else PrimaryBlue,
-                    selectedTextColor = if (isReimagined) MaterialTheme.colorScheme.primary else PrimaryBlue,
+                    selectedIconColor = MaterialTheme.colorScheme.primary,
+                    selectedTextColor = MaterialTheme.colorScheme.primary,
                     unselectedIconColor = MaterialTheme.colorScheme.onSurfaceVariant,
                     unselectedTextColor = MaterialTheme.colorScheme.onSurfaceVariant,
                     indicatorColor = if (isReimagined) MaterialTheme.colorScheme.primary.copy(alpha = 0.12f) else Color.Transparent,
@@ -2460,18 +2520,20 @@ private fun CreateTaskFab(
             end = OpenTasksTheme.dimens.paddingXLarge,
             bottom = OpenTasksTheme.dimens.fabBottomPadding
         )
+    val containerColor = MaterialTheme.colorScheme.primary
+    val contentColor = if (isReimagined) MaterialTheme.colorScheme.onPrimary else Color.White
     if (isLabeled) {
         ExtendedFloatingActionButton(
             onClick = onClick,
             shape = CircleShape,
-            containerColor = PrimaryBlue,
-            contentColor = Color.White,
+            containerColor = containerColor,
+            contentColor = contentColor,
             modifier = modifier,
             icon = {
                 Icon(
                     painter = painterResource(Res.drawable.ic_add),
                     contentDescription = null,
-                    tint = Color.White,
+                    tint = contentColor,
                 )
             },
             text = { Text(text = contentDescription) },
@@ -2480,15 +2542,102 @@ private fun CreateTaskFab(
         FloatingActionButton(
             onClick = onClick,
             shape = CircleShape,
-            containerColor = PrimaryBlue,
-            contentColor = Color.White,
+            containerColor = containerColor,
+            contentColor = contentColor,
             modifier = modifier,
         ) {
             Icon(
                 painter = painterResource(Res.drawable.ic_add),
                 contentDescription = contentDescription,
-                tint = Color.White,
+                tint = contentColor,
             )
+        }
+    }
+}
+
+@Composable
+private fun ShareIntakeEffectHost(
+    sharedPayloadEvent: SharedTaskPayloadEvent?,
+    isSharedIntakeUiBusy: Boolean,
+    binding: CacheBinding,
+    hostId: Long,
+    snackbarScope: kotlinx.coroutines.CoroutineScope,
+    snackbarHostState: SnackbarHostState,
+    appViewModel: AppViewModel,
+    onNavigateToSharedTask: (SharedTaskPayload) -> Unit,
+) {
+    val sharedIntakeStatus by sharedTaskIntakeStatus.collectAsState()
+    LaunchedEffect(
+        sharedPayloadEvent?.id,
+        sharedIntakeStatus.revision,
+        isSharedIntakeUiBusy,
+        binding.accountId,
+        binding.boundaryEpoch,
+        hostId,
+    ) {
+        val event = sharedPayloadEvent ?: return@LaunchedEffect
+        if (isSharedIntakeUiBusy ||
+            !sharedIntakeStatus.isAppActive ||
+            !sharedIntakeStatus.isMounted ||
+            sharedIntakeStatus.mountedHostId != hostId ||
+            sharedIntakeStatus.accountId != binding.accountId ||
+            sharedIntakeStatus.boundaryEpoch != binding.boundaryEpoch
+        ) {
+            return@LaunchedEffect
+        }
+        when (event) {
+            is SharedTaskPayloadEvent.Rejected -> {
+                val rejection = claimSharedTaskRejectionForReview(
+                    event.id,
+                    binding.accountId,
+                    binding.boundaryEpoch,
+                    hostId,
+                ) ?: return@LaunchedEffect
+                snackbarScope.launchSharedTaskRejectionFeedback(event.id) {
+                    val message = when (rejection.reason) {
+                        ExternalInputFailure.TOO_LARGE -> getString(Res.string.shared_content_too_large)
+                        ExternalInputFailure.TOO_MANY_ITEMS -> getString(Res.string.shared_content_too_many_items)
+                        else -> getString(Res.string.shared_content_invalid)
+                    }
+                    snackbarHostState.showSnackbar(message)
+                }
+            }
+
+            is SharedTaskPayloadEvent.Accepted -> {
+                val payload = event.payload
+                when {
+                    payload.hasIcsContent -> {
+                        val claimed = claimSharedIcsPayloadForReview(
+                            payload.id,
+                            binding.accountId,
+                            binding.boundaryEpoch,
+                            hostId,
+                        )
+                        if (claimed != null && !appViewModel.onIntent(AppIntent.RequestSharedIcsImport(claimed))) {
+                            completeSharedTaskReview(claimed.id)
+                        }
+                    }
+
+                    payload.hasTaskContent -> {
+                        val claimed = claimSharedTaskPayloadForReview(
+                            payload.id,
+                            binding.accountId,
+                            binding.boundaryEpoch,
+                            hostId,
+                        )
+                        if (claimed != null) {
+                            try {
+                                onNavigateToSharedTask(claimed)
+                            } catch (error: Exception) {
+                                appViewModel.onIntent(AppIntent.CompleteSharedTaskReview(claimed.id))
+                                throw error
+                            }
+                        }
+                    }
+
+                    else -> clearSharedTaskPayload(payload.id)
+                }
+            }
         }
     }
 }

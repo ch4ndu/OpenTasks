@@ -1,11 +1,14 @@
 package com.udnahc.opentasks.ui.preview
 
 import com.udnahc.opentasks.data.extensions.dayKey
+import com.udnahc.opentasks.data.model.Note
 import com.udnahc.opentasks.data.model.NotifyBeforeUnit
 import com.udnahc.opentasks.data.model.RecurrenceType
 import com.udnahc.opentasks.data.model.Task
 import com.udnahc.opentasks.data.model.TaskPriority
 import com.udnahc.opentasks.data.model.TaskStatus
+import com.udnahc.opentasks.viewmodel.NoteListItem
+import kotlinx.datetime.LocalDate
 
 object PreviewSampleData {
     const val SAMPLE_YEAR = 2026
@@ -100,4 +103,42 @@ object PreviewSampleData {
         sampleTasks.mapNotNull { task -> task.deadline?.let { dl -> dayKey(dl) to task } }
             .groupBy({ it.first }, { it.second })
     }
+
+    val sampleCountdownDate = LocalDate(2026, 7, 17)
+
+    val sampleNotes = listOf(
+        NoteListItem(
+            note = Note(
+                id = "preview-note-1",
+                title = "Meeting Notes",
+                content = "Discussed roadmap priorities for Q2 and assigned owners",
+                createdAt = 1773619200000L,
+                updatedAt = 1773619200000L,
+            ),
+            previewText = "Discussed roadmap priorities for Q2 and assigned owners",
+            updatedAtText = "Mar 15 2026",
+        ),
+        NoteListItem(
+            note = Note(
+                id = "preview-note-2",
+                title = "Shopping List",
+                content = "Milk, eggs, bread, coffee beans",
+                createdAt = 1773532800000L,
+                updatedAt = 1773532800000L,
+            ),
+            previewText = "Milk, eggs, bread, coffee beans",
+            updatedAtText = "Mar 14 2026",
+        ),
+        NoteListItem(
+            note = Note(
+                id = "preview-note-3",
+                title = "",
+                content = "Quick thought: look into Kotlin Notebooks for data exploration",
+                createdAt = 1773446400000L,
+                updatedAt = 1773446400000L,
+            ),
+            previewText = "Quick thought: look into Kotlin Notebooks for data exploration",
+            updatedAtText = "Mar 13 2026",
+        ),
+    )
 }

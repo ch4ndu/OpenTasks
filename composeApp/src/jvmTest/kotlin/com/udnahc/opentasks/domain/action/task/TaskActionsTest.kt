@@ -367,6 +367,43 @@ class TaskActionsTest {
     }
 
     @Test
+    fun oneOffNotificationWritesOrdinaryCompletionHistory() = runTest {
+        val file = File.createTempFile("one-off-notification", ".db")
+        val db = openRecords(file)
+        try {
+            db.bindRecords()
+            val deadline = localToUtc(startOfDayLocalMillis(2026, 5, 10))
+            val task = testTask(id = "one-off", deadline = deadline)
+            db.receiveTask(task.toTaskRecord("open"), 1)
+            val writer = db.taskWriter()
+            val action = MarkTaskNotificationDoneAction(
+                UpdateTaskAction(writer, ScheduleTaskRemindersAction(NotificationScheduler(), writer)),
+            )
+            val result = action(
+                task.id, deadline, ReminderIdentity(task.id, deadline, ReminderKind.DATE, 0).semanticKey,
+                "account", 1L,
+            )
+
+            assertTrue(result.value is TaskWriteResult.Updated)
+            val saved = assertNotNull(writer.getTaskByIdUtc(task.id))
+            assertEquals(TaskStatus.DONE, saved.status)
+            val event = db.taskCompletionDao().getAllTaskCompletionsOnce().single()
+            assertEquals(null, event.occurrenceAt)
+            assertEquals(event.id, java.util.UUID.fromString(event.id).toString())
+            assertEquals(saved.completedAt, event.completedAt)
+            val state = assertNotNull(db.syncStateDao().record(recordOwner, "tasks", task.id))
+            val proposal = TaskSyncJournal(db).proposal(state)
+            val history = assertNotNull(proposal.historyRecord)
+            assertEquals(event.id, proposal.record.completionId)
+            assertEquals(event.id, history.id)
+            assertEquals(null, history.occurrenceAt)
+        } finally {
+            db.close()
+            file.delete()
+        }
+    }
+
+    @Test
     fun notificationMarkDoneRejectsARescheduledOneOffWithoutWriting() = runTest {
         val oldDeadline = startOfDayLocalMillis(2026, 5, 10)
         val currentDeadline = startOfDayLocalMillis(2026, 5, 11)

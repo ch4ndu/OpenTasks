@@ -34,8 +34,9 @@ Load this for Compose UI, screens, bottom sheets, previews, theme work, or recom
 
 - One composable should represent one UI component.
 - Screens and bottom sheets should extract inner content into a separate content composable that receives state and callbacks.
-- Before creating a reusable component, check `SharedComposables.kt`, `calendar/CalendarComposables.kt`, and `calendar/CalendarTaskRows.kt`.
+- Before creating a reusable component, check `SharedComposables.kt`, `calendar/CalendarComposables.kt`, and `calendar/CalendarTaskRows.kt`. Reuse `ConfirmDestructiveDialog` (keeping `confirmEnabled` and `dismissEnabled` separate so read failures never trap dismissal), `SingleChoicePickerDialog`, `InlineReadStatus`, and `EmptyPlaceholder` instead of duplicating dialogs or status rows.
 - If a pattern appears in two or more screens, extract or reuse a shared composable.
+- Account-scoped `ViewModelStore`s live in the Activity-retained `AccountEpochStoreRegistry` (`AccountEpochViewModelStoreOwner.kt`) so epoch ViewModels survive configuration changes and clear immediately on terminal logout (`AccountEpochRetirementEffect`), `boundaryEpoch` change, or host finish. Task/note editor back handlers use the LIFO stack in `TaskFormBackHandlerRegistry`.
 
 ## State And Performance
 
@@ -80,7 +81,9 @@ Load this for Compose UI, screens, bottom sheets, previews, theme work, or recom
 - Workflow date labels observe formatting-context changes independently of civil-day changes. Bulk selection keeps raw and visible snapshot sets private to the ViewModel. Serialize changes on Main and publish immutable set snapshots through StateFlow. Reconcile membership when rows change, retain hidden IDs through retry, and apply only visible IDs. Toggling a checkbox must not copy the full selection or repeat sorting or formatting.
 - Reuse the Calendar date lookup across viewport, strip and selection changes for the same source snapshot. Only Reimagined Day and Three-Day need overlap lanes. Preserve formatted rows across lane changes and keep pixel visibility lookups local to the timeline.
 - Weekly review's Done requests DONE explicitly; it never toggles a completed task open. Pending status requests disable the row actions, and recurring choice admission must preserve an existing choice during confirmation.
-- Bulk batches guard toolbar, platform, and navigation Back while busy. Keep the entry alive for the result; cancellation from other lifecycle changes still preserves already committed rows.
+- Bulk batches guard toolbar, platform and navigation Back while busy. Defer widget and notification navigation until the batch settles and recheck the account before delivery. Keep the entry alive for its result and preserve committed rows on lifecycle cancellation.
+- Matrix mutations require the active experience, destination, matching priority and ready projection. An inactive projection cannot veto a valid action. Always allow series dismissal.
+- After a conflict projection fails, replace stale choices before allowing decisions. Show enough offset and time precision to distinguish repeated-hour choices.
 - The note-to-linked-tasks action saves the open draft and navigates only on the matching successful note operation. A plain Save or Delete clears a pending linked-task navigation request. Source-note navigation from a task retains that task editor entry and its draft.
 - All workflow destinations count as busy for shared intake, preventing a system share from replacing an active review or batch-selection flow.
 

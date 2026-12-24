@@ -21,6 +21,7 @@ This folder contains durable project documentation for app functionality and imp
 ## Project Docs
 
 - [README](../README.md) - project overview, screenshots, build steps, and sync setup.
+- [Known issues](known-issues.md) - recurring task prompts, iOS share recovery and pending verification.
 - [PocketBase setup](runbooks/pocketbase-setup.md) - fresh server, HTTPS and operations.
 - [Provider verification](runbooks/sync-provider-verification.md) - release and isolation checks.
 - [Firebase verification](runbooks/firebase-verification.md) - configuration and end-to-end test cases.

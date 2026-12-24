@@ -2,7 +2,12 @@ package com.udnahc.opentasks.data.repository
 
 import com.udnahc.opentasks.data.dao.CountdownDao
 import com.udnahc.opentasks.data.database.AppDatabase
+import com.udnahc.opentasks.data.settings.RoomAccountStateStore
+import com.udnahc.opentasks.data.sync.changed
+import com.udnahc.opentasks.data.sync.recordOwner
+import com.udnahc.opentasks.data.sync.recordTransaction
 import com.udnahc.opentasks.data.sync.writeRecord
+import com.udnahc.opentasks.data.extensions.strictlyIncreasingUtcUpdatedAt
 import com.udnahc.opentasks.data.extensions.localNow
 import com.udnahc.opentasks.data.extensions.localToUtc
 import com.udnahc.opentasks.data.extensions.utcNow
@@ -65,28 +70,26 @@ class CountdownRepositoryImpl(
 
     override suspend fun update(countdown: Countdown): CommittedMutation<Countdown> = mutationGate.withExclusive {
         val committed = withContext(ioDispatcher) {
-            val stored = checkNotNull(countdownDao.getCountdownByIdUtc(countdown.id)) {
-                "Cannot update a missing countdown"
+            database.writeRecord("countdowns", countdown.id) {
+                val stored = checkNotNull(countdownDao.findCountdownByIdAnyState(countdown.id)) {
+                    "Cannot update a missing countdown"
+                }
+                check(!stored.isDeleted) { "Cannot update a deleted countdown" }
+                val updated = stored.copy(
+                    title = countdown.title,
+                    targetDate = if (countdown.targetDate == utcToLocal(stored.targetDate)) stored.targetDate
+                        else localToUtc(countdown.targetDate),
+                    countdownType = countdown.countdownType,
+                    countingMode = countdown.countingMode,
+                    reminders = countdown.reminders,
+                    recurrenceType = countdown.recurrenceType,
+                    smartListVisibility = countdown.smartListVisibility,
+                    isSynced = false,
+                    updatedAt = strictlyIncreasingUtcUpdatedAt(stored.updatedAt, countdown.updatedAt),
+                )
+                countdownDao.update(updated)
+                updated.withLocalTimestamps()
             }
-            check(!stored.isDeleted) { "Cannot update a deleted countdown" }
-            val updated = stored.copy(
-                title = countdown.title,
-                targetDate = if (countdown.targetDate == utcToLocal(stored.targetDate)) stored.targetDate
-                    else localToUtc(countdown.targetDate),
-                countdownType = countdown.countdownType,
-                countingMode = countdown.countingMode,
-                reminders = countdown.reminders,
-                recurrenceType = countdown.recurrenceType,
-                smartListVisibility = countdown.smartListVisibility,
-                isSynced = false,
-                updatedAt = maxOf(
-                    localToUtc(localNow()),
-                    localToUtc(countdown.updatedAt),
-                    stored.updatedAt + 1,
-                ),
-            )
-            database.writeRecord("countdowns", countdown.id) { countdownDao.update(updated) }
-            updated.withLocalTimestamps()
         }
         CommittedMutation(committed).withPostCommitWarning(
             triggerSyncAfterCommit(),
@@ -95,22 +98,30 @@ class CountdownRepositoryImpl(
     }
 
     override suspend fun delete(countdown: Countdown): CommittedMutation<Countdown> = mutationGate.withExclusive {
-        withContext(ioDispatcher) {
-            val stored = checkNotNull(countdownDao.getCountdownByIdUtc(countdown.id)) {
-                "Cannot delete a missing countdown"
+        val (committed, alreadyDeleted) = withContext(ioDispatcher) {
+            database.recordTransaction {
+                val stored = checkNotNull(countdownDao.findCountdownByIdAnyState(countdown.id)) {
+                    "Cannot delete a missing countdown"
+                }
+                if (stored.isDeleted) {
+                    return@recordTransaction stored.withLocalTimestamps() to true
+                }
+                val owner = RoomAccountStateStore(database).recordOwner()
+                val deleted = stored.copy(
+                    isDeleted = true,
+                    isSynced = false,
+                    updatedAt = strictlyIncreasingUtcUpdatedAt(stored.updatedAt, countdown.updatedAt),
+                )
+                countdownDao.update(deleted)
+                if (owner != null) database.changed(owner, "countdowns", countdown.id)
+                deleted.withLocalTimestamps() to false
             }
-            if (stored.isDeleted) return@withContext CommittedMutation(stored.withLocalTimestamps())
-            val deleted = stored.copy(
-                isDeleted = true,
-                isSynced = false,
-                updatedAt = maxOf(utcNow(), localToUtc(localNow()), localToUtc(countdown.updatedAt), stored.updatedAt + 1),
-            )
-            database.writeRecord("countdowns", countdown.id) { countdownDao.update(deleted) }
-            CommittedMutation(deleted.withLocalTimestamps()).withPostCommitWarning(
-                triggerSyncAfterCommit(),
-                PostCommitWarningPhase.SYNC,
-            )
         }
+        if (alreadyDeleted) return@withExclusive CommittedMutation(committed)
+        CommittedMutation(committed).withPostCommitWarning(
+            triggerSyncAfterCommit(),
+            PostCommitWarningPhase.SYNC,
+        )
     }
 
     private suspend fun triggerSyncAfterCommit(): Throwable? = try {

@@ -129,8 +129,9 @@ internal class PocketBaseTransaction(
                 else -> malformed()
             }
             val current = records[key]
-            // Whole-record adapters can select a newer live edit over a remote tombstone.
-            if (live && (key.collection == "tasks" || key.collection == "attachments") &&
+            // Whole-record adapters can select a newer live edit over a remote tombstone,
+            // while deleted tasks and attachments remain immutable tombstones.
+            if ((key.collection == "tasks" || key.collection == "attachments") &&
                 current?.fields?.get("isDeleted") == JsonPrimitive(true)
             ) {
                 stalePocketBase()

@@ -44,6 +44,35 @@ private val LightColorScheme = lightColorScheme(
     onError = LightBackground,
 )
 
+private val ReimaginedDarkColorScheme = DarkColorScheme.copy(
+    primary = ReimaginedDarkPrimary,
+    onPrimary = ReimaginedDarkOnPrimary,
+    primaryContainer = ReimaginedDarkPrimaryContainer,
+    onPrimaryContainer = ReimaginedDarkOnPrimaryContainer,
+    secondaryContainer = ReimaginedDarkPrimaryContainer,
+    onSecondaryContainer = ReimaginedDarkOnPrimaryContainer,
+    background = ReimaginedDarkBackground,
+    surface = ReimaginedDarkSurface,
+    surfaceVariant = ReimaginedDarkSurfaceVariant,
+    onSurface = ReimaginedDarkOnSurface,
+    onBackground = ReimaginedDarkOnSurface,
+    onSurfaceVariant = ReimaginedDarkOnSurfaceVariant,
+)
+
+private val ReimaginedLightColorScheme = LightColorScheme.copy(
+    primary = ReimaginedLightPrimary,
+    primaryContainer = ReimaginedLightPrimaryContainer,
+    onPrimaryContainer = ReimaginedLightOnPrimaryContainer,
+    secondaryContainer = ReimaginedLightPrimaryContainer,
+    onSecondaryContainer = ReimaginedLightOnPrimaryContainer,
+    background = ReimaginedLightBackground,
+    surface = Color.White,
+    surfaceVariant = ReimaginedLightSurfaceVariant,
+    onSurface = ReimaginedLightOnSurface,
+    onBackground = ReimaginedLightOnSurface,
+    onSurfaceVariant = ReimaginedLightOnSurfaceVariant,
+)
+
 @Composable
 fun OpenTasksTheme(
     themeMode: ThemeMode = ThemeMode.SYSTEM,
@@ -91,8 +120,8 @@ fun OpenTasksTheme(
             MaterialTheme(
                 colorScheme = when {
                     uiExperience == UiExperience.CLASSIC -> if (darkTheme) DarkColorScheme else LightColorScheme
-                    darkTheme -> DarkColorScheme.copy(primary = Color(0xFFB6C7FF), onPrimary = Color(0xFF122858), primaryContainer = Color(0xFF27365C), onPrimaryContainer = Color(0xFFDDE5FF), secondaryContainer = Color(0xFF27365C), onSecondaryContainer = Color(0xFFDDE5FF), background = Color(0xFF111318), surface = Color(0xFF191C23), surfaceVariant = Color(0xFF222734), onSurface = Color(0xFFE5E8F2), onBackground = Color(0xFFE5E8F2), onSurfaceVariant = Color(0xFFAEB7CA))
-                    else -> LightColorScheme.copy(primary = Color(0xFF3555AB), primaryContainer = Color(0xFFE5EBFF), onPrimaryContainer = Color(0xFF2D4685), secondaryContainer = Color(0xFFE5EBFF), onSecondaryContainer = Color(0xFF2D4685), background = Color(0xFFF6F7FB), surface = Color.White, surfaceVariant = Color(0xFFEDF0F8), onSurface = Color(0xFF202534), onBackground = Color(0xFF202534), onSurfaceVariant = Color(0xFF596174))
+                    darkTheme -> ReimaginedDarkColorScheme
+                    else -> ReimaginedLightColorScheme
                 },
                 typography = typography,
                 content = {

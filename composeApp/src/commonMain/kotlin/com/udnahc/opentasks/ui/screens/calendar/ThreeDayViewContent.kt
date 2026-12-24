@@ -45,7 +45,6 @@ import com.udnahc.opentasks.domain.usecase.task.CALENDAR_MIN_EVENT_DISPLAY_MINUT
 import com.udnahc.opentasks.domain.usecase.task.EMPTY_CALENDAR_DAY_PROJECTION
 import com.udnahc.opentasks.ui.theme.isReimagined
 import com.udnahc.opentasks.ui.theme.OpenTasksTheme
-import com.udnahc.opentasks.ui.theme.PrimaryBlue
 import opentasks.composeapp.generated.resources.Res
 import opentasks.composeapp.generated.resources.calendar_overflow
 import org.jetbrains.compose.resources.stringResource
@@ -198,7 +197,7 @@ internal fun ThreeDayColumn(
             Text(
                 text = calendarWeekdayShort(dayOfWeekIdx),
                 style = MaterialTheme.typography.labelSmall,
-                color = if (isToday) (if (isReimagined) MaterialTheme.colorScheme.primary else PrimaryBlue) else MaterialTheme.colorScheme.onSurfaceVariant,
+                color = if (isToday) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
             )
             Spacer(Modifier.height(dimens.spacerSmall))
             Box(
@@ -217,7 +216,7 @@ internal fun ThreeDayColumn(
                     text = dayOfMonth.toString(),
                     style = OpenTasksTheme.typography.calendarDayNumber,
                     fontWeight = if (isToday) FontWeight.Bold else FontWeight.Normal,
-                    color = if (isToday) (if (isReimagined) MaterialTheme.colorScheme.primary else PrimaryBlue) else MaterialTheme.colorScheme.onBackground,
+                    color = if (isToday) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onBackground,
                 )
             }
         }

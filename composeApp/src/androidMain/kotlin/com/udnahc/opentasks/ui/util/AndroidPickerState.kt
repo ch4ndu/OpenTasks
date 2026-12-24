@@ -4,6 +4,7 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.LocalActivity
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
@@ -25,16 +26,17 @@ internal inline fun <reified T : ViewModel> rememberAndroidPickerState(
     // The saveable call site belongs to the account/dialog or task navigation entry. A different
     // owner receives a different token and cannot claim the previous owner's activity result.
     var token by rememberSaveable { mutableStateOf(UUID.randomUUID().toString()) }
-    var owner = registry.owner(token)
-    var state = viewModel<T>(viewModelStoreOwner = owner) { create() }
-    if (isAbandoned(state)) {
-        // A navigation entry may return after abandoning a picker. Retire its old result key too.
-        registry.retire(token, owner)
-        token = UUID.randomUUID().toString()
-        owner = registry.owner(token)
-        state = viewModel<T>(viewModelStoreOwner = owner) { create() }
-    }
+    val owner = registry.owner(token)
+    val state = viewModel<T>(viewModelStoreOwner = owner) { create() }
+    val abandoned = isAbandoned(state)
     val ownerToken = token
+    SideEffect {
+        if (abandoned) {
+            // A navigation entry may return after abandoning a picker. Retire its old result key too.
+            registry.retire(ownerToken, owner)
+            token = UUID.randomUUID().toString()
+        }
+    }
     DisposableEffect(activity, registry, owner, state) {
         onDispose {
             if (!activity.isChangingConfigurations) {

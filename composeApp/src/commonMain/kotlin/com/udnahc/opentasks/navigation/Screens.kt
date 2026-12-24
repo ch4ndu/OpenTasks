@@ -1,6 +1,7 @@
 package com.udnahc.opentasks.navigation
 
 import com.udnahc.opentasks.data.model.AppConstants
+import com.udnahc.opentasks.data.model.CountdownType
 import com.udnahc.opentasks.data.model.TaskListFilter
 import kotlinx.serialization.Serializable
 
@@ -55,7 +56,7 @@ sealed class Screen : NavClass() {
     @Serializable
     data object Countdown : Screen()
     @Serializable
-    data class CreateCountdown(val typeOrdinal: Int = 3) : Screen()
+    data class CreateCountdown(val typeOrdinal: Int = CountdownType.COUNTDOWN.ordinal) : Screen()
     @Serializable
     data class CountdownDetail(val countdownId: String) : Screen()
     @Serializable

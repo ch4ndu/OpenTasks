@@ -49,7 +49,7 @@ class ImportCalendarEventsAction(
             val category = categoryRepository.getCategoryByName(CATEGORY_NAME)
                 ?: run {
                     val now = localNow()
-                    val newCategory = Category(name = CATEGORY_NAME, icon = "calendar", createdAt = now)
+                    val newCategory = Category(name = CATEGORY_NAME, icon = "calendar", createdAt = now, updatedAt = now)
                     categoryRepository.insert(newCategory)
                     newCategory
                 }

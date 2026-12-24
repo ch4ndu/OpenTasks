@@ -11,6 +11,7 @@ import com.udnahc.opentasks.data.model.Tag
 import com.udnahc.opentasks.data.model.TaskTag
 import com.udnahc.opentasks.data.auth.AccountMutationGate
 import com.udnahc.opentasks.data.sync.SyncTrigger
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.IO
@@ -52,7 +53,7 @@ class TagRepositoryImpl(
                 tagDao.insertTag(tag.withDefaultTimestamps().withUtcTimestamps().copy(isSynced = false))
             }
         }
-        syncTrigger.triggerSync()
+        triggerSyncAfterCommit()
         result
     }
 
@@ -69,7 +70,7 @@ class TagRepositoryImpl(
                 tagDao.restoreTaskTagPreservingCreatedAt(stamped)
             }
         }
-        syncTrigger.triggerSync()
+        triggerSyncAfterCommit()
     }
 
     override suspend fun deleteTaskTag(taskTag: TaskTag) = mutationGate.withExclusive {
@@ -86,7 +87,17 @@ class TagRepositoryImpl(
                 )
             }
         }
-        syncTrigger.triggerSync()
+        triggerSyncAfterCommit()
+    }
+
+    private suspend fun triggerSyncAfterCommit() {
+        try {
+            syncTrigger.triggerSync()
+        } catch (error: CancellationException) {
+            throw error
+        } catch (_: Exception) {
+            // Post-commit sync scheduling is best-effort; Room already committed the write.
+        }
     }
 
     private fun Tag.withDefaultTimestamps(): Tag {

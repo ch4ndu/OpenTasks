@@ -9,6 +9,7 @@ enum SharedHandoffReceiver {
     private static var isRunning = false
     private static var isRequested = false
     private static var lastEventID: Int64 = 0
+    private static var deliveredNonces = Set<String>()
 
     static func start() {
         stateLock.lock()
@@ -55,52 +56,109 @@ enum SharedHandoffReceiver {
     }
 
     private static func scanOnce() {
-        guard SharedTaskPayloadKt.canScanSharedTaskIntake() else { return }
+        while let status = SharedTaskPayloadKt.captureReadySharedTaskIntakeSnapshot(),
+              let accountId = status.accountId,
+              !accountId.isEmpty,
+              status.boundaryEpoch > 0 {
+            let readinessGeneration = status.readinessGeneration
+            let boundaryEpoch = status.boundaryEpoch
+            guard let eventID = nextEventID() else { return }
 
-        let nonce: String
-        do {
-            guard let discovered = try ShareHandoffStore.discoverPendingNonce() else { return }
-            nonce = discovered
-        } catch {
-            return
-        }
+            var claimedNonce: String?
+            let claimResult: ShareHandoffClaimResult
+            do {
+                claimResult = try ShareHandoffStore.claimNext(
+                    ownerAccountId: accountId,
+                    ownerBoundaryEpoch: boundaryEpoch,
+                    isStillReady: {
+                        guard let current = SharedTaskPayloadKt.captureReadySharedTaskIntakeSnapshot() else {
+                            return false
+                        }
+                        return current.accountId == accountId &&
+                            current.boundaryEpoch == boundaryEpoch &&
+                            current.readinessGeneration == readinessGeneration
+                    }
+                ) { nonce, envelope in
+                    claimedNonce = nonce
+                    if isDelivered(nonce) {
+                        return .dropInvalid
+                    }
+                    switch envelope {
+                    case .accepted(let payload):
+                        guard payload.hasContent else { return .dropInvalid }
+                        let outcome = SharedTaskPayloadKt.publishClaimedSharedTaskIntakeResult(
+                            id: eventID,
+                            accountId: accountId,
+                            boundaryEpoch: boundaryEpoch,
+                            readinessGeneration: KotlinLong(value: readinessGeneration),
+                            description: payload.description,
+                            url: payload.url,
+                            icsContent: payload.icsContent,
+                            icsFileName: payload.icsFileName
+                        )
+                        if outcome == .published {
+                            markDelivered(nonce)
+                        }
+                        return disposition(for: outcome)
+                    case .rejected(let rejectionCode):
+                        let outcome = SharedTaskPayloadKt.publishClaimedSharedTaskIntakeRejectionCodeResult(
+                            id: eventID,
+                            accountId: accountId,
+                            boundaryEpoch: boundaryEpoch,
+                            readinessGeneration: KotlinLong(value: readinessGeneration),
+                            reason: rejectionCode.rawValue
+                        )
+                        if outcome == .published {
+                            markDelivered(nonce)
+                        }
+                        return disposition(for: outcome)
+                    }
+                }
+            } catch {
+                return
+            }
 
-        guard let eventID = nextEventID(),
-              let ticket = SharedTaskPayloadKt.reserveSharedTaskIntake(id: eventID) else {
-            return
-        }
-        defer {
-            _ = SharedTaskPayloadKt.abandonSharedTaskIntakeReservation(id: eventID)
-        }
+            if let nonce = claimedNonce, claimResult == .accepted || claimResult == .dropped {
+                clearDelivered(nonce)
+            }
 
-        let envelope: ShareHandoffEnvelope
-        do {
-            guard let claimed = try ShareHandoffStore.claim(nonce: nonce) else { return }
-            envelope = claimed
-        } catch {
-            return
+            // Continue immediately if an invalid/expired/mismatched/consumed head entry was dropped.
+            if claimResult != .dropped {
+                return
+            }
         }
+    }
 
-        switch envelope {
-        case .accepted(let payload):
-            _ = SharedTaskPayloadKt.publishSharedTaskIntake(
-                id: eventID,
-                readinessGeneration: ticket.readinessGeneration,
-                accountId: ticket.accountId,
-                boundaryEpoch: ticket.boundaryEpoch,
-                description: payload.description,
-                url: payload.url,
-                icsContent: payload.icsContent,
-                icsFileName: payload.icsFileName
-            )
-        case .rejected(let rejectionCode):
-            _ = SharedTaskPayloadKt.publishSharedTaskIntakeRejectionCode(
-                id: eventID,
-                readinessGeneration: ticket.readinessGeneration,
-                accountId: ticket.accountId,
-                boundaryEpoch: ticket.boundaryEpoch,
-                reason: rejectionCode.rawValue
-            )
+    private static func isDelivered(_ nonce: String) -> Bool {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return deliveredNonces.contains(nonce)
+    }
+
+    private static func markDelivered(_ nonce: String) {
+        stateLock.lock()
+        deliveredNonces.insert(nonce)
+        stateLock.unlock()
+    }
+
+    private static func clearDelivered(_ nonce: String) {
+        stateLock.lock()
+        deliveredNonces.remove(nonce)
+        stateLock.unlock()
+    }
+
+    private static func disposition(
+        for outcome: SharedTaskIntakePublishOutcome
+    ) -> ShareHandoffClaimDisposition {
+        switch outcome {
+        case .published:
+            return .accepted
+        case .permanentlyInvalid, .retiredBoundary:
+            return .dropInvalid
+        case .retryLater:
+            return .retryLater
+        default:
+            return .retryLater
         }
     }
 

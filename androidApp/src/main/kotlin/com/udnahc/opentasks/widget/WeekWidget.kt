@@ -162,15 +162,20 @@ class WeekWidget : GlanceAppWidget() {
                     val manager = GlanceAppWidgetManager(context)
                     val glanceId = manager.getGlanceIds(WeekWidget::class.java)
                         .firstOrNull { manager.getAppWidgetId(it) == appWidgetId } ?: return@withActiveCacheBoundary
+                    var updated = false
                     updateAppWidgetState(context, PreferencesGlanceStateDefinition, glanceId) { prefs ->
                         if (!WidgetBoundaryMarker.matches(prefs, boundary)) return@updateAppWidgetState prefs
                         val currentOffset = prefs[WEEK_OFFSET_KEY] ?: 0
+                        updated = true
                         prefs.toMutablePreferences().apply {
                             this[WEEK_OFFSET_KEY] = currentOffset + delta
-                            this[WEEK_REFRESH_TRIGGER_KEY] = System.currentTimeMillis()
+                            this[WEEK_REFRESH_TRIGGER_KEY] = WidgetBoundaryMarker.nextTrigger(
+                                this[WEEK_REFRESH_TRIGGER_KEY] ?: 0L,
+                                System.currentTimeMillis(),
+                            )
                         }
                     }
-                    instance.update(context, glanceId)
+                    if (updated) instance.update(context, glanceId)
                 }
                 if (navigated == null) log.d { "Skipped week navigation without an active cache boundary" }
             } catch (error: CancellationException) {
@@ -182,7 +187,6 @@ class WeekWidget : GlanceAppWidget() {
     }
 
     override suspend fun provideGlance(context: Context, id: GlanceId) {
-        val dateTimeFormatter = LocalizedDateTimeFormatter(context)
         val appWidgetId = try {
             GlanceAppWidgetManager(context).getAppWidgetId(id)
         } catch (error: CancellationException) {
@@ -209,6 +213,7 @@ class WeekWidget : GlanceAppWidget() {
                     WeekWidgetData.Loading
                 } else {
                     try {
+                        val dateTimeFormatter = LocalizedDateTimeFormatter(context)
                         val provider = WidgetDataProvider()
                         provider.withActiveCacheBoundary(marker) { boundary ->
                             val prefs = CalendarWidgetPreferences.load(context, appWidgetId)

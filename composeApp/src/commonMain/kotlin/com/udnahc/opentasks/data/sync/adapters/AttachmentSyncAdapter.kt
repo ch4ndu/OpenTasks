@@ -19,6 +19,7 @@ import com.udnahc.opentasks.data.model.RecordSyncState
 import com.udnahc.opentasks.data.model.SyncCheckpoint
 import com.udnahc.opentasks.data.model.syncStateJson
 import com.udnahc.opentasks.data.model.withSyncState
+import com.udnahc.opentasks.data.settings.AccountStateStore
 import com.udnahc.opentasks.data.settings.RoomAccountStateStore
 import com.udnahc.opentasks.data.sync.FirebaseCursor
 import com.udnahc.opentasks.data.sync.FirebaseKey
@@ -54,12 +55,12 @@ internal class AttachmentSyncAdapter(
         AttachmentFileLeaseRecorder(database.attachmentDao(), database.syncStateDao()),
     private val cleanup: AttachmentTombstoneFileCleanup =
         AttachmentTombstoneFileCleanup(database.attachmentDao(), fileStorage, leaseRecorder),
+    private val account: AccountStateStore = RoomAccountStateStore(database),
 ) : FirebaseSyncAdapter {
     override val collectionName = "attachments"
     private val dao = database.attachmentDao()
     private val tasks = database.taskDao()
     private val states = database.syncStateDao()
-    private val account = RoomAccountStateStore(database)
 
     private suspend fun <T> writer(pass: SyncPassContext, block: suspend () -> T): T =
         database.recordTransaction {

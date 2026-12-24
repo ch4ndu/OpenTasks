@@ -40,33 +40,15 @@ internal fun PriorityDropdown(
         expanded = expanded,
         onDismissRequest = onDismiss,
     ) {
-        PriorityMenuItem(
-            TaskPriority.HIGH,
-            stringResource(Res.string.high_priority),
-            PriorityHigh,
-            currentPriority,
-            onSelected
-        )
-        PriorityMenuItem(
-            TaskPriority.MEDIUM,
-            stringResource(Res.string.medium_priority),
-            PriorityMedium,
-            currentPriority,
-            onSelected
-        )
-        PriorityMenuItem(
-            TaskPriority.LOW,
-            stringResource(Res.string.low_priority),
-            PriorityLow,
-            currentPriority,
-            onSelected
-        )
+        PriorityMenuItem(TaskPriority.HIGH, priorityLabel(TaskPriority.HIGH), PriorityHigh, currentPriority, onSelected)
+        PriorityMenuItem(TaskPriority.MEDIUM, priorityLabel(TaskPriority.MEDIUM), PriorityMedium, currentPriority, onSelected)
+        PriorityMenuItem(TaskPriority.LOW, priorityLabel(TaskPriority.LOW), PriorityLow, currentPriority, onSelected)
         PriorityMenuItem(
             TaskPriority.NONE,
-            stringResource(Res.string.no_priority),
+            priorityLabel(TaskPriority.NONE),
             MaterialTheme.colorScheme.onSurfaceVariant,
             currentPriority,
-            onSelected
+            onSelected,
         )
     }
 }
@@ -82,25 +64,19 @@ private fun PriorityMenuItem(
     val dimens = OpenTasksTheme.dimens
     DropdownMenuItem(
         text = {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Icon(
-                    painter = painterResource(Res.drawable.ic_flag),
-                    contentDescription = null,
-                    tint = color,
-                    modifier = Modifier.size(dimens.iconDefault),
-                )
-                Spacer(Modifier.width(dimens.spacerXLarge))
-                Text(label, color = MaterialTheme.colorScheme.onBackground)
-                if (priority == currentPriority) {
-                    Spacer(Modifier.weight(1f))
+            SelectedOptionRow(
+                label = label,
+                isSelected = priority == currentPriority,
+                onClick = null,
+                leadingContent = {
                     Icon(
-                        painter = painterResource(Res.drawable.ic_check),
+                        painter = painterResource(Res.drawable.ic_flag),
                         contentDescription = null,
-                        tint = PrimaryBlue,
+                        tint = color,
                         modifier = Modifier.size(dimens.iconDefault),
                     )
-                }
-            }
+                },
+            )
         },
         onClick = { onSelected(priority) },
     )

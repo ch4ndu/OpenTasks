@@ -3,7 +3,9 @@ package com.udnahc.opentasks.viewmodel
 import com.udnahc.opentasks.data.model.TaskListViewMode
 import com.udnahc.opentasks.domain.usecase.task.ObserveNoteTaskLinksUseCase
 import com.udnahc.opentasks.domain.usecase.task.ObserveLinkedTasksUseCase
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.filter
+import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.map
 import app.cash.turbine.test
 import app.cash.turbine.ReceiveTurbine
@@ -39,6 +41,7 @@ import com.udnahc.opentasks.data.notification.AllDayNotificationDismissalStore
 import com.udnahc.opentasks.data.notification.NotificationScheduler
 import com.udnahc.opentasks.data.notification.ReminderIdentity
 import com.udnahc.opentasks.data.repository.CategoryRepository
+import com.udnahc.opentasks.data.repository.TaskRepository
 import com.udnahc.opentasks.domain.action.category.AddCategoryAction
 import com.udnahc.opentasks.data.notification.ReminderKind
 import com.udnahc.opentasks.domain.action.countdown.AddCountdownAction
@@ -1084,6 +1087,88 @@ class SharedViewModelTest : MainDispatcherRule() {
                 listOf("birthday", "holiday"),
                 awaitMatching { it.size == 2 }.map { it.countdown.id },
             )
+            cancelAndIgnoreRemainingEvents()
+        }
+    }
+
+    @Test
+    fun taskNotificationViewModelSeparatesReadErrorAndRecoversOnRetry() = runTest(dispatcher) {
+        var failRead = true
+        val task = testTask(id = "notif-task", title = "Pay bills")
+        val backing = FakeTaskRepository(listOf(task))
+        val tasks = object : TaskRepository by backing {
+            override fun observeTaskById(id: String) = flow {
+                if (failRead) error("Disk read failed")
+                emit(task)
+            }
+        }
+        val scheduler = ScheduleTaskRemindersAction(NotificationScheduler(), backing)
+        val vm = TaskNotificationViewModel(
+            observeTaskById = ObserveTaskByIdUseCase(tasks),
+            markTaskNotificationDoneAction = MarkTaskNotificationDoneAction(UpdateTaskAction(backing, scheduler)),
+            dismissTaskNotificationAction = DismissTaskNotificationAction(
+                backing, AllDayNotificationDismissalStore(FakeAppSettingsRepository()), NotificationScheduler(),
+            ),
+            ioDispatcher = dispatcher,
+        )
+        val event = NotificationDeepLinkEvent(
+            eventId = task.id, occurrenceDeadlineUtcMillis = 1_000L, notificationAtUtcMillis = 1_000L,
+            accountId = "acct", boundaryEpoch = 1L, deliverySequence = 1L,
+        )
+        vm.uiState.test {
+            vm.onIntent(TaskNotificationIntent.Show(event))
+            val errorState = awaitMatching { it.hasReadError }
+            assertTrue(errorState.hasReadError)
+            assertFalse(errorState.hasActionError)
+            assertEquals(null, errorState.task)
+
+            failRead = false
+            vm.onIntent(TaskNotificationIntent.RetryLoad)
+            val recoveredState = awaitMatching { it.task != null }
+            assertFalse(recoveredState.hasReadError)
+            assertEquals(task.title, recoveredState.taskTitle)
+            assertTrue(vm.onIntent(TaskNotificationIntent.Clear(event)))
+            cancelAndIgnoreRemainingEvents()
+        }
+    }
+
+    @Test
+    fun matrixViewModelAllowsDismissingSeriesDialogDuringReadError() = runTest(dispatcher) {
+        val recurring = testTask(
+            id = "rec-1", title = "Standup", priority = TaskPriority.HIGH,
+            deadline = 1_780_000_000_000L, recurrenceType = RecurrenceType.DAILY,
+        )
+        val backing = FakeTaskRepository(listOf(recurring))
+        val shouldFail = MutableStateFlow(false)
+        val flaky = object : TaskRepository by backing {
+            override fun observeTaskListRows(includeContent: Boolean, includeSyncState: Boolean) = flow {
+                if (shouldFail.value) error("Read failed")
+                backing.observeTaskListRows(includeContent, includeSyncState).collect { emit(it) }
+            }
+        }
+        val scheduler = ScheduleTaskRemindersAction(NotificationScheduler(), flaky)
+        val vm = MatrixViewModel(
+            observeTasksByPriority = ObserveTasksByPriorityUseCase(flaky),
+            observeAllCategories = ObserveAllCategoriesUseCase(FakeCategoryRepository()),
+            observeTaskImageSummaries = ObserveTaskImageSummariesUseCase(FakeAttachmentRepository()),
+            toggleTaskCompleteAction = ToggleTaskCompleteAction(flaky, scheduler),
+            toggleTaskStarredAction = ToggleTaskStarredAction(flaky),
+            updateTaskStatusAction = UpdateTaskStatusAction(flaky, scheduler),
+            localDaySignal = LocalDaySignal(),
+        )
+        vm.classicState.test {
+            awaitMatching { it.loadState == MatrixLoadState.READY }
+            vm.onIntent(MatrixIntent.SetActiveSurface(MatrixSurface.CLASSIC_OVERVIEW))
+            vm.onIntent(MatrixIntent.ToggleComplete(recurring, MatrixSurface.CLASSIC_OVERVIEW))
+            runCurrent()
+            val choice = requireNotNull(vm.taskPendingSeriesChoice.value)
+
+            shouldFail.value = true
+            vm.onIntent(MatrixIntent.Retry)
+            awaitMatching { it.loadState == MatrixLoadState.ERROR }
+
+            vm.onIntent(MatrixIntent.ResolveSeries(TaskSeriesResponse(choice, TaskSeriesResponse.Decision.DISMISS)))
+            assertEquals(null, vm.taskPendingSeriesChoice.value)
             cancelAndIgnoreRemainingEvents()
         }
     }

@@ -4,15 +4,28 @@ import android.appwidget.AppWidgetManager
 import android.content.Intent
 import android.os.Bundle
 import androidx.activity.ComponentActivity
+import androidx.activity.OnBackPressedCallback
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
-import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.darkColorScheme
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
 import androidx.lifecycle.lifecycleScope
 import com.udnahc.opentasks.data.auth.AccountBoundary
+import com.udnahc.opentasks.data.auth.AccountBoundaryRejectedException
+import com.udnahc.opentasks.data.auth.AccountRepository
 import com.udnahc.opentasks.data.auth.WidgetAccountGate
+import com.udnahc.opentasks.data.auth.activeBindingOrNull
+import com.udnahc.opentasks.data.auth.asAccountBoundary
+import com.udnahc.opentasks.data.model.Category
+import com.udnahc.opentasks.data.model.ThemeMode
+import com.udnahc.opentasks.ui.theme.OpenTasksTheme
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.lighthousegames.logging.logging
@@ -24,6 +37,22 @@ private val log = logging("WidgetSettingsActivity")
 class WidgetSettingsActivity : ComponentActivity(), KoinComponent {
 
     private val widgetAccountGate: WidgetAccountGate by inject()
+    private val accountRepository: AccountRepository by inject()
+    private val draftModel: TaskWidgetDraftViewModel by lazy {
+        androidx.lifecycle.ViewModelProvider(this)[TaskWidgetDraftViewModel::class.java]
+    }
+    private var resumeJob: Job? = null
+    private var activeSettings by mutableStateOf<InitialSettings?>(null)
+    private var appWidgetId: Int = AppWidgetManager.INVALID_APPWIDGET_ID
+    private var launchOrigin: WidgetLaunchOrigin = WidgetLaunchOrigin.Invalid
+
+    private data class InitialSettings(
+        val boundary: AccountBoundary,
+        val prefs: WidgetPreferences,
+        val categories: List<Category>,
+        val categoryIds: Set<String>,
+        val categoryNamesById: Map<String, String>,
+    )
 
     override fun onCreate(savedInstanceState: Bundle?) {
         enableEdgeToEdge(
@@ -32,10 +61,20 @@ class WidgetSettingsActivity : ComponentActivity(), KoinComponent {
         )
         super.onCreate(savedInstanceState)
 
-        val appWidgetId = intent?.extras?.getInt(
+        onBackPressedDispatcher.addCallback(
+            this,
+            object : OnBackPressedCallback(true) {
+                override fun handleOnBackPressed() {
+                    if (!draftModel.isSaving) finish()
+                }
+            },
+        )
+
+        appWidgetId = intent?.extras?.getInt(
             AppWidgetManager.EXTRA_APPWIDGET_ID,
             AppWidgetManager.INVALID_APPWIDGET_ID,
         ) ?: AppWidgetManager.INVALID_APPWIDGET_ID
+        launchOrigin = resolveWidgetSettingsLaunchOrigin(intent)
 
         // Set RESULT_CANCELED initially so if user backs out, the widget won't be added
         setResult(
@@ -43,27 +82,56 @@ class WidgetSettingsActivity : ComponentActivity(), KoinComponent {
             Intent().putExtra(AppWidgetManager.EXTRA_APPWIDGET_ID, appWidgetId),
         )
 
-        if (appWidgetId == AppWidgetManager.INVALID_APPWIDGET_ID) {
+        if (appWidgetId == AppWidgetManager.INVALID_APPWIDGET_ID || launchOrigin is WidgetLaunchOrigin.Invalid) {
             finish()
             return
         }
 
-        lifecycleScope.launch(Dispatchers.IO) {
-            val initial = widgetAccountGate.withActiveCacheBoundary { boundary ->
-                boundary to WidgetPreferences.load(this@WidgetSettingsActivity, appWidgetId)
-            }
-            withContext(Dispatchers.Main) {
-                if (initial == null) {
+        setContent {
+            OpenTasksTheme(themeMode = ThemeMode.DARK) {
+                WidgetSaveResultEffect(draftModel) { saved ->
+                    if (saved) {
+                        setResult(RESULT_OK, Intent().putExtra(AppWidgetManager.EXTRA_APPWIDGET_ID, appWidgetId))
+                    }
                     finish()
-                    return@withContext
                 }
-                val (openingBoundary, initialPrefs) = initial
-                setContent {
-                    MaterialTheme(colorScheme = darkColorScheme()) {
+                activeSettings?.let { initial ->
+                    key(appWidgetId, initial.boundary) {
+                        val activeDraft = draftModel.currentFor(appWidgetId, initial.boundary)
+                        val displayPrefs = (activeDraft ?: TaskWidgetDraft(appWidgetId, initial.boundary))
+                            .displayPreferences(initial.prefs, initial.categoryIds)
+                        fun updateDraft(transform: TaskWidgetDraft.() -> TaskWidgetDraft) {
+                            draftModel.update(appWidgetId, initial.boundary, transform)
+                        }
                         WidgetSettingsContent(
-                            initialPreferences = initialPrefs,
-                            onSave = { prefs -> saveAndFinish(prefs, appWidgetId, openingBoundary) },
-                            onCancel = { finish() },
+                            preferences = displayPrefs,
+                            categories = initial.categories,
+                            onThemeChange = { value -> updateDraft { copy(theme = value) } },
+                            onFontSizeChange = { value -> updateDraft { copy(fontSize = value) } },
+                            onFilterChange = { type, categoryId ->
+                                updateDraft {
+                                    copy(
+                                        filterEdited = true,
+                                        filterType = type,
+                                        filterCategoryId = categoryId,
+                                    )
+                                }
+                            },
+                            onSortByChange = { value -> updateDraft { copy(sortBy = value) } },
+                            onHideDueDateChange = { value -> updateDraft { copy(hideDueDate = value) } },
+                            onClickActionChange = { value -> updateDraft { copy(onClickAction = value) } },
+                            onSave = {
+                                if (draftModel.isSaving) return@WidgetSettingsContent
+                                val latestDraft = draftModel.currentFor(appWidgetId, initial.boundary)
+                                    ?: TaskWidgetDraft(appWidgetId, initial.boundary)
+                                saveAndFinish(latestDraft, appWidgetId, initial.boundary)
+                            },
+                            onCancel = {
+                                if (!draftModel.isSaving) finish()
+                            },
+                            enabled = !draftModel.isSaving,
+                            saveFailed = draftModel.saveOutcome == WidgetSettingsSaveOutcome.PERSIST_FAILED,
+                            categoryNamesById = initial.categoryNamesById,
                         )
                     }
                 }
@@ -71,18 +139,91 @@ class WidgetSettingsActivity : ComponentActivity(), KoinComponent {
         }
     }
 
-    private fun saveAndFinish(prefs: WidgetPreferences, appWidgetId: Int, expected: AccountBoundary) {
-        lifecycleScope.launch(Dispatchers.IO) {
-            val saved = widgetAccountGate.withActiveCacheBoundary(expected.accountId, expected.boundaryEpoch) { boundary ->
-                if (boundary != expected) return@withActiveCacheBoundary null
-                WidgetPreferences.save(this@WidgetSettingsActivity, prefs)
-                TaskWidget.refreshWidgetWithinBoundary(this@WidgetSettingsActivity, appWidgetId, boundary)
-            }
-            withContext(Dispatchers.Main) {
-                if (saved != null) {
-                    setResult(RESULT_OK, Intent().putExtra(AppWidgetManager.EXTRA_APPWIDGET_ID, appWidgetId))
+    override fun onResume() {
+        super.onResume()
+        if (isFinishing || appWidgetId == AppWidgetManager.INVALID_APPWIDGET_ID) return
+        val boundOrigin = (launchOrigin as? WidgetLaunchOrigin.Bound)?.origin
+        resumeJob = lifecycleScope.launch {
+            val initial = try {
+                withContext(Dispatchers.IO) {
+                    val loader: suspend (AccountBoundary) -> InitialSettings? = { boundary ->
+                        if (boundOrigin != null && !WidgetBoundaryMarker.matches(boundOrigin, boundary)) {
+                            null
+                        } else {
+                            val categories = WidgetDataProvider().getCategoriesWithinBoundary()
+                            InitialSettings(
+                                boundary = boundary,
+                                prefs = WidgetPreferences.load(this@WidgetSettingsActivity, appWidgetId),
+                                categories = categories,
+                                categoryIds = categories.mapTo(mutableSetOf()) { it.id },
+                                categoryNamesById = categories.associate { it.id to it.name },
+                            )
+                        }
+                    }
+                    if (boundOrigin != null) {
+                        widgetAccountGate.withActiveCacheBoundary(
+                            boundOrigin.accountId,
+                            boundOrigin.boundaryEpoch,
+                            loader,
+                        )
+                    } else {
+                        widgetAccountGate.withActiveCacheBoundary(loader)
+                    }
                 }
-                finish()
+            } catch (error: CancellationException) {
+                throw error
+            } catch (error: Exception) {
+                log.e(error) { "Failed to load widget settings for $appWidgetId" }
+                null
+            }
+            val liveBoundary = widgetAccountGate.captureForegroundBoundary()
+            if (initial != null && liveBoundary == initial.boundary &&
+                draftModel.bind(appWidgetId, initial.boundary)
+            ) {
+                activeSettings = initial
+                accountRepository.sessionState.first { state ->
+                    val live = state.activeBindingOrNull()?.asAccountBoundary()
+                    live != initial.boundary
+                }
+            }
+            activeSettings = null
+            draftModel.markBoundaryRetired()
+        }
+    }
+
+    override fun onPause() {
+        resumeJob?.cancel()
+        activeSettings = null
+        super.onPause()
+    }
+
+    private fun saveAndFinish(draft: TaskWidgetDraft, appWidgetId: Int, expected: AccountBoundary) {
+        val appContext = applicationContext
+        draftModel.startSave {
+            try {
+                widgetAccountGate.withForegroundBoundary(expected) { boundary ->
+                    val latestStored = WidgetPreferences.load(appContext, appWidgetId)
+                    val latestCategories = WidgetDataProvider().getCategoriesWithinBoundary()
+                    val merged = draft.applyTo(latestStored, latestCategories)
+                    if (!WidgetPreferences.save(appContext, merged)) {
+                        return@withForegroundBoundary WidgetSettingsSaveOutcome.PERSIST_FAILED
+                    }
+                    try {
+                        TaskWidget.refreshWidgetWithinBoundary(appContext, appWidgetId, boundary)
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (error: Exception) {
+                        log.e(error) { "Widget preferences persisted for $appWidgetId, but Glance refresh failed" }
+                    }
+                    WidgetSettingsSaveOutcome.SAVED
+                }
+            } catch (error: CancellationException) {
+                throw error
+            } catch (_: AccountBoundaryRejectedException) {
+                WidgetSettingsSaveOutcome.REJECTED
+            } catch (error: Exception) {
+                log.e(error) { "Failed to save widget settings for $appWidgetId" }
+                WidgetSettingsSaveOutcome.PERSIST_FAILED
             }
         }
     }

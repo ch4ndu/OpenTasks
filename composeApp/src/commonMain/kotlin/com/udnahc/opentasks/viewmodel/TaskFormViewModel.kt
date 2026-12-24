@@ -42,6 +42,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.buffer
 import kotlinx.coroutines.flow.catch
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.emitAll
 import kotlinx.coroutines.flow.filterNotNull
@@ -99,6 +100,7 @@ sealed interface TaskFormDestinationState {
         val task: Task,
         val readFailed: Boolean = false,
         val storedRange: StoredTaskRange? = null,
+        val completedAtUtc: Long? = null,
     ) : TaskFormDestinationState
     data object Missing : TaskFormDestinationState
 }
@@ -128,6 +130,7 @@ class TaskFormViewModel(
     val completionDialog = uiState.map { current ->
         current.pendingFormCompletion?.let { TaskFormCompletionState(it, current.canSubmit) }
     }.distinctUntilChanged()
+    internal val imageRetry = uiState.map { it.imageRetry }.distinctUntilChanged()
     val pendingImageLimitReached = uiState.map { it.pendingImageLimitReached }.distinctUntilChanged()
     private val taskId = uiState.map { it.taskId }.distinctUntilChanged()
     private val taskMutationFailureEvents = TaskMutationFailureEventStore()
@@ -144,11 +147,16 @@ class TaskFormViewModel(
     val categorySearchQuery = categoryPicker.categorySearchQuery
     val categoryCreationState = categoryPicker.creationState
     private val creationRevision = MutableStateFlow(0L)
-    val categoryCreation = categoryCreationState.map { TaskFormCategoryCreation(it, creationRevision.value) }
+    val categoryCreation = combine(categoryCreationState, creationRevision) { creation, rev ->
+        TaskFormCategoryCreation(creation, rev)
+    }
 
     private val readGeneration = MutableStateFlow(0L)
     private val openingBoundary = accountBoundaryExecutor?.captureForegroundBoundary()
     private val keepDeletedDraft = openingBoundary?.mode?.isRemote == true
+    private var openingTaskId: String? = null
+    private var openingReady: TaskFormDestinationState.Ready? = null
+    private var retainedReady: TaskFormDestinationState.Ready? = null
 
     private fun isOpeningBoundaryCurrent() = accountBoundaryExecutor == null ||
         openingBoundary != null && accountBoundaryExecutor.captureForegroundBoundary() == openingBoundary
@@ -156,25 +164,32 @@ class TaskFormViewModel(
     @OptIn(ExperimentalCoroutinesApi::class)
     val destinationState: StateFlow<TaskFormDestinationState> = taskId.flatMapLatest { id ->
         if (id == null) return@flatMapLatest flowOf(TaskFormDestinationState.Loading)
-        var opening: TaskFormDestinationState.Ready? = null
-        var retained: TaskFormDestinationState.Ready? = null
+        if (openingTaskId != id) {
+            openingTaskId = id
+            openingReady = null
+            retainedReady = null
+        }
         readGeneration.flatMapLatest {
             flow { emitAll(observeTaskByIdUseCase.forEditor(id)) }
                 .map<TaskEditorSnapshot?, TaskFormDestinationState> { snapshot ->
                     if (!isOpeningBoundaryCurrent()) return@map TaskFormDestinationState.Missing
                     val ready = snapshot?.let {
-                        TaskFormDestinationState.Ready(it.task, storedRange = it.storedRange)
-                    } ?: opening?.afterDeletion()
-                    if (keepDeletedDraft && opening == null) opening = ready
-                    retained = ready
+                        TaskFormDestinationState.Ready(
+                            it.task,
+                            storedRange = it.storedRange,
+                            completedAtUtc = it.completedAtUtc,
+                        )
+                    } ?: openingReady?.afterDeletion()
+                    if (keepDeletedDraft && openingReady == null) openingReady = ready
+                    retainedReady = ready
                     ready ?: TaskFormDestinationState.Missing
                 }
                 .onStart {
-                    emit(retained ?: TaskFormDestinationState.Loading)
+                    emit(retainedReady ?: TaskFormDestinationState.Loading)
                 }
                 .catch { error ->
                     if (error is CancellationException) throw error
-                    emit(retained?.copy(readFailed = true)
+                    emit(retainedReady?.copy(readFailed = true)
                         ?: TaskFormDestinationState.ReadError)
                 }
         }.buffer(0)
@@ -341,13 +356,11 @@ class TaskFormViewModel(
         var update = form
         if (retry != null) {
             val current = observeTaskByIdUseCase(id).first()
-            if (current != null && !current.isDeleted) {
-                if (retry.matches(form)) {
-                    finishImages(retry.committedTask, form, retry.warning)
-                    return
-                }
-                update = retry.updateAfterCommit(form)
+            if (current != null && !current.isDeleted && retry.matches(form)) {
+                finishImages(retry.committedTask, form, retry.warning, retry.committedSnapshot)
+                return
             }
+            update = retry.updateAfterCommit(form)
         }
         val committed = updateTaskAction(id, TaskWriteIntent.FormUpdate(update))
         handleFormWrite(id, form, committed, update)
@@ -366,7 +379,9 @@ class TaskFormViewModel(
                     pendingFormCompletion = PendingFormCompletion(taskId, proposed, result.expectedOccurrence),
                 )
             }
-            is TaskWriteResult.Updated -> finishImages(result.task, formData, committed.postCommitWarning)
+            is TaskWriteResult.Updated -> finishImages(
+                result.task, formData, committed.postCommitWarning, result.committedSnapshot,
+            )
             TaskWriteResult.DraftRetained -> finish(TaskFormSaveEvent.DraftRetained())
             TaskWriteResult.StaleOccurrence -> finish(TaskFormSaveEvent.StaleOccurrence(formData))
             TaskWriteResult.Missing -> finish(TaskFormSaveEvent.Missing())
@@ -401,6 +416,7 @@ class TaskFormViewModel(
         task: Task,
         form: TaskFormData,
         warning: PostCommitWarning?,
+        committedSnapshot: TaskEditorSnapshot? = null,
     ) {
         if (task.isDeleted && form.pendingImages.isEmpty()) state.update { it.discardImages() }
         if (state.value.pendingImages.isEmpty()) {
@@ -410,7 +426,9 @@ class TaskFormViewModel(
         state.update {
             it.copy(
                 pendingFormCompletion = null,
-                imageRetry = TaskFormImageRetry(form.copy(pendingImages = emptyList()), task, warning),
+                imageRetry = TaskFormImageRetry(
+                    form.copy(pendingImages = emptyList()), task, warning, committedSnapshot,
+                ),
             )
         }
         var firstError: Throwable? = null

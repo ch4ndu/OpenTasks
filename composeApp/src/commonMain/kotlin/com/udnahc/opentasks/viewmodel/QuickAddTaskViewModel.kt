@@ -58,7 +58,9 @@ class QuickAddTaskViewModel(
     private val openingBoundary = accountBoundaryExecutor.captureForegroundBoundary()
     private val state = MutableStateFlow(stateFor("", emptySet()))
     val uiState = state.asStateFlow()
-    val saveEvent = uiState.map { it.saveEvent }.distinctUntilChanged()
+    val saveEvent: StateFlow<QuickAddTaskSaveEvent?> = uiState.map { it.saveEvent }
+        .distinctUntilChanged()
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), null)
 
     fun onIntent(intent: QuickAddTaskIntent.Action) {
         when (intent) {
@@ -115,13 +117,13 @@ class QuickAddTaskViewModel(
                 }
                 QuickAddOperation.Saved(QuickAddTaskSaveEvent.Saved(committed.value.id, committed.postCommitWarning))
             } catch (error: CancellationException) {
-                state.value = current.copy(operation = QuickAddOperation.Editing)
+                state.update { it.copy(operation = QuickAddOperation.Editing) }
                 throw error
             } catch (error: Exception) {
                 log.e(error) { "Failed to save a quick task" }
                 QuickAddOperation.Failed()
             }
-            state.value = current.copy(operation = outcome)
+            state.update { it.copy(operation = outcome) }
         }
     }
 

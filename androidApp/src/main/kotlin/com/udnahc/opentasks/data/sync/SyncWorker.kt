@@ -3,6 +3,7 @@ package com.udnahc.opentasks.data.sync
 import android.content.Context
 import androidx.work.CoroutineWorker
 import androidx.work.WorkerParameters
+import com.udnahc.opentasks.data.auth.AccountBoundaryRejectedException
 import com.udnahc.opentasks.data.auth.WidgetAccountGate
 import com.udnahc.opentasks.domain.action.reminder.RebuildReminderQueueAction
 import com.udnahc.opentasks.widget.CalendarWidget
@@ -59,10 +60,28 @@ class SyncWorker(
             Result.success()
         } catch (e: CancellationException) {
             throw e
-        } catch (_: Exception) {
-            log.e { "SyncWorker failed, retrying" }
-            Result.retry()
+        } catch (_: SyncAuthenticationRejectedException) {
+            log.d { "SyncWorker stopped after authentication rejection" }
+            Result.success()
+        } catch (_: AccountBoundaryRejectedException) {
+            log.d { "SyncWorker stopped after account boundary rejection" }
+            Result.success()
+        } catch (e: Exception) {
+            if (e.containsTerminalStopSignal()) {
+                log.d { "SyncWorker stopped after terminal auth/boundary rejection" }
+                Result.success()
+            } else {
+                log.e { "SyncWorker failed, retrying" }
+                Result.retry()
+            }
         }
+    }
+
+    private fun Throwable.containsTerminalStopSignal(visited: MutableSet<Throwable> = mutableSetOf()): Boolean {
+        if (!visited.add(this)) return false
+        if (this is SyncAuthenticationRejectedException || this is AccountBoundaryRejectedException) return true
+        if (cause?.containsTerminalStopSignal(visited) == true) return true
+        return suppressedExceptions.any { it.containsTerminalStopSignal(visited) }
     }
 
     companion object {

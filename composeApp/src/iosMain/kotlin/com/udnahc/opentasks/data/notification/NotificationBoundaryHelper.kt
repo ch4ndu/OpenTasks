@@ -48,6 +48,55 @@ object NotificationBoundaryHelper : KoinComponent {
         }
     }
 
+    /**
+     * Runs [onActive] or [onInactive] synchronously while holding the shared account mutation gate.
+     * Transient read failures or indeterminate states invoke neither callback so valid scheduled
+     * background work is never cancelled spuriously.
+     */
+    fun runWithinActiveBoundary(
+        onActive: (String, String) -> Unit,
+        onInactive: () -> Unit,
+    ) {
+        scope.launch {
+            try {
+                accountBoundaryExecutor.withActiveCacheBoundaryOrConfirmedInactive(
+                    onActive = { boundary ->
+                        onActive(boundary.accountId, boundary.boundaryEpoch.toString())
+                    },
+                    onConfirmedInactive = onInactive,
+                )
+            } catch (error: CancellationException) {
+                throw error
+            } catch (error: Exception) {
+                log.e(error) { "Unable to validate the account boundary for iOS background scheduling" }
+            }
+        }
+    }
+
+    /**
+     * Foreground account-state variant that never initiates restoration and serializes both
+     * active submission and confirmed-inactive cancellation under the account mutation gate.
+     */
+    fun runWithinForegroundBoundary(
+        onActive: (String, String) -> Unit,
+        onInactive: () -> Unit,
+    ) {
+        scope.launch {
+            try {
+                accountBoundaryExecutor.withForegroundBoundaryOrConfirmedInactive(
+                    onActive = { boundary ->
+                        onActive(boundary.accountId, boundary.boundaryEpoch.toString())
+                    },
+                    onConfirmedInactive = onInactive,
+                )
+            } catch (error: CancellationException) {
+                throw error
+            } catch (error: Exception) {
+                log.e(error) { "Unable to validate foreground boundary for iOS background scheduling" }
+            }
+        }
+    }
+
     fun validate(
         accountId: String?,
         boundaryEpoch: Long,

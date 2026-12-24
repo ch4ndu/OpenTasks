@@ -278,11 +278,11 @@ private fun ShortlistHeader(
                 Icon(
                     painter = painterResource(Res.drawable.ic_add),
                     contentDescription = null,
-                    tint = if (isReimagined) MaterialTheme.colorScheme.primary else PrimaryBlue,
+                    tint = MaterialTheme.colorScheme.primary,
                     modifier = Modifier.size(dimens.iconDefault),
                 )
                 Spacer(Modifier.width(dimens.spacerSmall))
-                Text(text = stringResource(Res.string.shortlist_choose_tasks), color = PrimaryBlue, maxLines = 1)
+                Text(text = stringResource(Res.string.shortlist_choose_tasks), color = MaterialTheme.colorScheme.primary, maxLines = 1)
             }
         }
     }
@@ -383,11 +383,11 @@ private fun DueOutsideCard(
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
             }
-            Text(text = stringResource(Res.string.shortlist_view_today), color = if (isReimagined) MaterialTheme.colorScheme.primary else PrimaryBlue)
+            Text(text = stringResource(Res.string.shortlist_view_today), color = MaterialTheme.colorScheme.primary)
             Icon(
                 painter = painterResource(Res.drawable.ic_chevron_right),
                 contentDescription = null,
-                tint = if (isReimagined) MaterialTheme.colorScheme.primary else PrimaryBlue,
+                tint = MaterialTheme.colorScheme.primary,
                 modifier = Modifier.size(dimens.iconDefault),
             )
         }

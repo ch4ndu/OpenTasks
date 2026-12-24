@@ -63,13 +63,26 @@ private fun weekDayIntent(
         putExtra(EXTRA_WIDGET_CALENDAR_DAY, day)
         if (accountId != null) putExtra(EXTRA_ACCOUNT_ID, accountId)
         putExtra(EXTRA_BOUNDARY_EPOCH, boundaryEpoch)
-        flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
+        flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP
     }
 
-private fun weekSettingsIntent(appWidgetId: Int): Intent =
+private fun weekSettingsIntent(
+    appWidgetId: Int,
+    accountId: String?,
+    boundaryEpoch: Long,
+): Intent =
     Intent().apply {
         component = ComponentName(PKG, "$PKG.widget.WeekWidgetSettingsActivity")
+        data = android.net.Uri.Builder()
+            .scheme("opentasks")
+            .authority("week-widget-settings")
+            .appendPath(appWidgetId.toString())
+            .appendPath(accountId.orEmpty())
+            .appendPath(boundaryEpoch.toString())
+            .build()
         putExtra(AppWidgetManager.EXTRA_APPWIDGET_ID, appWidgetId)
+        if (accountId != null) putExtra(EXTRA_ACCOUNT_ID, accountId)
+        putExtra(EXTRA_BOUNDARY_EPOCH, boundaryEpoch)
         flags = Intent.FLAG_ACTIVITY_NEW_TASK
     }
 
@@ -203,7 +216,7 @@ fun WeekWidgetContent(
                 ),
                 modifier = GlanceModifier
                     .padding(horizontal = 4.dp)
-                    .clickable(actionStartActivity(weekSettingsIntent(appWidgetId))),
+                    .clickable(actionStartActivity(weekSettingsIntent(appWidgetId, accountId, boundaryEpoch))),
             )
         }
 

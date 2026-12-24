@@ -12,10 +12,13 @@ import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
@@ -53,8 +56,11 @@ import opentasks.composeapp.generated.resources.ic_close
 import opentasks.composeapp.generated.resources.ic_dropdown
 import opentasks.composeapp.generated.resources.ic_more_vert
 import opentasks.composeapp.generated.resources.ic_settings
+import opentasks.composeapp.generated.resources.loading
 import opentasks.composeapp.generated.resources.more
 import opentasks.composeapp.generated.resources.ok
+import opentasks.composeapp.generated.resources.retry
+import opentasks.composeapp.generated.resources.saved_items_load_failed
 import opentasks.composeapp.generated.resources.settings
 import org.jetbrains.compose.resources.DrawableResource
 import org.jetbrains.compose.resources.painterResource
@@ -226,9 +232,13 @@ internal fun PrimaryDialogTextButton(
     text: String,
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
+    enabled: Boolean = true,
 ) {
-    TextButton(onClick = onClick, modifier = modifier) {
-        Text(text = text, color = PrimaryBlue)
+    TextButton(onClick = onClick, enabled = enabled, modifier = modifier) {
+        Text(
+            text = text,
+            color = if (enabled) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+        )
     }
 }
 
@@ -270,6 +280,99 @@ internal fun DialogOkTextButton(
     )
 }
 
+@Composable
+internal fun InlineReadStatus(
+    isLoading: Boolean,
+    isError: Boolean,
+    onRetry: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    if (!isLoading && !isError) return
+    Row(
+        modifier = modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(
+            text = stringResource(if (isError) Res.string.saved_items_load_failed else Res.string.loading),
+            style = MaterialTheme.typography.bodyMedium,
+            modifier = Modifier.weight(1f),
+        )
+        if (isError) {
+            TextButton(onClick = onRetry) {
+                Text(stringResource(Res.string.retry))
+            }
+        }
+    }
+}
+
+@Composable
+internal fun ConfirmDestructiveDialog(
+    title: String,
+    message: String,
+    confirmLabel: String,
+    onConfirm: () -> Unit,
+    onDismiss: () -> Unit,
+    enabled: Boolean = true,
+    confirmEnabled: Boolean = enabled,
+    dismissEnabled: Boolean = enabled,
+) {
+    androidx.compose.material3.AlertDialog(
+        onDismissRequest = { if (dismissEnabled) onDismiss() },
+        properties = androidx.compose.ui.window.DialogProperties(
+            dismissOnBackPress = dismissEnabled,
+            dismissOnClickOutside = dismissEnabled,
+        ),
+        title = { Text(title) },
+        text = { Text(message) },
+        confirmButton = {
+            TextButton(onClick = onConfirm, enabled = confirmEnabled) {
+                Text(confirmLabel, color = MaterialTheme.colorScheme.error)
+            }
+        },
+        dismissButton = {
+            DialogCancelTextButton(onClick = onDismiss, enabled = dismissEnabled)
+        },
+    )
+}
+
+@Composable
+internal fun <T> SingleChoicePickerDialog(
+    title: String,
+    options: List<T>,
+    selected: T,
+    label: @Composable (T) -> String,
+    onSelect: (T) -> Unit,
+    onDismiss: () -> Unit,
+    useRadio: Boolean = false,
+    leadingContent: (@Composable (T) -> Unit)? = null,
+) {
+    androidx.compose.material3.AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(title) },
+        text = {
+            Column(modifier = Modifier.verticalScroll(rememberScrollState())) {
+                options.forEach { option ->
+                    if (useRadio) {
+                        RadioOptionRow(
+                            label = label(option),
+                            isSelected = option == selected,
+                            onClick = { onSelect(option) },
+                        )
+                    } else {
+                        SelectedOptionRow(
+                            label = label(option),
+                            isSelected = option == selected,
+                            onClick = { onSelect(option) },
+                            leadingContent = leadingContent?.let { content -> { content(option) } },
+                        )
+                    }
+                }
+            }
+        },
+        confirmButton = { DialogCancelTextButton(onClick = onDismiss) },
+    )
+}
+
 // ── Empty placeholder ────────────────────────────────────────────────────────
 
 /**
@@ -282,16 +385,26 @@ internal fun DialogOkTextButton(
 fun EmptyPlaceholder(
     text: String,
     modifier: Modifier = Modifier,
+    actionLabel: String? = null,
+    onAction: (() -> Unit)? = null,
 ) {
     Box(
         modifier = modifier,
         contentAlignment = Alignment.Center,
     ) {
-        Text(
-            text = text,
-            style = MaterialTheme.typography.bodyLarge,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-        )
+        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+            Text(
+                text = text,
+                style = MaterialTheme.typography.bodyLarge,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            if (actionLabel != null && onAction != null) {
+                Spacer(Modifier.height(OpenTasksTheme.dimens.spacerMedium))
+                TextButton(onClick = onAction) {
+                    Text(actionLabel)
+                }
+            }
+        }
     }
 }
 

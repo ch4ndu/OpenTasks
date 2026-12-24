@@ -50,7 +50,6 @@ import com.udnahc.opentasks.domain.usecase.task.calendarTaskPrefix
 import com.udnahc.opentasks.ui.theme.isReimagined
 import androidx.compose.material3.CircularProgressIndicator
 import com.udnahc.opentasks.ui.theme.OpenTasksTheme
-import com.udnahc.opentasks.ui.theme.PrimaryBlue
 import com.udnahc.opentasks.viewmodel.CalendarPagerAnchor
 import com.udnahc.opentasks.ui.theme.priorityColor
 import opentasks.composeapp.generated.resources.Res
@@ -262,7 +261,7 @@ private fun StackedMonthEvents(
                             .then(
                                 if (isSelected) {
                                     Modifier.background(
-                                        (if (isReimagined) MaterialTheme.colorScheme.primary else PrimaryBlue).copy(alpha = 0.25f),
+                                        MaterialTheme.colorScheme.primary.copy(alpha = 0.25f),
                                         RoundedCornerShape(
                                             topStart = 0.dp,
                                             topEnd = 0.dp,
@@ -481,7 +480,7 @@ private fun WeekRowContent(
                     .fillMaxHeight()
                     .then(
                         if (isSelected) {
-                            val color = if (isReimagined) MaterialTheme.colorScheme.primary else PrimaryBlue
+                            val color = MaterialTheme.colorScheme.primary
                             Modifier.drawWithCache {
                                 val shape = RoundedCornerShape(
                                     topStart = dimens.cornerLarge,
@@ -502,7 +501,7 @@ private fun WeekRowContent(
                 // Day number
                 val textColor = when {
                     isSelected -> if (isReimagined) MaterialTheme.colorScheme.onPrimary else Color.White
-                    isToday -> (if (isReimagined) MaterialTheme.colorScheme.primary else PrimaryBlue)
+                    isToday -> MaterialTheme.colorScheme.primary
                     day.isCurrentMonth -> MaterialTheme.colorScheme.onBackground
                     else -> MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.4f)
                 }
@@ -513,7 +512,7 @@ private fun WeekRowContent(
                         .then(
                             when {
                                 isSelected && hasSelection -> Modifier.background(
-                                    (if (isReimagined) MaterialTheme.colorScheme.primary else PrimaryBlue), CircleShape
+                                    MaterialTheme.colorScheme.primary, CircleShape
                                 )
 
                                 isToday -> Modifier.background(

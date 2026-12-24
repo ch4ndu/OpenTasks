@@ -42,7 +42,6 @@ import com.udnahc.opentasks.domain.usecase.task.EMPTY_CALENDAR_DAY_PROJECTION
 import com.udnahc.opentasks.domain.usecase.task.calendarTaskPrefix
 import com.udnahc.opentasks.ui.theme.isReimagined
 import com.udnahc.opentasks.ui.theme.OpenTasksTheme
-import com.udnahc.opentasks.ui.theme.PrimaryBlue
 import opentasks.composeapp.generated.resources.Res
 import opentasks.composeapp.generated.resources.calendar_overflow
 import org.jetbrains.compose.resources.stringResource
@@ -203,7 +202,7 @@ internal fun WeekViewDayCell(
     }
     val textColor = when {
         isSelected -> if (isReimagined) MaterialTheme.colorScheme.onPrimary else Color.White
-        isToday -> (if (isReimagined) MaterialTheme.colorScheme.primary else PrimaryBlue)
+        isToday -> MaterialTheme.colorScheme.primary
         else -> MaterialTheme.colorScheme.onBackground
     }
 
@@ -219,7 +218,7 @@ internal fun WeekViewDayCell(
                 .fillMaxSize()
                 .then(
                     if (isSelected) Modifier.background(
-                        (if (isReimagined) MaterialTheme.colorScheme.primary else PrimaryBlue).copy(alpha = 0.25f),
+                        MaterialTheme.colorScheme.primary.copy(alpha = 0.25f),
                         RoundedCornerShape(
                             topStart = dimens.cornerLarge,
                             topEnd = dimens.cornerLarge,
@@ -236,7 +235,7 @@ internal fun WeekViewDayCell(
             Text(
                 text = calendarWeekdayShort(dayIndex),
                 style = MaterialTheme.typography.labelSmall,
-                color = if (isSelected) (if (isReimagined) MaterialTheme.colorScheme.primary else PrimaryBlue)
+                color = if (isSelected) MaterialTheme.colorScheme.primary
                 else MaterialTheme.colorScheme.onSurfaceVariant,
             )
             Spacer(Modifier.height(dimens.spacerSmall))
@@ -245,7 +244,7 @@ internal fun WeekViewDayCell(
                     .size(dimens.calendarWeekDayCircle)
                     .then(
                         when {
-                            isSelected -> Modifier.background((if (isReimagined) MaterialTheme.colorScheme.primary else PrimaryBlue), CircleShape)
+                            isSelected -> Modifier.background(MaterialTheme.colorScheme.primary, CircleShape)
                             isToday -> Modifier.background(
                                 MaterialTheme.colorScheme.surfaceVariant,
                                 CircleShape
@@ -339,7 +338,7 @@ internal fun WeekViewMiniCalendar(
                 text = "${calendarMonthNameShort(month)} $year",
                 style = MaterialTheme.typography.labelLarge,
                 fontWeight = FontWeight.SemiBold,
-                color = if (year == todayYear && month == todayMonth) (if (isReimagined) MaterialTheme.colorScheme.primary else PrimaryBlue)
+                color = if (year == todayYear && month == todayMonth) MaterialTheme.colorScheme.primary
                 else MaterialTheme.colorScheme.onBackground,
                 modifier = Modifier.padding(bottom = dimens.spacerTiny),
             )

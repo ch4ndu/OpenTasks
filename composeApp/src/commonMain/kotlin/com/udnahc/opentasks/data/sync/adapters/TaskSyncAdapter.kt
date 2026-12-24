@@ -67,21 +67,30 @@ internal class TaskSyncAdapter(database: AppDatabase) :
                 }
                 val prepared = local(pass) {
                     if (states.record(pass.owner, collectionName, task.id) != previous) return@local null
-                    val pending = journal.regroupPending(previous, edit)
+                    val regrouped = journal.regroupPending(previous, edit)
+                    val pending = journal.reconcileConfirmedCreditReview(regrouped)
                     val current = if (pending === previous) edit else pending.taskEdit() ?: return@local null
                     val ready = journal.preparePush(pending, current)
-                    val sent = journal.proposal(ready)
+                    val sent = journal.proposal(
+                        ready,
+                        preflightFutureSteps = ready.uncertainOperationId == null,
+                    )
                     // A superseded occurrence still needs one acknowledgement to restore the live schedule.
                     if (!sent.needsWrite && sent.review?.choices.isNullOrEmpty() && sent.result.conflict != null &&
                         sent.result.completion != CompletionDisposition.SUPERSEDED) {
                         return@local null
                     }
-                    val writes = if (sent.needsWrite) writes(key, sent) else emptyMap()
-                    // A review choice can change the event labels just before the first attempt.
-                    val state = if (sent.needsWrite && ready.uncertainOperationId == null) {
+                    val previousSubtasks = ready.taskHead()?.subtasks
+                    val writes = if (sent.needsWrite) writes(key, sent, previousSubtasks) else emptyMap()
+                    // A review choice can change the event labels just before the first attempt or no-write acknowledgement.
+                    val state = if (ready.uncertainOperationId == null) {
                         val chosen = sent.result.edit
-                        if (chosen.completion == current.completion && chosen.following == current.following) ready.attempt()
-                        else ready.withEdit(chosen).attempt()
+                        val updated = if (chosen.completion == current.completion && chosen.following == current.following) {
+                            ready
+                        } else {
+                            ready.withEdit(chosen)
+                        }
+                        if (sent.needsWrite) updated.attempt() else updated
                     } else ready
                     check(states.replaceRecord(pending, state))
                     Triple(state, sent, writes)
@@ -122,9 +131,14 @@ internal class TaskSyncAdapter(database: AppDatabase) :
         states.record(state.owner, collectionName, state.id) == state &&
             journal.activeReview(state.owner, state.id) == sent.review
 
-    private fun writes(key: FirebaseKey, sent: TaskProposal): Map<FirebaseKey, Map<String, JsonPrimitive>> {
+    private fun writes(
+        key: FirebaseKey,
+        sent: TaskProposal,
+        previousSubtasks: String?,
+    ): Map<FirebaseKey, Map<String, JsonPrimitive>> {
+        val allowLegacySubtasks = previousSubtasks != null && sent.record.subtasks == previousSubtasks
         val writes = linkedMapOf<FirebaseKey, Map<String, JsonPrimitive>>(
-            key to sent.record.writeFields(serializer, sent.pocketBase),
+            key to sent.record.writeFields(serializer, sent.pocketBase, allowLegacySubtasks),
         )
         sent.historyRecord?.let {
             val eventKey = FirebaseKey("task_completions", it.id)

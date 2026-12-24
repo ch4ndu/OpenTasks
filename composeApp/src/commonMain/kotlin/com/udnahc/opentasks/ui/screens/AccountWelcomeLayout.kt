@@ -24,6 +24,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.CornerRadius
@@ -151,6 +152,29 @@ private fun WelcomeMessage(centered: Boolean) {
 @Composable
 private fun WelcomeIllustration(modifier: Modifier) {
     val colors = MaterialTheme.colorScheme
+    val leafPath = remember {
+        Path().apply {
+            moveTo(59f, 170f)
+            cubicTo(32f, 166f, 24f, 143f, 29f, 133f)
+            cubicTo(48f, 135f, 59f, 151f, 59f, 170f)
+            moveTo(66f, 187f)
+            cubicTo(74f, 159f, 87f, 155f, 91f, 155f)
+            cubicTo(98f, 173f, 82f, 187f, 66f, 187f)
+            moveTo(72f, 200f)
+            cubicTo(43f, 204f, 30f, 189f, 30f, 180f)
+            cubicTo(50f, 177f, 65f, 188f, 72f, 200f)
+        }
+    }
+    val checkPaths = remember {
+        List(3) { row ->
+            val y = 79f + row * 43f
+            Path().apply {
+                moveTo(119f, y)
+                lineTo(126f, y + 7f)
+                lineTo(139f, y - 7f)
+            }
+        }
+    }
     Canvas(modifier) {
         val artworkScale = minOf(size.width / 320f, size.height / 240f)
         val offset = Offset((size.width - 320f * artworkScale) / 2f, (size.height - 240f * artworkScale) / 2f)
@@ -170,29 +194,13 @@ private fun WelcomeIllustration(modifier: Modifier) {
             }
             // A restrained sprig balances the papers without adding interactive semantics.
             drawLine(colors.onSurfaceVariant, Offset(77f, 207f), Offset(42f, 127f), 2f, StrokeCap.Round)
-            val leaf = Path().apply {
-                moveTo(59f, 170f)
-                cubicTo(32f, 166f, 24f, 143f, 29f, 133f)
-                cubicTo(48f, 135f, 59f, 151f, 59f, 170f)
-                moveTo(66f, 187f)
-                cubicTo(74f, 159f, 87f, 155f, 91f, 155f)
-                cubicTo(98f, 173f, 82f, 187f, 66f, 187f)
-                moveTo(72f, 200f)
-                cubicTo(43f, 204f, 30f, 189f, 30f, 180f)
-                cubicTo(50f, 177f, 65f, 188f, 72f, 200f)
-            }
-            drawPath(leaf, colors.onSurfaceVariant.copy(alpha = 0.75f))
+            drawPath(leafPath, colors.onSurfaceVariant.copy(alpha = 0.75f))
             rotate(6f, Offset(157f, 130f)) {
                 drawRoundRect(colors.surface, Offset(101f, 45f), Size(119f, 165f), CornerRadius(8f))
                 drawRoundRect(colors.onSurfaceVariant.copy(alpha = 0.35f), Offset(101f, 45f), Size(119f, 165f), CornerRadius(8f), style = Stroke(1.5f))
                 repeat(3) { row ->
                     val y = 79f + row * 43f
-                    val check = Path().apply {
-                        moveTo(119f, y)
-                        lineTo(126f, y + 7f)
-                        lineTo(139f, y - 7f)
-                    }
-                    drawPath(check, colors.primary, style = Stroke(4f, cap = StrokeCap.Round))
+                    drawPath(checkPaths[row], colors.primary, style = Stroke(4f, cap = StrokeCap.Round))
                     drawLine(colors.onSurfaceVariant.copy(alpha = 0.55f), Offset(153f, y), Offset(199f, y), 4f, StrokeCap.Round)
                     drawLine(colors.onSurfaceVariant.copy(alpha = 0.25f), Offset(153f, y + 10f), Offset(185f, y + 10f), 3f, StrokeCap.Round)
                 }

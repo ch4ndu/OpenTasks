@@ -241,72 +241,31 @@ private fun CategoryPickerRow(
     isSelected: Boolean,
     onClick: () -> Unit,
 ) {
-    val iconRes = if (category.icon == "inbox") {
-        Res.drawable.ic_inbox
-    } else {
-        Res.drawable.ic_list
-    }
-    SelectableIconRow(
-        iconRes = iconRes,
-        iconTint = if (isSelected) PrimaryBlue else MaterialTheme.colorScheme.onSurfaceVariant,
+    val dimens = OpenTasksTheme.dimens
+    val iconRes = categoryIconRes(category)
+    SelectedOptionRow(
         label = category.name,
-        labelColor = if (isSelected) PrimaryBlue else MaterialTheme.colorScheme.onSurface,
         isSelected = isSelected,
         onClick = onClick,
+        modifier = Modifier.padding(horizontal = dimens.paddingXLarge),
+        leadingContent = {
+            Icon(
+                painter = painterResource(iconRes),
+                contentDescription = null,
+                tint = if (isSelected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.size(dimens.iconXLarge),
+            )
+        },
     )
 }
 
 @Composable
-private fun SelectableIconRow(
-    iconRes: DrawableResource,
-    iconTint: Color,
-    label: String,
-    labelColor: Color,
-    isSelected: Boolean,
-    onClick: () -> Unit,
-) {
-    val dimens = OpenTasksTheme.dimens
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .clickable(onClick = onClick)
-            .padding(horizontal = dimens.paddingXLarge, vertical = dimens.paddingLarge),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        Icon(
-            painter = painterResource(iconRes),
-            contentDescription = null,
-            tint = iconTint,
-            modifier = Modifier.size(dimens.iconXLarge),
-        )
-        Spacer(Modifier.width(dimens.spacerXXLarge))
-        Text(
-            text = label,
-            style = MaterialTheme.typography.bodyLarge,
-            color = labelColor,
-            modifier = Modifier.weight(1f),
-        )
-        if (isSelected) {
-            Icon(
-                painter = painterResource(Res.drawable.ic_check),
-                contentDescription = null,
-                tint = PrimaryBlue,
-                modifier = Modifier.size(dimens.touchTargetSmall),
-            )
-        }
-    }
-}
-
-@Composable
 internal fun EditorReadStatus(state: EditorLoadState, onRetry: () -> Unit) {
-    when (state) {
-        EditorLoadState.LOADING -> Text(stringResource(Res.string.loading))
-        EditorLoadState.ERROR -> Row(verticalAlignment = Alignment.CenterVertically) {
-            Text(stringResource(Res.string.saved_items_load_failed), modifier = Modifier.weight(1f))
-            TextButton(onClick = onRetry) { Text(stringResource(Res.string.retry)) }
-        }
-        EditorLoadState.READY -> Unit
-    }
+    InlineReadStatus(
+        isLoading = state == EditorLoadState.LOADING,
+        isError = state == EditorLoadState.ERROR,
+        onRetry = onRetry,
+    )
 }
 
 @Composable
@@ -360,7 +319,7 @@ internal fun AddCategoryDialog(
             ) {
                 Text(
                     text = stringResource(if (busy) Res.string.loading else Res.string.ok),
-                    color = PrimaryBlue,
+                    color = MaterialTheme.colorScheme.primary,
                 )
             }
         },

@@ -43,10 +43,12 @@ class ImportCsvTasksAction(
                 for (csvTask in tasks) {
                     val identity = identityBatch.nextCsv(csvTask)
                     if (taskRepository.getTaskByExternalId(identity.canonicalId) != null) continue
-                    val legacyMatch = identity.legacyAlias !in consumedLegacyAliases &&
-                            taskRepository.getTaskByExternalId(identity.legacyAlias) != null
+                    val alias = identity.legacyAlias
+                    val legacyMatch = alias != identity.canonicalId &&
+                        alias !in consumedLegacyAliases &&
+                        taskRepository.getTaskByExternalId(alias) != null
                     if (legacyMatch) {
-                        consumedLegacyAliases.add(identity.legacyAlias)
+                        consumedLegacyAliases.add(alias)
                         continue
                     }
 
@@ -102,7 +104,7 @@ class ImportCsvTasksAction(
         }
 
         val now = localNow()
-        val newCategory = Category(name = name, icon = "inbox", createdAt = now)
+        val newCategory = Category(name = name, icon = "inbox", createdAt = now, updatedAt = now)
         categoryRepository.insert(newCategory)
         cache[name] = newCategory.id
         return newCategory.id

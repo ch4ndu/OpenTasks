@@ -72,11 +72,25 @@ class CountdownViewModel(
     }.flowOn(Dispatchers.Default)
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), CountdownListState())
 
+    private val dateCache = mutableMapOf<String, Pair<Pair<Long, String>, String>>()
+
     val reimaginedState: StateFlow<CountdownListState<ReimaginedCountdownItem>> = combine(
         state,
         localDaySignal.formattingContexts { dateTimeFormatter.formattingContextKey },
-    ) { list, _ ->
+    ) { list, contextKey ->
+        val activeIds = HashSet<String>(list.items.size)
         val rows = list.items.sortedWith(compareBy({ abs(it.daysUntil) }, { it.countdown.id })).map { item ->
+            val id = item.countdown.id
+            activeIds.add(id)
+            val cacheKey = item.effectiveTargetDate to contextKey
+            val cached = dateCache[id]
+            val formattedDate = if (cached != null && cached.first == cacheKey) {
+                cached.second
+            } else {
+                dateTimeFormatter.formatDateWithYear(item.effectiveTargetDate).also {
+                    dateCache[id] = cacheKey to it
+                }
+            }
             val up = item.countdown.countingMode == CountingMode.COUNT_UP
             val days = item.daysUntil
             ReimaginedCountdownItem(
@@ -88,9 +102,10 @@ class CountdownViewModel(
                     days < 0 -> CountdownRelativeLabel.AGO
                     else -> CountdownRelativeLabel.LEFT
                 },
-                dateTimeFormatter.formatDateWithYear(item.effectiveTargetDate),
+                formattedDate,
             )
         }
+        dateCache.keys.retainAll(activeIds)
         CountdownListState(rows, list.hasStoredCountdowns, list.selectedFilter, list.loadState)
     }.flowOn(Dispatchers.Default)
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), CountdownListState())

@@ -42,6 +42,7 @@ import com.udnahc.opentasks.data.model.CountingMode
 import com.udnahc.opentasks.viewmodel.CountdownLoadState
 import com.udnahc.opentasks.ui.screens.ReimaginedReadStatus
 import com.udnahc.opentasks.ui.screens.OpenTasksBackButton
+import com.udnahc.opentasks.ui.screens.ConfirmDestructiveDialog
 import com.udnahc.opentasks.ui.screens.ModalBusyEffect
 import com.udnahc.opentasks.ui.screens.OpenTasksOverflowButton
 import com.udnahc.opentasks.ui.screens.OpenTasksTopBar
@@ -98,14 +99,28 @@ internal fun CountdownDetailContent(
     onRetryRead: () -> Unit = {},
     canMutate: Boolean = true,
 ) {
-    if (isReimagined && countdown != null) {
-        ReimaginedCountdownDetail(countdown, isBusy, onBack, onEdit, onDelete, onModalBusyChanged, readStatus, onRetryRead, canMutate)
+    if (isReimagined) {
+        if (countdown != null) {
+            ReimaginedCountdownDetail(countdown, isBusy, onBack, onEdit, onDelete, onModalBusyChanged, readStatus, onRetryRead, canMutate)
+        } else {
+            Column(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.surface)) {
+                OpenTasksTopBar(
+                    title = stringResource(Res.string.countdown_title),
+                    navigationIcon = { OpenTasksBackButton(onClick = { if (!isBusy) onBack() }) },
+                )
+                ReimaginedReadStatus(
+                    loading = readStatus == CountdownLoadState.LOADING,
+                    onRetry = onRetryRead,
+                )
+            }
+        }
         return
     }
     val mutationsEnabled = !isBusy && canMutate && readStatus == CountdownLoadState.READY
     val dimens = OpenTasksTheme.dimens
     var showMenu by remember(countdown?.countdown?.id, mutationsEnabled) { mutableStateOf(false) }
-    ModalBusyEffect(showMenu || isBusy, onModalBusyChanged)
+    var showDeleteConfirm by remember(countdown?.countdown?.id) { mutableStateOf(false) }
+    ModalBusyEffect(showMenu || showDeleteConfirm || isBusy, onModalBusyChanged)
 
     Box(
         modifier = Modifier
@@ -143,7 +158,7 @@ internal fun CountdownDetailContent(
                                 },
                                 onClick = {
                                     showMenu = false
-                                    if (mutationsEnabled) onDelete()
+                                    if (mutationsEnabled) showDeleteConfirm = true
                                 },
                             )
                         }
@@ -164,10 +179,10 @@ internal fun CountdownDetailContent(
                 val isCountUp = source.countingMode == CountingMode.COUNT_UP
                 val displayDays = abs(daysLeft)
                 val subtitlePrefix = when {
+                    daysLeft == 0 -> stringResource(Res.string.countdown_today_is)
                     isCountUp && daysLeft < 0 -> stringResource(Res.string.countdown_days_since)
                     isCountUp -> stringResource(Res.string.countdown_days_until)
-                    daysLeft < 0 -> stringResource(Res.string.countdown_days_since)
-                    daysLeft == 0 -> stringResource(Res.string.countdown_today_is)
+                    daysLeft < 0 -> stringResource(Res.string.countdown_days_ago)
                     else -> stringResource(Res.string.countdown_days_until)
                 }
                 val dateLabel = remember(countdown.effectiveDate) {
@@ -216,7 +231,7 @@ internal fun CountdownDetailContent(
                             text = if (daysLeft == 0) "0" else displayDays.toString(),
                             style = MaterialTheme.typography.displayLarge,
                             fontWeight = FontWeight.Bold,
-                            color = if (isReimagined) MaterialTheme.colorScheme.primary else PrimaryBlue,
+                            color = MaterialTheme.colorScheme.primary,
                             textAlign = TextAlign.Center,
                         )
 
@@ -245,6 +260,20 @@ internal fun CountdownDetailContent(
                 }
             }
         }
+    }
+    if (showDeleteConfirm) {
+        ConfirmDestructiveDialog(
+            title = stringResource(Res.string.countdown_delete_title),
+            message = stringResource(Res.string.countdown_delete_message),
+            confirmLabel = stringResource(Res.string.delete),
+            confirmEnabled = mutationsEnabled,
+            dismissEnabled = !isBusy,
+            onConfirm = {
+                showDeleteConfirm = false
+                onDelete()
+            },
+            onDismiss = { showDeleteConfirm = false },
+        )
     }
 }
 
@@ -328,13 +357,20 @@ private fun ReimaginedCountdownDetail(item: CountdownOccurrence, isBusy: Boolean
             }
         }
     }
-    if (confirmDelete) AlertDialog(
-        onDismissRequest = { if (!isBusy) confirmDelete = false },
-        title = { Text(stringResource(Res.string.countdown_delete_title)) },
-        text = { Text(stringResource(Res.string.countdown_delete_message)) },
-        confirmButton = { TextButton(onClick = { if (mutationsEnabled) { confirmDelete = false; onDelete() } }, enabled = mutationsEnabled) { Text(stringResource(Res.string.delete)) } },
-        dismissButton = { TextButton(onClick = { confirmDelete = false }, enabled = !isBusy) { Text(stringResource(Res.string.cancel)) } },
-    )
+    if (confirmDelete) {
+        ConfirmDestructiveDialog(
+            title = stringResource(Res.string.countdown_delete_title),
+            message = stringResource(Res.string.countdown_delete_message),
+            confirmLabel = stringResource(Res.string.delete),
+            confirmEnabled = mutationsEnabled,
+            dismissEnabled = !isBusy,
+            onConfirm = {
+                confirmDelete = false
+                onDelete()
+            },
+            onDismiss = { confirmDelete = false },
+        )
+    }
 }
 
 @Composable

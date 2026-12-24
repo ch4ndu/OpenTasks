@@ -22,8 +22,8 @@ class AddTaskAction(
     private val scheduleTaskRemindersAction: ScheduleTaskRemindersAction,
     private val rebuildReminderQueueAction: RebuildReminderQueueAction? = null,
     internal val accountBoundaryExecutor: AccountBoundaryExecutor? = null,
+    private val coordinator: TaskWriteCoordinator = TaskWriteCoordinator(repository),
 ) {
-    private val coordinator = TaskWriteCoordinator(repository)
 
     suspend operator fun invoke(
         title: String,
@@ -83,19 +83,8 @@ class AddTaskAction(
         )
         val persisted = coordinator.create(task)
         log.v { "Task created: id=${persisted.value.id}" }
-        val reminderWarning = if (rebuildReminderQueueAction != null) {
-            rebuildReminderQueueAction.afterRecordChangeResult(
-                scheduleDirectly = { scheduleTaskRemindersAction(persisted.value.id) },
-            )
-        } else {
-            try {
-                scheduleTaskRemindersAction(persisted.value.id)
-                null
-            } catch (error: kotlinx.coroutines.CancellationException) {
-                throw error
-            } catch (error: Exception) {
-                error
-            }
+        val reminderWarning = runTaskReminderMaintenance(rebuildReminderQueueAction) {
+            scheduleTaskRemindersAction(persisted.value.id)
         }
         persisted.withPostCommitWarning(reminderWarning, PostCommitWarningPhase.REMINDER_MAINTENANCE)
     }

@@ -84,6 +84,124 @@ class AccountBoundaryExecutor(
         block: suspend (AccountBoundary) -> T,
     ): T? = withRestoredBoundary(expectedAccountId, expectedBoundaryEpoch, true, block)
 
+    /**
+     * Runs [block] while holding the validated active-cache boundary gate, distinguishing confirmed
+     * inactivity from indeterminate read/restoration failures so background workers never drop
+     * successor scheduling silently on transient errors.
+     */
+    suspend fun <T> withActiveCacheBoundaryResult(
+        block: suspend (AccountBoundary) -> T,
+    ): ActiveBoundaryResult<T> {
+        val durable = try {
+            accountBoundaryGuard.activeBoundary()
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (error: Exception) {
+            return ActiveBoundaryResult.Indeterminate(error)
+        }
+        if (durable != null && accountRepository.sessionState.value.activeBindingOrNull() == null) {
+            try {
+                accountRepository.restoreForBoundary(durable)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                return ActiveBoundaryResult.Indeterminate(error)
+            }
+        }
+        return mutationGate.withExclusive {
+            val currentDurable = try {
+                accountBoundaryGuard.activeBoundary()
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                return@withExclusive ActiveBoundaryResult.Indeterminate(error)
+            }
+            if (currentDurable == null) {
+                return@withExclusive ActiveBoundaryResult.ConfirmedInactive
+            }
+            val session = accountRepository.sessionState.value
+            val live = session.activeBindingOrNull()?.takeIf { it.isValidActiveBinding() }?.asAccountBoundary()
+            when {
+                live == currentDurable -> ActiveBoundaryResult.Active(block(currentDurable))
+                session !is AccountSessionState.Restoring -> ActiveBoundaryResult.ConfirmedInactive
+                else -> ActiveBoundaryResult.Indeterminate()
+            }
+        }
+    }
+
+    /**
+     * Runs either [onActive] or [onConfirmedInactive] synchronously while holding the shared
+     * account mutation gate. Transient storage failures or indeterminate restoring states invoke
+     * neither callback so valid scheduled work is never cancelled spuriously.
+     */
+    suspend fun withActiveCacheBoundaryOrConfirmedInactive(
+        onActive: suspend (AccountBoundary) -> Unit,
+        onConfirmedInactive: suspend () -> Unit,
+    ) {
+        val durable = try {
+            accountBoundaryGuard.activeBoundary()
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            return
+        }
+        if (durable != null && accountRepository.sessionState.value.activeBindingOrNull() == null) {
+            try {
+                accountRepository.restoreForBoundary(durable)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                return
+            }
+        }
+        mutationGate.withExclusive {
+            val currentDurable = try {
+                accountBoundaryGuard.activeBoundary()
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                return@withExclusive
+            }
+            if (currentDurable == null) {
+                onConfirmedInactive()
+                return@withExclusive
+            }
+            val session = accountRepository.sessionState.value
+            val live = session.activeBindingOrNull()?.takeIf { it.isValidActiveBinding() }?.asAccountBoundary()
+            when {
+                live == currentDurable -> onActive(currentDurable)
+                session !is AccountSessionState.Restoring -> onConfirmedInactive()
+            }
+        }
+    }
+
+    /**
+     * Foreground account-state variant that never triggers restoration. Runs either [onActive] or
+     * [onConfirmedInactive] while holding the shared mutation gate, skipping cancellation on
+     * transient read errors or while initial restoration is still in progress.
+     */
+    suspend fun withForegroundBoundaryOrConfirmedInactive(
+        onActive: suspend (AccountBoundary) -> Unit,
+        onConfirmedInactive: suspend () -> Unit,
+    ) {
+        mutationGate.withExclusive {
+            val session = accountRepository.sessionState.value
+            if (session is AccountSessionState.Restoring) return@withExclusive
+            val currentDurable = try {
+                accountBoundaryGuard.activeBoundary()
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                return@withExclusive
+            }
+            val live = session.activeBindingOrNull()?.takeIf { it.isValidActiveBinding() }?.asAccountBoundary()
+            when {
+                live != null && currentDurable == live -> onActive(live)
+                live == null || currentDurable == null -> onConfirmedInactive()
+            }
+        }
+    }
+
     private suspend fun <T> withRestoredBoundary(
         accountId: String?,
         epoch: Long?,
@@ -123,6 +241,12 @@ class AccountBoundaryExecutor(
             null
         }
     }
+}
+
+sealed interface ActiveBoundaryResult<out T> {
+    data class Active<T>(val value: T) : ActiveBoundaryResult<T>
+    data object ConfirmedInactive : ActiveBoundaryResult<Nothing>
+    data class Indeterminate(val cause: Exception? = null) : ActiveBoundaryResult<Nothing>
 }
 
 class AccountBoundaryRejectedException : IllegalStateException(

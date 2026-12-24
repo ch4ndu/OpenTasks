@@ -25,7 +25,7 @@ actual val platformModule = module {
     }
     single<CalendarProvider> { IosCalendarProvider() }
     single<DateTimeTextFormatter> { LocalizedDateTimeFormatter() }
-    single { NotificationScheduler(get()) }
+    single { NotificationScheduler(get(), get()) }
     single { NotificationPermissionChecker() }
     single<AttachmentFileStorage> {
         PlatformAttachmentFileStorage(leaseRecorder = get<AttachmentFileLeaseRecorder>())

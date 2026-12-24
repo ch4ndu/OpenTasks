@@ -9,8 +9,10 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.IO
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
@@ -26,7 +28,7 @@ private val log = logging("TriggerSyncAction")
 class TriggerSyncAction internal constructor(
     private val syncService: SyncService,
     private val runSyncPass: suspend (SyncPassContext) -> Unit = { syncService.syncAll(it) },
-    coroutineDispatcher: CoroutineDispatcher = Dispatchers.Default,
+    coroutineDispatcher: CoroutineDispatcher = Dispatchers.IO,
     private val waitForDebounce: suspend (Long) -> Unit = { delay(it) },
     private val rebuildReminders: (suspend () -> Unit)? = null,
 ) : SyncTrigger {
@@ -35,6 +37,10 @@ class TriggerSyncAction internal constructor(
     private val scope = CoroutineScope(SupervisorJob() + coroutineDispatcher)
     private val debounceMutex = Mutex()
     private var pendingDelayJob: Job? = null
+
+    fun close() {
+        scope.cancel()
+    }
 
     val outcome: StateFlow<SyncOutcome> = syncService.outcome
 

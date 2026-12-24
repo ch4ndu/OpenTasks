@@ -116,30 +116,8 @@ class ScheduleTaskRemindersAction(
      * may represent a projected future instance while the stored deadline is
      * in the past. The bounded walk only authorizes exact recurrence members.
      */
-    fun isValidOccurrence(task: Task, occurrenceDeadlineUtcMillis: Long): Boolean {
-        val storedDeadline = task.deadline ?: return false
-        if (task.status == TaskStatus.DONE || task.isDeleted) return false
-        if (task.recurrenceType == RecurrenceType.NONE) {
-            return occurrenceDeadlineUtcMillis == storedDeadline
-        }
-        if (occurrenceDeadlineUtcMillis < storedDeadline) return false
-
-        var candidate = storedDeadline
-        repeat(MAX_OCCURRENCE_ADVANCES_PER_LOOKUP) {
-            if (candidate >= occurrenceDeadlineUtcMillis) {
-                return candidate == occurrenceDeadlineUtcMillis
-            }
-            val next = computeNextDeadlineUtc(
-                currentDeadlineUtcMillis = candidate,
-                recurrenceType = task.recurrenceType.name,
-                interval = task.recurrenceInterval,
-                anchorDay = task.recurrenceAnchorDay,
-            )
-            if (next <= candidate) return false
-            candidate = next
-        }
-        return false
-    }
+    fun isValidOccurrence(task: Task, occurrenceDeadlineUtcMillis: Long): Boolean =
+        isTaskOccurrence(task, occurrenceDeadlineUtcMillis)
 
     private suspend fun requestsForOccurrence(
         task: Task,
@@ -305,16 +283,23 @@ class ScheduleTaskRemindersAction(
         now: Long,
         afterOccurrenceDeadlineUtcMillis: Long?,
     ): Long? {
+        val duration = endDeadline?.let { it - storedDeadline }?.takeIf { it > 0L }
+        val hasEndReminder = duration != null && durationReminders.parseMinuteValues().any { it == -1 }
         var candidate = storedDeadline
-        repeat(MAX_OCCURRENCE_ADVANCES_PER_LOOKUP) {
-            val boundary = maxOf(now, afterOccurrenceDeadlineUtcMillis ?: Long.MIN_VALUE)
-            if (candidate > boundary) return candidate
-            candidate = computeNextDeadlineUtc(
+        for (attempt in 0 until MAX_OCCURRENCE_ADVANCES_PER_LOOKUP) {
+            val strictlyAfterPrevious = afterOccurrenceDeadlineUtcMillis == null ||
+                candidate > afterOccurrenceDeadlineUtcMillis
+            val hasFutureTrigger = candidate > now ||
+                (hasEndReminder && duration != null && candidate + duration > now)
+            if (strictlyAfterPrevious && hasFutureTrigger) return candidate
+            val next = computeNextDeadlineUtc(
                 currentDeadlineUtcMillis = candidate,
                 recurrenceType = recurrenceType.name,
                 interval = recurrenceInterval,
                 anchorDay = recurrenceAnchorDay,
             )
+            if (next <= candidate) break
+            candidate = next
         }
         log.w { "Skipped unbounded recurring task lookup for $id" }
         return null
@@ -383,4 +368,21 @@ internal fun legacyReminderTriggerUtcMillis(
     return LocalDateTime(startDate, deadlineLocal.time)
         .toInstant(timeZone)
         .toEpochMilliseconds()
+}
+
+internal fun isTaskOccurrence(
+    task: Task,
+    expected: Long,
+    advance: (Long, String, Int, Int?) -> Long = ::computeNextDeadlineUtc,
+): Boolean {
+    var candidate = task.deadline ?: return false
+    if (task.status == TaskStatus.DONE || task.isDeleted || expected <= 0L) return false
+    if (task.recurrenceType == RecurrenceType.NONE) return candidate == expected
+    repeat(MAX_OCCURRENCE_ADVANCES_PER_LOOKUP) {
+        if (candidate >= expected) return candidate == expected
+        val next = advance(candidate, task.recurrenceType.name, task.recurrenceInterval, task.recurrenceAnchorDay)
+        if (next <= candidate) return false
+        candidate = next
+    }
+    return false
 }

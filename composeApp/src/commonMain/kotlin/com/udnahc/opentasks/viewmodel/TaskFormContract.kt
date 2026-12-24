@@ -4,8 +4,8 @@ import com.udnahc.opentasks.data.attachment.AttachmentFilePolicy
 import com.udnahc.opentasks.data.attachment.PickedImage
 import com.udnahc.opentasks.data.model.Attachment
 import com.udnahc.opentasks.data.model.Task
+import com.udnahc.opentasks.data.model.TaskEditorSnapshot
 import com.udnahc.opentasks.data.model.TaskFormData
-import com.udnahc.opentasks.data.model.TaskStatus
 import com.udnahc.opentasks.data.repository.PostCommitWarning
 import com.udnahc.opentasks.domain.action.task.FormCompletionScope
 import com.udnahc.opentasks.domain.action.task.TaskWriteNormalizer
@@ -156,27 +156,36 @@ data class TaskFormImageRetry(
     val submitted: TaskFormData,
     val committedTask: Task,
     val warning: PostCommitWarning?,
+    val committedSnapshot: TaskEditorSnapshot? = null,
 ) {
-    internal fun matches(form: TaskFormData) = submitted == form.copy(pendingImages = emptyList())
+    // The picker must start from one committed occurrence before either time can be edited.
+    internal val editorForm = submitted.copy(
+        deadline = committedTask.deadline,
+        endDeadline = committedTask.endDeadline,
+        openingTask = committedTask,
+        openingRange = committedSnapshot?.storedRange,
+        openingCompletedAtUtc = committedSnapshot?.completedAtUtc,
+    )
+
+    internal fun matches(form: TaskFormData): Boolean {
+        val draft = form.copy(pendingImages = emptyList())
+        return draft == editorForm || draft == submitted
+    }
 
     // Compare new edits against the submitted fields still visible in the live editor.
     // Completion may have advanced the occurrence or cleared recurrence for the entire series.
     internal fun updateAfterCommit(form: TaskFormData): TaskFormData {
-        val advanced = submitted.status == TaskStatus.DONE && committedTask.status != TaskStatus.DONE
-        val baseline = submitted.copy(
-            status = if (advanced) committedTask.status else submitted.status,
-            deadline = if (advanced) committedTask.deadline else submitted.deadline,
-            endDeadline = if (advanced) committedTask.endDeadline else submitted.endDeadline,
+        val baseline = editorForm.copy(
+            status = committedTask.status,
             recurrence = committedTask.recurrenceType,
             openingTask = null,
         )
-        val sameRange = form.deadline == submitted.deadline && form.endDeadline == submitted.endDeadline
         return form.copy(
             status = if (form.status == submitted.status) baseline.status else form.status,
-            deadline = if (sameRange) baseline.deadline else form.deadline,
-            endDeadline = if (sameRange) baseline.endDeadline else form.endDeadline,
             recurrence = if (form.recurrence == submitted.recurrence) baseline.recurrence else form.recurrence,
             openingTask = TaskWriteNormalizer().overlayForm(committedTask, baseline),
+            openingRange = committedSnapshot?.storedRange,
+            openingCompletedAtUtc = committedSnapshot?.completedAtUtc,
         )
     }
 }

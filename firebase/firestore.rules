@@ -6,7 +6,9 @@ service cloud.firestore {
     }
 
     function validId(id) {
-      return id is string && id.size() <= 1500 && id.matches('[A-Za-z0-9_:-][A-Za-z0-9_.:-]*');
+      return id is string && id.size() <= 1500
+        && id.matches('[A-Za-z0-9_:-][A-Za-z0-9_.:-]*')
+        && id != '__' && id != '___' && !id.matches('__.*__');
     }
 
     function optionalTime(value) {
@@ -122,7 +124,7 @@ service cloud.firestore {
             && d.status in ['TODO', 'IN_PROGRESS', 'DONE'] && optionalTime(d.completedAt)
             && d.isStarred is bool && d.isShortlisted is bool && optionalText(d.section)
             && d.isUrgent is bool && d.isImportant is bool && validId(d.categoryId) && d.isAllDay is bool
-            && optionalText(d.sourceExternalId) && optionalText(d.sourceNoteId)
+            && optionalText(d.sourceExternalId) && (d.sourceNoteId == null || validId(d.sourceNoteId))
             && d.location is string && d.url is string && d.organizer is string && d.eventStatus is string
             && d.attendees is string && d.durationReminders is string && d.dateReminders is string
             && validId(d.lifecycleId) && (d.isDeleted || active('categories', d.categoryId))
@@ -148,16 +150,37 @@ service cloud.firestore {
             && ('importId' in d || (!d.isDeleted && pairedTask(d)));
         }
 
+        function validGeneration(value) {
+          return value is string && value.matches('[1-9][0-9]*')
+            && (value.size() < 19 || (value.size() == 19 && value <= '9223372036854775807'));
+        }
+
+        function validImageMeta(d) {
+          return d.fileName.matches('(?s).*[^\\s\\p{Z}\\x0b\\x1c-\\x1f\\x{FEFF}].*')
+            && d.fileSizeBytes > 0 && d.fileSizeBytes <= 5 * 1024 * 1024
+            && d.width > 0 && d.height > 0 && d.width <= 16384 && d.height <= 16384
+            && d.width * d.height <= 64000000
+            && d.mimeType.matches('image/(jpeg|png|webp)');
+        }
+
+        function emptyImageMeta(d) {
+          return d.fileName == '' && d.mimeType == ''
+            && d.fileSizeBytes == 0 && d.width == 0 && d.height == 0;
+        }
+
         function image(d) {
           return fields(d, ['ownerType', 'ownerId', 'kind', 'version', 'generation', 'mimeType', 'fileName',
               'fileSizeBytes', 'width', 'height', 'sortOrder'])
             && d.ownerType == 'task' && validId(d.ownerId) && d.kind == 'image'
-            && ((d.isDeleted && d.version == '' && d.generation == null)
-              || (validId(d.version) && d.generation is string && d.generation.matches('[1-9][0-9]*')))
-            && d.fileName is string && d.sortOrder is int
+            && d.fileName is string && d.fileName != '.' && d.fileName != '..'
+            && !d.fileName.matches('(?s).*[/\\\\\\x00-\\x1f\\x7f-\\x9f].*')
+            && d.sortOrder is int && d.sortOrder >= 0 && d.sortOrder <= 2147483647
             && d.width is int && d.height is int && d.fileSizeBytes is int && d.mimeType is string
-            && (d.isDeleted || (d.fileSizeBytes > 0 && d.fileSizeBytes <= 5 * 1024 * 1024
-              && d.mimeType.matches('image/(jpeg|png|webp)') && active('tasks', d.ownerId)));
+            && (d.isDeleted
+              ? ((d.version == '' && d.generation == null && (emptyImageMeta(d) || validImageMeta(d)))
+                || (validId(d.version) && validGeneration(d.generation) && validImageMeta(d)))
+              : (validId(d.version) && validGeneration(d.generation) && validImageMeta(d)
+                && active('tasks', d.ownerId)));
         }
 
         function valid(d) {
@@ -169,6 +192,7 @@ service cloud.firestore {
               (collection == 'attachments' && image(d)) ||
               (collection == 'categories' && fields(d, ['name', 'icon', 'sortOrder'])
                 && d.name is string && d.icon is string && d.sortOrder is int
+                && d.sortOrder >= -2147483648 && d.sortOrder <= 2147483647
                 && (id != '00000000-0000-0000-0000-000000000001' || !d.isDeleted)) ||
               (collection == 'tags' && fields(d, ['name', 'color'])
                 && d.name is string && optionalText(d.color)) ||

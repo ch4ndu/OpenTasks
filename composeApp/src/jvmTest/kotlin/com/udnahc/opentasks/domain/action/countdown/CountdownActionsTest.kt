@@ -1,9 +1,21 @@
 package com.udnahc.opentasks.domain.action.countdown
 
+import androidx.room.Room
+import androidx.sqlite.driver.bundled.BundledSQLiteDriver
+import com.udnahc.opentasks.data.auth.CacheBinding
+import com.udnahc.opentasks.data.auth.CacheMode
+import com.udnahc.opentasks.data.auth.MutexAccountMutationGate
+import com.udnahc.opentasks.data.database.AppDatabase
+import com.udnahc.opentasks.data.model.Countdown
 import com.udnahc.opentasks.data.model.RecurrenceType
+import com.udnahc.opentasks.data.model.SyncOwner
 import com.udnahc.opentasks.data.notification.NotificationScheduler
+import com.udnahc.opentasks.data.repository.CountdownRepositoryImpl
+import com.udnahc.opentasks.data.settings.RoomAccountStateStore
+import com.udnahc.opentasks.data.sync.SyncTrigger
 import com.udnahc.opentasks.testutil.FakeCountdownRepository
 import com.udnahc.opentasks.testutil.testCountdown
+import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.runTest
 import java.time.Instant
 import java.util.TimeZone
@@ -11,6 +23,7 @@ import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertNotEquals
+import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 class CountdownActionsTest {
@@ -67,5 +80,35 @@ class CountdownActionsTest {
         assertTrue(deleted.isDeleted)
         assertNotEquals(countdown.updatedAt, deleted.updatedAt)
         assertTrue(repository.updated.isEmpty())
+    }
+
+    @Test
+    fun repeatedCountdownDeleteNoOpDoesNotJournalPendingWorkOrTriggerSync() = runTest {
+        val dispatcher = StandardTestDispatcher(testScheduler)
+        val database = Room.inMemoryDatabaseBuilder<AppDatabase>().setDriver(BundledSQLiteDriver()).build()
+        try {
+            RoomAccountStateStore(database).writeCacheBinding(
+                CacheBinding("test-project", "test-project", "user", 1, 1L, CacheMode.FIREBASE),
+            )
+            var syncCalls = 0
+            val repo = CountdownRepositoryImpl(
+                countdownDao = database.countdownDao(),
+                syncTrigger = object : SyncTrigger { override suspend fun triggerSync() { syncCalls++ } },
+                ioDispatcher = dispatcher,
+                mutationGate = MutexAccountMutationGate(),
+                database = database,
+            )
+            val tombstone = Countdown("cd-tombstone", "Deleted Event", 1_700_000_000_000L, isSynced = true, isDeleted = true, createdAt = 100L, updatedAt = 200L)
+            database.countdownDao().insert(tombstone)
+            val owner = SyncOwner("test-project", "user", 1L)
+
+            repo.delete(tombstone)
+
+            assertEquals(0, syncCalls)
+            assertNull(database.syncStateDao().record(owner, "countdowns", tombstone.id))
+            assertEquals(0, database.syncStateDao().pendingCount(owner))
+        } finally {
+            database.close()
+        }
     }
 }

@@ -3,9 +3,11 @@ package com.udnahc.opentasks.viewmodel
 import androidx.lifecycle.viewModelScope
 import app.cash.turbine.ReceiveTurbine
 import app.cash.turbine.test
+import com.udnahc.opentasks.data.database.Converters
 import com.udnahc.opentasks.data.extensions.dayKey
 import com.udnahc.opentasks.data.extensions.MILLIS_PER_HOUR
 import com.udnahc.opentasks.data.extensions.startOfDayLocalMillis
+import com.udnahc.opentasks.data.model.CalendarListDisplayModePreference
 import com.udnahc.opentasks.data.model.Category
 import com.udnahc.opentasks.data.model.CalendarViewPreference
 import com.udnahc.opentasks.data.model.RecurrenceType
@@ -48,9 +50,11 @@ import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import kotlinx.datetime.LocalDate
+import kotlinx.serialization.SerializationException
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 
@@ -178,6 +182,19 @@ class CalendarViewModelProjectionTest : MainDispatcherRule() {
             assertEquals(2, subscriptions)
             cancelAndIgnoreRemainingEvents()
         }
+    }
+
+    @Test
+    fun roomStringListConverterRejectsBlankInputAndCalendarTimelineSkipsCategories() {
+        val converters = Converters()
+        assertEquals(emptyList(), converters.toStringList("[]"))
+        assertFailsWith<SerializationException> { converters.toStringList("") }
+        assertFailsWith<SerializationException> { converters.toStringList("   ") }
+
+        assertFalse(calendarUsesCategoryNames(CalendarViewPreference.LIST, reimagined = false, CalendarListDisplayModePreference.TIMELINE))
+        assertFalse(calendarUsesCategoryNames(CalendarViewPreference.LIST, reimagined = true, CalendarListDisplayModePreference.TIMELINE))
+        assertTrue(calendarUsesCategoryNames(CalendarViewPreference.LIST, reimagined = false, CalendarListDisplayModePreference.CARD))
+        assertTrue(calendarUsesCategoryNames(CalendarViewPreference.LIST, reimagined = true, CalendarListDisplayModePreference.CARD))
     }
 
     @Test

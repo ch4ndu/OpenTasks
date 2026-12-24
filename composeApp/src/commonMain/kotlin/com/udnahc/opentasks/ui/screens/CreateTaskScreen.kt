@@ -73,14 +73,15 @@ import com.udnahc.opentasks.data.model.AppConstants
 import com.udnahc.opentasks.data.model.Category
 import com.udnahc.opentasks.data.model.StoredTaskRange
 import com.udnahc.opentasks.data.model.RecurrenceType
+import com.udnahc.opentasks.data.model.SubtaskDecodeResult
 import com.udnahc.opentasks.data.model.SubtaskItem
 import com.udnahc.opentasks.data.model.Task
 import com.udnahc.opentasks.data.model.TaskFormData
 import com.udnahc.opentasks.data.model.TaskPriority
 import com.udnahc.opentasks.data.model.TaskStatus
 import com.udnahc.opentasks.data.model.checklistText
+import com.udnahc.opentasks.data.model.decodeSubtaskItems
 import com.udnahc.opentasks.data.model.reconcileChecklist
-import com.udnahc.opentasks.data.model.toSubtaskItems
 import com.udnahc.opentasks.data.model.toSubtasksJson
 import com.udnahc.opentasks.domain.action.task.FormCompletionScope
 import com.udnahc.opentasks.domain.action.task.RecoveredTask
@@ -137,7 +138,49 @@ import opentasks.composeapp.generated.resources.title_hint
 import org.jetbrains.compose.resources.painterResource
 import org.jetbrains.compose.resources.stringResource
 import kotlinx.datetime.LocalDate
+import kotlinx.datetime.TimeZone
 import opentasks.composeapp.generated.resources.weekly_with_day
+
+internal data class ResolvedTaskEditorText(
+    val content: String,
+    val subtasks: String,
+)
+
+internal fun resolveTaskEditorTextForSave(
+    preserveMalformedSubtasks: Boolean,
+    isSubtaskMode: Boolean,
+    subtasks: List<SubtaskItem>,
+    openingSubtasks: List<SubtaskItem> = emptyList(),
+    openedInSubtaskMode: Boolean = false,
+    seededSubtasks: String?,
+    initialContent: String,
+    initialHtml: String?,
+    currentHtml: String,
+): ResolvedTaskEditorText {
+    if (preserveMalformedSubtasks) {
+        val contentToSave = if (currentHtml == initialHtml) initialContent else currentHtml
+        return ResolvedTaskEditorText(
+            content = contentToSave,
+            subtasks = seededSubtasks.orEmpty(),
+        )
+    }
+    val nonBlankSubtasks = subtasks.filter { it.text.isNotBlank() }
+    val checklistUnchanged = isSubtaskMode && openedInSubtaskMode &&
+        openingSubtasks.isNotEmpty() && nonBlankSubtasks == openingSubtasks
+    if (checklistUnchanged) {
+        return ResolvedTaskEditorText(
+            content = initialContent,
+            subtasks = seededSubtasks.orEmpty(),
+        )
+    }
+    val subtasksToSave = if (isSubtaskMode) subtasks.toSubtasksJson() else ""
+    val contentToSave = when {
+        isSubtaskMode && subtasksToSave.isNotEmpty() && subtasksToSave == seededSubtasks -> initialContent
+        isSubtaskMode -> subtasks.checklistText()
+        else -> currentHtml.let { if (it == initialHtml) initialContent else it }
+    }
+    return ResolvedTaskEditorText(content = contentToSave, subtasks = subtasksToSave)
+}
 
 private fun <T : Enum<T>> enumStateSaver(
     entries: List<T>,
@@ -227,6 +270,9 @@ internal fun RecoveryTaskEditor(
             CreateTaskContent(
                 currentDate = currentDate,
                 recovery = request.copy,
+                storedRange = request.copy.draft.deadlineUtc?.let {
+                    StoredTaskRange(it, request.copy.draft.endDeadlineUtc)
+                },
                 recoveryFailed = state.actionFailed,
                 categories = categories,
                 formModel = form,
@@ -277,6 +323,7 @@ fun CreateTaskScreen(
     onOpenSourceNote: (() -> Unit)? = null,
     onExternalLaunchFailure: () -> Unit = {},
     storedRange: StoredTaskRange? = null,
+    openingCompletedAtUtc: Long? = null,
     formModel: TaskFormViewModel? = null,
     onImageGuardChanged: (Any, (() -> Boolean)?) -> Unit = { _, _ -> },
 ) {
@@ -295,6 +342,7 @@ fun CreateTaskScreen(
         initialYear = initialYear,
         editTask = editTask,
         storedRange = storedRange,
+        openingCompletedAtUtc = openingCompletedAtUtc,
         retainedFormData = retainedFormData,
         categories = categories,
         filteredCategories = filteredCategories,
@@ -357,6 +405,7 @@ internal fun CreateTaskContent(
     onOpenSourceNote: (() -> Unit)? = null,
     onExternalLaunchFailure: () -> Unit = {},
     storedRange: StoredTaskRange? = null,
+    openingCompletedAtUtc: Long? = null,
     recovery: RecoveredTask? = null,
     recoveryFailed: Boolean = false,
     formModel: TaskFormViewModel? = null,
@@ -382,9 +431,27 @@ internal fun CreateTaskContent(
     }
     val isNewTask = editTask == null && recovery == null
     val deletedWhileOpen = editTask?.isDeleted == true
-    val openingStart by rememberSaveable(stateKey) { mutableStateOf(storedRange?.startUtc) }
-    val openingEnd by rememberSaveable(stateKey) { mutableStateOf(storedRange?.endUtc) }
-    val openingRange = remember(stateKey) { openingStart?.let { StoredTaskRange(it, openingEnd) } }
+    val openingStart by rememberSaveable(stateKey) {
+        mutableStateOf(storedRange?.startUtc ?: retainedFormData?.openingRange?.startUtc)
+    }
+    val openingEnd by rememberSaveable(stateKey) {
+        mutableStateOf(storedRange?.endUtc ?: retainedFormData?.openingRange?.endUtc)
+    }
+    val retry = formModel?.let { model ->
+        model.imageRetry.collectAsState(initial = model.uiState.value.imageRetry).value
+    }?.takeIf { it.committedTask.id == openingTask?.id }
+    val retryForm = retry?.editorForm
+    val openingRange = if (retryForm != null) retryForm.openingRange else remember(stateKey) {
+        openingStart?.let { StoredTaskRange(it, openingEnd) }
+    }
+    val dateOpening = retryForm?.openingTask ?: openingTask ?: recovery?.task
+    val recoveryZone = remember(recovery?.projectedTimeZoneId) {
+        recovery?.projectedTimeZoneId?.let { TimeZone.of(it) }
+    }
+    val dateZone = recoveryZone ?: TimeZone.currentSystemDefault()
+    val openingCompletedAt by rememberSaveable(stateKey) {
+        mutableStateOf(openingCompletedAtUtc ?: retainedFormData?.openingCompletedAtUtc)
+    }
     val initialPriorityValue = seededFormData?.priority ?: initialPriority
     val initialRecurrenceValue = seededFormData?.recurrence ?: RecurrenceType.NONE
     val initialStatusValue = seededFormData?.status ?: TaskStatus.TODO
@@ -418,13 +485,21 @@ internal fun CreateTaskContent(
     var section by rememberSaveable(stateKey) { mutableStateOf(seededFormData?.section ?: "") }
     var showCategoryPicker by rememberSaveable(stateKey) { mutableStateOf(false) }
     var showPriorityMenu by remember { mutableStateOf(false) }
+    val openingSubtaskDecode = remember(stateKey) {
+        (seededFormData?.subtasks ?: "").decodeSubtaskItems()
+    }
+    val preserveMalformedSubtasks = openingSubtaskDecode is SubtaskDecodeResult.Malformed
+    val openingSubtasks = remember(stateKey) {
+        (openingSubtaskDecode as? SubtaskDecodeResult.Valid)?.items.orEmpty()
+    }
+    val openedInSubtaskMode = openingSubtasks.isNotEmpty()
     var isSubtaskMode by rememberSaveable(stateKey) {
-        mutableStateOf(seededFormData?.subtasks?.isNotBlank() == true)
+        mutableStateOf(openedInSubtaskMode)
     }
     var subtaskToggleCount by remember { mutableIntStateOf(0) }
     val subtasks = rememberSaveable(stateKey, saver = subtaskListSaver) {
         mutableStateListOf<SubtaskItem>().apply {
-            addAll(seededFormData?.subtasks?.toSubtaskItems().orEmpty())
+            addAll(openingSubtasks)
             if (isSubtaskMode && isEmpty()) add(SubtaskItem())
         }
     }
@@ -468,7 +543,7 @@ internal fun CreateTaskContent(
     fun busy() = saving() || imagePickerActions?.isBusy == true
     fun currentImages() = formModel?.uiState?.value?.pendingImages ?: pendingImages
     val picking = imagePickerActions?.isBusy == true
-    var showDateSheet by remember { mutableStateOf(false) }
+    var showDateSheet by rememberSaveable(stateKey) { mutableStateOf(false) }
     val dismissDateSheet = { showDateSheet = false }
     val guardPendingImages = confirmDiscardPendingImagesOnBack || deletedWhileOpen
     fun requestBack() {
@@ -503,20 +578,22 @@ internal fun CreateTaskContent(
     }
 
     PlatformBackHandler(
-        enabled = isSaving || picking || (guardPendingImages && pendingImages.isNotEmpty()),
+        enabled = isSaving || picking || showDateSheet || (guardPendingImages && currentImages().isNotEmpty()),
         onBack = { requestBack() },
     )
 
     // Date & Reminder state
-    var dateState by rememberSaveable(stateKey, saver = taskEditorDateStateSaver) {
-        mutableStateOf(
-            initialTaskEditorDateState(
-                formData = seededFormData,
-                initialDay = initialDay,
-                initialMonth = initialMonth,
-                initialYear = initialYear,
-            ),
-        )
+    var dateState by key(stateKey, retryForm?.deadline, retryForm?.endDeadline) {
+        rememberSaveable(saver = taskEditorDateStateSaver) {
+            mutableStateOf(
+                initialTaskEditorDateState(
+                    formData = retryForm ?: seededFormData,
+                    initialDay = initialDay,
+                    initialMonth = initialMonth,
+                    initialYear = initialYear,
+                ),
+            )
+        }
     }
     var dateReminders by rememberSaveable(stateKey) {
         val initial = seededFormData?.dateReminders.orEmpty()
@@ -549,6 +626,7 @@ internal fun CreateTaskContent(
     }
 
     fun toggleSubtaskMode() {
+        if (preserveMalformedSubtasks) return
         if (isSubtaskMode) {
             val text = subtasks.checklistText()
             // Leave the rich draft untouched when the projected lines did not change.
@@ -573,17 +651,22 @@ internal fun CreateTaskContent(
                 confirmSaveWithoutImages = true
                 return
             }
-            val subtasksToSave = if (isSubtaskMode) subtasks.toSubtasksJson() else ""
-            val contentToSave = when {
-                isSubtaskMode && subtasksToSave.isNotEmpty() && subtasksToSave == seededFormData?.subtasks -> initialContent
-                isSubtaskMode -> subtasks.checklistText()
-                else -> richTextState.toHtml().let { if (it == initialHtml) initialContent else it }
-            }
+            val resolvedText = resolveTaskEditorTextForSave(
+                preserveMalformedSubtasks = preserveMalformedSubtasks,
+                isSubtaskMode = isSubtaskMode,
+                subtasks = subtasks,
+                openingSubtasks = openingSubtasks,
+                openedInSubtaskMode = openedInSubtaskMode,
+                seededSubtasks = seededFormData?.subtasks,
+                initialContent = initialContent,
+                initialHtml = initialHtml,
+                currentHtml = richTextState.toHtml(),
+            )
             val result = buildTaskFormDataForSave(
                 draft = TaskFormData(
                     title = title,
-                    content = contentToSave,
-                    subtasks = subtasksToSave,
+                    content = resolvedText.content,
+                    subtasks = resolvedText.subtasks,
                     priority = priority,
                     isAllDay = isAllDay,
                     reminderDays = reminderDays,
@@ -599,11 +682,14 @@ internal fun CreateTaskContent(
                     dateReminders = dateReminders,
                     remindersEdited = remindersEdited,
                     pendingImages = if (withoutPendingImages) emptyList() else currentImages(),
-                    openingTask = openingTask,
+                    openingTask = retryForm?.openingTask ?: openingTask,
+                    openingCompletedAtUtc = if (retryForm != null) retryForm.openingCompletedAtUtc else openingCompletedAt,
                 ),
                 dateState = dateState,
                 status = status,
                 storedRange = openingRange,
+                opening = dateOpening,
+                zone = dateZone,
             )
             if (result is TaskFormBuildResult.Ready) onSave(result.formData)
         }
@@ -670,6 +756,7 @@ internal fun CreateTaskContent(
                 { selected -> if (!busy()) onShortlistChange(selected) }
             },
             isSubtaskMode = isSubtaskMode,
+            subtaskToggleEnabled = !preserveMalformedSubtasks,
             onToggleSubtaskMode = { toggleSubtaskMode() },
             onDone = { saveTask() },
             isSaving = isSaving,
@@ -679,7 +766,8 @@ internal fun CreateTaskContent(
         Column(
             modifier = Modifier
                 .weight(1f)
-                .then(if (isReimagined) Modifier.align(Alignment.CenterHorizontally).widthIn(max = dimens.writingMaxWidth).fillMaxWidth().verticalScroll(rememberScrollState()) else Modifier)
+                .then(if (isReimagined) Modifier.align(Alignment.CenterHorizontally).widthIn(max = dimens.writingMaxWidth).fillMaxWidth() else Modifier.fillMaxWidth())
+                .verticalScroll(rememberScrollState())
                 .padding(horizontal = dimens.paddingXLarge)
         ) {
             if (formModel != null) {
@@ -730,7 +818,7 @@ internal fun CreateTaskContent(
                 },
                 onClick = { if (!busy()) showDateSheet = true },
             )
-            if (!dateState.isValidRange(openingRange)) {
+            if (!dateState.isValidRange(openingRange, dateOpening, dateZone)) {
                 Text(
                     text = stringResource(Res.string.task_date_range_invalid),
                     color = MaterialTheme.colorScheme.error,
@@ -766,7 +854,7 @@ internal fun CreateTaskContent(
             }
 
             if (isSubtaskMode) {
-                Box(modifier = if (isReimagined) Modifier.height(dimens.minPagerHeight) else Modifier.defaultMinSize(minHeight = dimens.minPagerHeight)) {
+                Box(modifier = Modifier.height(dimens.minPagerHeight)) {
                     SubtaskList(
                         subtasks = subtasks,
                         onSubtaskTextChange = { id, text ->
@@ -805,10 +893,10 @@ internal fun CreateTaskContent(
                     richTextState = richTextState,
                     focusRequester = descriptionFocusRequester,
                     onFocused = { },
-                    modifier = if (isReimagined) Modifier.height(dimens.minPagerHeight) else Modifier.weight(1f),
+                    modifier = Modifier.defaultMinSize(minHeight = dimens.minPagerHeight),
                 )
             }
-            if (isReimagined) detailFields()
+            detailFields()
         }
 
         // Formatting toolbar -- only visible when NOT in subtask mode
@@ -818,8 +906,6 @@ internal fun CreateTaskContent(
                 modifier = Modifier.fillMaxWidth(),
             )
         }
-
-        if (!isReimagined) detailFields()
 
     }
 
@@ -857,6 +943,8 @@ internal fun CreateTaskContent(
                 currentDate = currentDate,
                 initialDate = dateState,
                 storedRange = openingRange,
+                opening = dateOpening,
+                zone = dateZone,
                 initialIsAllDay = isAllDay,
                 initialRecurrence = selectedRecurrence,
                 dateReminders = if (isNewTask && durationTab && dateReminders.isEmpty()) "0" else dateReminders,
@@ -1039,7 +1127,7 @@ private fun TaskTitleField(
             color = MaterialTheme.colorScheme.onBackground,
             fontWeight = FontWeight.Normal,
         ),
-        cursorBrush = SolidColor(if (isReimagined) MaterialTheme.colorScheme.primary else PrimaryBlue),
+        cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
         decorationBox = { innerTextField ->
             Box(
                 modifier = Modifier
@@ -1103,7 +1191,7 @@ private fun TaskRichDescriptionField(
             textStyle = (if (isReimagined) MaterialTheme.typography.bodyLarge else MaterialTheme.typography.bodySmall).copy(
                 color = MaterialTheme.colorScheme.onBackground,
             ),
-            cursorBrush = SolidColor(if (isReimagined) MaterialTheme.colorScheme.primary else PrimaryBlue),
+            cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
             modifier = Modifier
                 .fillMaxSize()
                 .focusRequester(focusRequester)
@@ -1129,6 +1217,7 @@ internal fun CreateTaskTopBar(
     isShortlistPending: Boolean = false,
     onShortlistChange: ((Boolean) -> Unit)? = null,
     isSubtaskMode: Boolean,
+    subtaskToggleEnabled: Boolean = true,
     onToggleSubtaskMode: () -> Unit,
     onDone: () -> Unit,
     isSaving: Boolean = false,
@@ -1152,9 +1241,9 @@ internal fun CreateTaskTopBar(
                     PriorityDropdown(showPriorityMenu, priority, { onShowPriorityMenu(false) }, onPrioritySelected)
                 }
                 Spacer(Modifier.width(d.paddingSmall))
-                androidx.compose.material3.FilterChip(selected = !isSubtaskMode, onClick = { if (isSubtaskMode) onToggleSubtaskMode() }, enabled = enabled, modifier = Modifier.heightIn(min = d.minimumInteractiveTargetSize), label = { Text(stringResource(Res.string.description_hint)) })
+                androidx.compose.material3.FilterChip(selected = !isSubtaskMode, onClick = { if (isSubtaskMode) onToggleSubtaskMode() }, enabled = enabled && subtaskToggleEnabled, modifier = Modifier.heightIn(min = d.minimumInteractiveTargetSize), label = { Text(stringResource(Res.string.description_hint)) })
                 Spacer(Modifier.width(d.paddingSmall))
-                androidx.compose.material3.FilterChip(selected = isSubtaskMode, onClick = { if (!isSubtaskMode) onToggleSubtaskMode() }, enabled = enabled, modifier = Modifier.heightIn(min = d.minimumInteractiveTargetSize), label = { Text(stringResource(Res.string.subtasks)) })
+                androidx.compose.material3.FilterChip(selected = isSubtaskMode, onClick = { if (!isSubtaskMode) onToggleSubtaskMode() }, enabled = enabled && subtaskToggleEnabled, modifier = Modifier.heightIn(min = d.minimumInteractiveTargetSize), label = { Text(stringResource(Res.string.subtasks)) })
                 if (onShortlistChange != null) {
                     Spacer(Modifier.width(d.paddingSmall))
                     androidx.compose.material3.FilterChip(selected = isShortlisted, onClick = { onShortlistChange(!isShortlisted) }, enabled = enabled && !isShortlistPending, modifier = Modifier.heightIn(min = d.minimumInteractiveTargetSize), label = { Text(stringResource(Res.string.shortlist)) })
@@ -1215,7 +1304,7 @@ internal fun CreateTaskTopBar(
                         contentDescription = stringResource(
                             if (isShortlisted) Res.string.shortlist_remove_from else Res.string.shortlist_add_to
                         ),
-                        tint = if (isShortlisted) PrimaryBlue else MaterialTheme.colorScheme.onSurfaceVariant,
+                        tint = if (isShortlisted) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                 }
             }
@@ -1228,11 +1317,11 @@ internal fun CreateTaskTopBar(
                     )
                 }
             }
-            IconButton(onClick = onToggleSubtaskMode, enabled = enabled) {
+            IconButton(onClick = onToggleSubtaskMode, enabled = enabled && subtaskToggleEnabled) {
                 Icon(
                     painter = painterResource(Res.drawable.ic_list),
                     contentDescription = stringResource(Res.string.subtasks),
-                    tint = if (isSubtaskMode) PrimaryBlue
+                    tint = if (isSubtaskMode) MaterialTheme.colorScheme.primary
                     else MaterialTheme.colorScheme.onSurfaceVariant,
                 )
             }
@@ -1247,26 +1336,16 @@ internal fun CreateTaskTopBar(
     )
 
     if (showDeleteConfirm && onDelete != null) {
-        AlertDialog(
-            onDismissRequest = { showDeleteConfirm = false },
-            title = { Text(stringResource(Res.string.delete_task_title)) },
-            text = { Text(stringResource(Res.string.delete_task_message)) },
-            confirmButton = {
-                TextButton(enabled = enabled, onClick = {
-                    showDeleteConfirm = false
-                    onDelete()
-                }) {
-                    Text(
-                        stringResource(Res.string.delete),
-                        color = MaterialTheme.colorScheme.error,
-                    )
-                }
+        ConfirmDestructiveDialog(
+            title = stringResource(Res.string.delete_task_title),
+            message = stringResource(Res.string.delete_task_message),
+            confirmLabel = stringResource(Res.string.delete),
+            enabled = enabled,
+            onConfirm = {
+                showDeleteConfirm = false
+                onDelete()
             },
-            dismissButton = {
-                TextButton(onClick = { showDeleteConfirm = false }) {
-                    Text(stringResource(Res.string.cancel))
-                }
-            },
+            onDismiss = { showDeleteConfirm = false },
         )
     }
 }
@@ -1333,18 +1412,21 @@ internal fun DateReminderRow(
                 DateReminderCompletionButton(isCompleted, onToggleComplete)
                 Spacer(Modifier.width(dimens.spacerXLarge))
                 // Build date string: e.g., "Next Fri, Mar 20, 1:00AM"
-                val fdow = dayOfWeekIndex(selectedYear, selectedMonth, 1)
+                val fdow = remember(selectedYear, selectedMonth) { dayOfWeekIndex(selectedYear, selectedMonth, 1) }
                 val dowName = dayOfWeekName(fdow, selectedDay)
                 val monthShort = monthNameShort(selectedMonth)
                 val hasEndDate = endDay > 0 && endMonth > 0 && endYear > 0
                 val isMultiDay = hasEndDate &&
                     (endDay != selectedDay || endMonth != selectedMonth || endYear != selectedYear)
+                val endFdow = remember(endYear, endMonth, isMultiDay) {
+                    if (isMultiDay) dayOfWeekIndex(endYear, endMonth, 1) else 0
+                }
                 val hasDuration = endHour >= 0 && (hasEndDate || durationReminders.isNotBlank())
                 val dateText = buildString {
                     append("$dowName, $monthShort $selectedDay")
                     if (isMultiDay && endYear != selectedYear) append(", $selectedYear")
                     if (isMultiDay) {
-                        val endDow = dayOfWeekName(dayOfWeekIndex(endYear, endMonth, 1), endDay)
+                        val endDow = dayOfWeekName(endFdow, endDay)
                         append(" – $endDow, ${monthNameShort(endMonth)} $endDay")
                         if (endYear != selectedYear) append(", $endYear")
                     }

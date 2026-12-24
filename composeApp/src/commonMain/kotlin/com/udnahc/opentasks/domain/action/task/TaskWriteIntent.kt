@@ -21,6 +21,9 @@ sealed interface TaskWriteIntent {
     data object Reopen : TaskWriteIntent
     data class CompleteOccurrence(val expectedOccurrence: Long) : TaskWriteIntent
     data class CompleteSeries(val expectedOccurrence: Long? = null) : TaskWriteIntent
-    data class NotificationMarkDone(val expectedOccurrence: Long? = null) : TaskWriteIntent
+    data class NotificationMarkDone(
+        val expectedOccurrence: Long? = null,
+        val expectedOccurrenceUtc: Long? = null,
+    ) : TaskWriteIntent
     data object Delete : TaskWriteIntent
 }

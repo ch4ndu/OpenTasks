@@ -62,8 +62,9 @@ object IcsGenerator {
         if (task.location.isNotBlank()) {
             sb.appendLine("LOCATION:${escapeIcs(task.location)}")
         }
-        if (task.url.isNotBlank()) {
-            sb.appendLine("URL:${task.url}")
+        val sanitizedUrl = task.url.replace("\r", "").replace("\n", "").trim()
+        if (sanitizedUrl.isNotEmpty()) {
+            sb.appendLine("URL:$sanitizedUrl")
         }
 
         sb.appendLine("STATUS:${if (task.status == TaskStatus.DONE) "CONFIRMED" else "TENTATIVE"}")

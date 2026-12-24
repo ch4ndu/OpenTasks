@@ -76,7 +76,9 @@ class PlatformAttachmentFileStorage(
         val documentDirectory = NSFileManager.defaultManager
             .URLsForDirectory(NSDocumentDirectory, NSUserDomainMask)
             .firstOrNull() as? NSURL
-        "${documentDirectory?.path ?: ""}/attachments/images"
+        val basePath = documentDirectory?.path?.takeIf { it.isNotBlank() }
+            ?: throw AttachmentFileOperationException()
+        "$basePath/attachments/images"
     }
 
     override suspend fun storePickedImage(image: PickedImage): StoredAttachmentFile =
@@ -100,10 +102,14 @@ class PlatformAttachmentFileStorage(
         }
 
     override suspend fun exists(path: String): Boolean =
-        NSFileManager.defaultManager.fileExistsAtPath(path)
+        withContext(ioDispatcher) {
+            NSFileManager.defaultManager.fileExistsAtPath(path)
+        }
 
     override suspend fun delete(path: String) {
-        NSFileManager.defaultManager.removeItemAtPath(path, null)
+        withContext(ioDispatcher) {
+            NSFileManager.defaultManager.removeItemAtPath(path, null)
+        }
     }
 
     override suspend fun clearAll() {
@@ -356,6 +362,6 @@ class PlatformAttachmentFileStorage(
 
     private companion object {
         const val JPEG_MIME_TYPE = "image/jpeg"
-        const val JPEG_QUALITY = 0.8
+        val JPEG_QUALITY: Double = AttachmentFilePolicy.QUALITY / 100.0
     }
 }

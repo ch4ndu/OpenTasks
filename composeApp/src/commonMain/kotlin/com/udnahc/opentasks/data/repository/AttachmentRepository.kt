@@ -10,6 +10,5 @@ interface AttachmentRepository {
     suspend fun getByIdAnyState(id: String): Attachment?
     suspend fun nextSortOrder(ownerType: String, ownerId: String, kind: String): Int
     suspend fun insert(attachment: Attachment): Long
-    suspend fun update(attachment: Attachment)
     suspend fun tombstone(id: String): Attachment?
 }

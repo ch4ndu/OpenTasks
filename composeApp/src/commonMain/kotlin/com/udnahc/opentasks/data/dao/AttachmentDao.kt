@@ -11,7 +11,6 @@ import com.udnahc.opentasks.data.model.Attachment
 import com.udnahc.opentasks.data.model.AttachmentFileCleanup
 import com.udnahc.opentasks.data.model.AttachmentSyncState
 import com.udnahc.opentasks.data.model.TaskImageSummaryRow
-import com.udnahc.opentasks.data.sync.RemoteMergeResult
 import kotlinx.coroutines.flow.Flow
 
 @Dao
@@ -28,134 +27,6 @@ interface AttachmentDao {
 
     @Upsert
     suspend fun upsert(attachment: Attachment)
-
-    @Transaction
-    suspend fun mergeRemoteIfNewer(remote: Attachment): RemoteMergeResult {
-        val local = findByIdAnyState(remote.id)
-        if (!remote.isDeleted && !hasActiveTask(remote.ownerId)) return RemoteMergeResult.MissingParent
-        if (local != null && (local.isDeleted || local.updatedAt >= remote.updatedAt)) return RemoteMergeResult.KeptLocal
-        upsert(remote)
-        return RemoteMergeResult.Applied
-    }
-
-    /**
-     * Download failure and policy state are derived from a remote row. Re-read
-     * the row inside the writer transaction so a newer local edit or tombstone
-     * keeps its metadata, ordering, ownership, and unsynced state.
-     */
-    @Transaction
-    suspend fun mergeRemoteWithRetainedFilesIfNewer(
-        remote: Attachment,
-        syncState: AttachmentSyncState,
-        lastSyncError: String,
-    ): RemoteMergeResult {
-        val local = findByIdAnyState(remote.id)
-        if (!remote.isDeleted && !hasActiveTask(remote.ownerId)) return RemoteMergeResult.MissingParent
-        if (local != null && (local.isDeleted || local.updatedAt >= remote.updatedAt)) return RemoteMergeResult.KeptLocal
-        upsert(
-            remote.retainingFileMetadataFrom(local).copy(
-                syncState = syncState,
-                lastSyncError = lastSyncError,
-                isSynced = false,
-            )
-        )
-        return RemoteMergeResult.Applied
-    }
-
-    /**
-     * A same-file retry may clear a download failure at an equal timestamp,
-     * but no other equal-timestamp local state may be replaced.
-     */
-    @Transaction
-    suspend fun mergeSameFileRemoteIfNewer(remote: Attachment): RemoteMergeResult {
-        val local = findByIdAnyState(remote.id)
-        if (!hasActiveTask(remote.ownerId)) return RemoteMergeResult.MissingParent
-        if (local?.isDeleted == true) return RemoteMergeResult.KeptLocal
-        val isRemoteDownloadRetry = local?.let {
-            !it.isDeleted &&
-                it.syncState == AttachmentSyncState.FAILED &&
-                (it.lastSyncError == "download_failed" || it.lastSyncError?.startsWith("download_http_") == true)
-        } == true
-        if (local != null && (local.updatedAt > remote.updatedAt ||
-                (local.updatedAt == remote.updatedAt && !isRemoteDownloadRetry))) {
-            return RemoteMergeResult.KeptLocal
-        }
-        upsert(
-            remote.retainingFileMetadataFrom(local).copy(
-                syncState = AttachmentSyncState.SYNCED,
-                lastSyncError = null,
-                isSynced = true,
-            )
-        )
-        return RemoteMergeResult.Applied
-    }
-
-    /** Returns the exact persisted predecessor whose files may be removed after commit. */
-    @Transaction
-    suspend fun mergeRemoteTombstoneIfNewer(remote: Attachment): AttachmentTombstoneMergeResult {
-        val local = findByIdAnyState(remote.id)
-        if (local != null && local.updatedAt >= remote.updatedAt) {
-            return AttachmentTombstoneMergeResult.KeptLocal
-        }
-        upsert(
-            local?.let {
-                remote.copy(
-                    localPath = it.localPath,
-                    thumbnailPath = it.thumbnailPath,
-                )
-            } ?: remote
-        )
-        return AttachmentTombstoneMergeResult.Applied(local)
-    }
-
-    /**
-     * The image bytes are written before this transaction.  Re-read the row at
-     * the writer boundary before making those paths visible so a concurrent
-     * local edit or tombstone wins and the caller can remove the unused files.
-     */
-    @Transaction
-    suspend fun installDownloadedRemoteIfNewer(
-        remote: Attachment,
-        basis: AttachmentDownloadInstallBasis? = null,
-    ): AttachmentDownloadInstallResult {
-        val local = findByIdAnyState(remote.id)
-        if (local?.isDeleted == true || basis != null && local != basis.expectedLocal ||
-            remote.isDeleted || !hasActiveTask(remote.ownerId)
-        ) {
-            return AttachmentDownloadInstallResult.KeptLocal
-        }
-        val isEqualTimestampDownloadRetry = local?.let {
-            !it.isDeleted && it.updatedAt == remote.updatedAt &&
-                it.syncState == com.udnahc.opentasks.data.model.AttachmentSyncState.FAILED &&
-                (it.lastSyncError == "download_failed" || it.lastSyncError?.startsWith("download_http_") == true)
-        } == true
-        val isEqualTimestampMissingFileRepair = local?.let {
-            basis?.allowsEqualTimestampRepair == true &&
-                it == basis.expectedLocal &&
-                it.canRepairEqualTimestampDownload(remote)
-        } == true
-        if (local != null && (local.updatedAt > remote.updatedAt ||
-                (local.updatedAt == remote.updatedAt &&
-                    !isEqualTimestampDownloadRetry &&
-                    !isEqualTimestampMissingFileRepair))) {
-            return AttachmentDownloadInstallResult.KeptLocal
-        }
-        val replacementPaths = setOf(remote.localPath, remote.thumbnailPath)
-        val predecessorCleanup = local
-            ?.let { listOf(it.localPath, it.thumbnailPath) }
-            .orEmpty()
-            .filter { it.isNotBlank() && it !in replacementPaths }
-            .distinct()
-            .map(::AttachmentFileCleanup)
-        if (predecessorCleanup.isNotEmpty()) {
-            upsertAttachmentFileCleanup(predecessorCleanup)
-        }
-        upsert(remote)
-        if (findByIdAnyState(remote.id) != remote) {
-            throw IllegalStateException("Attachment remote install verification failed")
-        }
-        return AttachmentDownloadInstallResult.Applied(local)
-    }
 
     @Upsert
     suspend fun upsertAttachmentFileCleanup(entries: List<AttachmentFileCleanup>)
@@ -294,65 +165,6 @@ interface AttachmentDao {
         expectedThumbnailPath: String,
     ): Int
 
-    @Query(
-        """
-        DELETE FROM attachments
-        WHERE id = :id
-            AND isDeleted = 1
-            AND updatedAt = :updatedAt
-            AND NOT EXISTS (SELECT 1 FROM record_sync_state WHERE collection = 'attachments' AND id = :id)
-            AND localPath = ''
-            AND thumbnailPath = ''
-        """
-    )
-    suspend fun hardDeleteNeverSyncedTombstoneIfUnchanged(
-        id: String,
-        updatedAt: Long,
-    ): Int
-
     @Query("DELETE FROM attachments")
     suspend fun deleteAll()
 }
-
-sealed interface AttachmentDownloadInstallResult {
-    data class Applied(val replaced: Attachment?) : AttachmentDownloadInstallResult
-    data object KeptLocal : AttachmentDownloadInstallResult
-}
-
-sealed interface AttachmentTombstoneMergeResult {
-    data class Applied(val replaced: Attachment?) : AttachmentTombstoneMergeResult
-    data object KeptLocal : AttachmentTombstoneMergeResult
-}
-
-private fun Attachment.retainingFileMetadataFrom(local: Attachment?): Attachment =
-    local?.let {
-        copy(
-            localPath = it.localPath,
-            thumbnailPath = it.thumbnailPath,
-            mimeType = it.mimeType,
-            fileName = it.fileName,
-            fileSizeBytes = it.fileSizeBytes,
-            width = it.width,
-            height = it.height,
-        )
-    } ?: this
-
-private fun Attachment.canRepairEqualTimestampDownload(remote: Attachment): Boolean =
-    !isDeleted &&
-        isSynced &&
-        syncState == AttachmentSyncState.SYNCED &&
-        remote.updatedAt == updatedAt &&
-        !remote.isDeleted &&
-        remote.remoteFileName?.isNotBlank() == true &&
-        remoteFileName == remote.remoteFileName &&
-        id == remote.id &&
-        ownerType == remote.ownerType &&
-        ownerId == remote.ownerId &&
-        kind == remote.kind &&
-        sortOrder == remote.sortOrder &&
-        createdAt == remote.createdAt
-
-data class AttachmentDownloadInstallBasis(
-    val expectedLocal: Attachment,
-    val allowsEqualTimestampRepair: Boolean,
-)

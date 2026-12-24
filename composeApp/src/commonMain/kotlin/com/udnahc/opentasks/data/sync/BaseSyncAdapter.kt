@@ -93,7 +93,7 @@ internal abstract class BaseSyncAdapter<R : SyncRecord>(
     protected val database: AppDatabase,
     final override val collectionName: String,
     protected val serializer: KSerializer<R>,
-    private val stateStore: AccountStateStore = RoomAccountStateStore(database),
+    protected val stateStore: AccountStateStore = RoomAccountStateStore(database),
 ) : FirebaseSyncAdapter {
     protected val states = database.syncStateDao()
 
@@ -101,6 +101,7 @@ internal abstract class BaseSyncAdapter<R : SyncRecord>(
     protected abstract suspend fun pending(): List<R>
     protected abstract suspend fun find(id: String): R?
     protected abstract suspend fun store(row: R, synced: Boolean)
+    protected open suspend fun store(owner: SyncOwner, row: R, synced: Boolean) = store(row, synced)
     protected abstract suspend fun markSeeded(row: R): Int
     protected open fun parents(row: R): Set<FirebaseKey> = emptySet()
 
@@ -189,7 +190,7 @@ internal abstract class BaseSyncAdapter<R : SyncRecord>(
             (confirming || snapshot(current, pocketBase) == received)) {
             check(markSeeded(current) == 1)
         } else {
-            store(winner, synced)
+            store(owner, winner, synced)
         }
         check(states.replaceRecord(old, if (synced) next else next.copy(
             original = state.original ?: next.acknowledgedSnapshot, pendingOperationId = uuid4(),

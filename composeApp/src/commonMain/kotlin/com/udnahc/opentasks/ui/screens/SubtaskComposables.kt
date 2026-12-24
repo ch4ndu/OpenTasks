@@ -49,7 +49,7 @@ internal fun SubtaskList(
     firstItemFocusRequester: FocusRequester? = null,
 ) {
     LazyColumn {
-        items(subtasks, key = { it.id }) { subtask ->
+        items(subtasks, key = { "subtask_item:${it.id}" }) { subtask ->
             SubtaskRow(
                 subtask = subtask,
                 onTextChange = { onSubtaskTextChange(subtask.id, it) },
@@ -115,7 +115,7 @@ private fun SubtaskRow(
                 onCheckedChange = null,
                 colors = CheckboxDefaults.colors(
                     uncheckedColor = MaterialTheme.colorScheme.onSurfaceVariant,
-                    checkedColor = PrimaryBlue,
+                    checkedColor = MaterialTheme.colorScheme.primary,
                 ),
                 modifier = Modifier.size(dimens.priorityIndicatorSize),
             )
@@ -125,7 +125,7 @@ private fun SubtaskRow(
             value = subtask.text,
             onValueChange = onTextChange,
             textStyle = MaterialTheme.typography.bodyMedium.copy(color = MaterialTheme.colorScheme.onBackground),
-            cursorBrush = SolidColor(PrimaryBlue),
+            cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
             modifier = Modifier.weight(1f)
                 .then(if (focusRequester != null) Modifier.focusRequester(focusRequester) else Modifier),
         )

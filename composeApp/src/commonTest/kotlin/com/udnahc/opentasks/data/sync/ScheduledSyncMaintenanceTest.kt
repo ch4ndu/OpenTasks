@@ -6,6 +6,7 @@ import com.udnahc.opentasks.data.auth.AccountBoundaryGuard
 import com.udnahc.opentasks.data.auth.AccountBoundaryRejectedException
 import com.udnahc.opentasks.data.auth.AccountSessionFreshness
 import com.udnahc.opentasks.data.auth.AccountSessionState
+import com.udnahc.opentasks.data.auth.ActiveBoundaryResult
 import com.udnahc.opentasks.data.auth.AuthenticatedAccount
 import com.udnahc.opentasks.data.auth.CacheBinding
 import com.udnahc.opentasks.data.auth.CacheMode
@@ -15,6 +16,10 @@ import com.udnahc.opentasks.data.auth.MutexAccountMutationGate
 import com.udnahc.opentasks.data.auth.WidgetFakeAccountStateStore
 import com.udnahc.opentasks.data.auth.asAccountBoundary
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.async
+import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -275,6 +280,93 @@ class ScheduledSyncMaintenanceTest {
         assertSame(networkFailure, thrown)
         assertEquals(listOf("reminders", "task-widget"), calls)
         assertEquals(listOf(maintenanceFailure, boundaryRejection), thrown.suppressedExceptions)
+    }
+
+    @OptIn(ExperimentalCoroutinesApi::class)
+    @Test
+    fun backgroundRefreshReschedulesBeforeCompletingEvenWhenBoundaryResolutionIsDelayed() = runTest {
+        val boundaryGate = CompletableDeferred<AccountBoundary?>()
+        val events = mutableListOf<String>()
+
+        val job = async {
+            val ran = executeBackgroundRefreshWithReschedule(
+                withActiveBoundaryAndReschedule = { scheduleNext ->
+                    val resolved = boundaryGate.await() ?: return@executeBackgroundRefreshWithReschedule null
+                    events += "boundary_held"
+                    scheduleNext()
+                    resolved
+                },
+                onActiveBoundary = { events += "rescheduled" },
+                runMaintenance = { events += "maintenance" },
+            )
+            events += "completed:$ran"
+        }
+        runCurrent()
+        assertEquals(emptyList(), events)
+
+        boundaryGate.complete(boundary)
+        job.await()
+        assertEquals(listOf("boundary_held", "rescheduled", "maintenance", "completed:true"), events)
+    }
+
+    @Test
+    fun backgroundRefreshResultRetriesIndeterminateAndPropagatesSchedulingFailure() = runTest {
+        val localBoundary = AccountBoundary("", "", LOCAL_CACHE_OWNER_ID, 0, 1L, CacheMode.LOCAL_ONLY)
+
+        var attempts = 0
+        var maintenanceRuns = 0
+        assertEquals(
+            BackgroundRefreshOutcome.EXECUTED,
+            executeBackgroundRefreshWithRescheduleResult(
+                withActiveBoundaryAndReschedule = { scheduleNext ->
+                    if (++attempts == 1) ActiveBoundaryResult.Indeterminate(IllegalStateException("transient"))
+                    else ActiveBoundaryResult.Active(localBoundary to scheduleNext())
+                },
+                onActiveBoundary = { true },
+                runMaintenance = { maintenanceRuns++ },
+            ),
+        )
+        assertEquals(2, attempts)
+        assertEquals(1, maintenanceRuns)
+
+        var persistentAttempts = 0
+        assertEquals(
+            BackgroundRefreshOutcome.FAILED,
+            executeBackgroundRefreshWithRescheduleResult(
+                withActiveBoundaryAndReschedule = {
+                    persistentAttempts++
+                    ActiveBoundaryResult.Indeterminate(IllegalStateException("still broken"))
+                },
+                onActiveBoundary = { true },
+                runMaintenance = { error("must not run maintenance") },
+            ),
+        )
+        assertEquals(2, persistentAttempts)
+
+        var scheduleFailMaintenance = 0
+        assertEquals(
+            BackgroundRefreshOutcome.FAILED,
+            executeBackgroundRefreshWithRescheduleResult(
+                withActiveBoundaryAndReschedule = { scheduleNext -> ActiveBoundaryResult.Active(localBoundary to scheduleNext()) },
+                onActiveBoundary = { false },
+                runMaintenance = { scheduleFailMaintenance++ },
+            ),
+        )
+        assertEquals(1, scheduleFailMaintenance)
+
+        var inactiveAttempts = 0
+        assertEquals(
+            BackgroundRefreshOutcome.CONFIRMED_INACTIVE,
+            executeBackgroundRefreshWithRescheduleResult(
+                withActiveBoundaryAndReschedule = {
+                    inactiveAttempts++
+                    ActiveBoundaryResult.ConfirmedInactive
+                },
+                onActiveBoundary = { error("must not schedule when inactive") },
+                runMaintenance = { error("must not run maintenance when inactive") },
+            ),
+        )
+        assertEquals(1, inactiveAttempts)
     }
 
     private suspend fun runMaintenance(

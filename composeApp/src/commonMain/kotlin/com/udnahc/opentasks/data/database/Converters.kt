@@ -15,7 +15,8 @@ class Converters {
     fun fromStringList(value: List<String>): String = kotlinx.serialization.json.Json.encodeToString(value)
 
     @TypeConverter
-    fun toStringList(value: String): List<String> = kotlinx.serialization.json.Json.decodeFromString(value)
+    fun toStringList(value: String): List<String> =
+        kotlinx.serialization.json.Json.decodeFromString(value)
 
 
     @TypeConverter

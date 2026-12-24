@@ -59,6 +59,7 @@ import com.udnahc.opentasks.ui.theme.PriorityLow
 import com.udnahc.opentasks.ui.theme.PriorityMedium
 import com.udnahc.opentasks.ui.theme.PriorityNone
 import com.udnahc.opentasks.viewmodel.MatrixIntent
+import com.udnahc.opentasks.viewmodel.MatrixSurface
 import com.udnahc.opentasks.viewmodel.MatrixState
 import com.udnahc.opentasks.viewmodel.MatrixViewModel
 import opentasks.composeapp.generated.resources.Res
@@ -104,7 +105,8 @@ fun EisenhowerMatrixScreen(
     val taskPendingSeriesChoice by viewModel.taskPendingSeriesChoice.collectAsState()
     ModalBusyEffect(taskPendingSeriesChoice != null, onModalBusyChanged)
 
-    val onComplete: (Task) -> Unit = { viewModel.onIntent(MatrixIntent.ToggleComplete(it)) }
+    val surface = if (isReimagined) MatrixSurface.REIMAGINED_OVERVIEW else MatrixSurface.CLASSIC_OVERVIEW
+    val onComplete: (Task) -> Unit = { viewModel.onIntent(MatrixIntent.ToggleComplete(it, surface = surface)) }
     val onRetry: () -> Unit = { viewModel.onIntent(MatrixIntent.Retry) }
     if (isReimagined) {
         val state by viewModel.reimaginedState.collectAsState()
@@ -134,7 +136,7 @@ fun EisenhowerMatrixScreen(
     }
 
     taskPendingSeriesChoice?.let { choice ->
-        TaskSeriesDialog(choice) { viewModel.onIntent(MatrixIntent.ResolveSeries(it)) }
+        TaskSeriesDialog(choice) { viewModel.onIntent(MatrixIntent.ResolveSeries(it, surface = surface)) }
     }
 
     TaskMutationFailureEffect(
