@@ -11,7 +11,6 @@ import com.udnahc.opentasks.ui.screens.ConflictReviewBanner
 import com.udnahc.opentasks.ui.screens.ConflictReviewSheet
 import com.udnahc.opentasks.ui.screens.LegacyBlockedScreen
 import com.udnahc.opentasks.ui.screens.RecoveryTaskEditor
-import opentasks.composeapp.generated.resources.countdown_new
 import opentasks.composeapp.generated.resources.note_new
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
@@ -155,8 +154,11 @@ import com.udnahc.opentasks.ui.screens.TaskFormCompletionDialog
 import com.udnahc.opentasks.ui.screens.TaskNotificationSheetHost
 import com.udnahc.opentasks.ui.screens.calendar.CalendarScreen
 import com.udnahc.opentasks.ui.screens.countdown.CountdownDetailScreen
+import com.udnahc.opentasks.ui.screens.TrackScreen
+import com.udnahc.opentasks.ui.screens.TrackSection
 import com.udnahc.opentasks.ui.screens.countdown.CountdownScreen
 import com.udnahc.opentasks.ui.screens.countdown.CreateCountdownScreen
+import com.udnahc.opentasks.ui.screens.habit.HabitsScreen
 import com.udnahc.opentasks.ui.screens.accountSessionRoute
 import com.udnahc.opentasks.ui.theme.isReimagined
 import com.udnahc.opentasks.ui.theme.WindowSizeCategory
@@ -183,6 +185,7 @@ import com.udnahc.opentasks.viewmodel.CountdownFormViewModel
 import com.udnahc.opentasks.viewmodel.CountdownDestinationState
 import com.udnahc.opentasks.viewmodel.CountdownMutationEvent
 import com.udnahc.opentasks.viewmodel.CountdownViewModel
+import com.udnahc.opentasks.viewmodel.HabitsViewModel
 import com.udnahc.opentasks.viewmodel.ImportCalendarViewModel
 import com.udnahc.opentasks.viewmodel.ImportCsvIntent
 import com.udnahc.opentasks.viewmodel.ImportCsvViewModel
@@ -233,7 +236,7 @@ import opentasks.composeapp.generated.resources.ic_grid_view
 import opentasks.composeapp.generated.resources.ic_note
 import opentasks.composeapp.generated.resources.ic_schedule
 import opentasks.composeapp.generated.resources.calendar
-import opentasks.composeapp.generated.resources.countdown_title
+import opentasks.composeapp.generated.resources.track
 import opentasks.composeapp.generated.resources.import_failed_generic
 import opentasks.composeapp.generated.resources.import_button
 import opentasks.composeapp.generated.resources.shared_content_invalid
@@ -248,6 +251,7 @@ import opentasks.composeapp.generated.resources.not_urgent_important
 import opentasks.composeapp.generated.resources.not_urgent_unimportant
 import opentasks.composeapp.generated.resources.open_settings
 import opentasks.composeapp.generated.resources.task_save_failed
+import opentasks.composeapp.generated.resources.habit_update_failed
 import opentasks.composeapp.generated.resources.task_update_failed
 import opentasks.composeapp.generated.resources.task_not_found
 import opentasks.composeapp.generated.resources.conflict_draft_retained
@@ -862,7 +866,7 @@ private fun MainScreen(
         1 -> Screen.TaskList
         2 -> Screen.Calendar
         3 -> Screen.Notes
-        4 -> Screen.Countdown
+        4 -> Screen.Track
         else -> Screen.Matrix
     }
     fun workspaceTabIndex(key: NavKey): Int = when (key) {
@@ -870,7 +874,7 @@ private fun MainScreen(
         Screen.TaskList -> 1
         Screen.Calendar -> 2
         Screen.Notes -> 3
-        Screen.Countdown -> 4
+        Screen.Track -> 4
         else -> -1
     }
     fun clearRetainedWorkspaceSource() {
@@ -934,6 +938,8 @@ private fun MainScreen(
     var showImportCalendar by rememberSaveable(binding.boundaryEpoch) { mutableStateOf(false) }
     var showImportIcs by rememberSaveable(binding.boundaryEpoch) { mutableStateOf(false) }
     var showImportCsv by rememberSaveable(binding.boundaryEpoch) { mutableStateOf(false) }
+    var trackSection by rememberSaveable(binding.boundaryEpoch) { mutableStateOf(TrackSection.HABITS) }
+    var habitCreationRequested by remember(binding.boundaryEpoch) { mutableStateOf(false) }
     var pendingTaskCreation by remember { mutableStateOf<Screen.CreateTask?>(null) }
     var sharedTaskReviewId by rememberSaveable(binding.boundaryEpoch) { mutableStateOf<Long?>(null) }
     var childModalBusyRoute by remember(binding.boundaryEpoch) { mutableStateOf<NavKey?>(null) }
@@ -963,6 +969,15 @@ private fun MainScreen(
     val checkNotificationPermissionUseCase = koinInject<CheckNotificationPermissionUseCase>()
     val taskReminderEligibilityUseCase = koinInject<TaskReminderEligibilityUseCase>()
     val snackbarScope = rememberCoroutineScope()
+    val habitUpdateFailed = stringResource(Res.string.habit_update_failed)
+    val onHabitMutationFailure = remember(snackbarHostState, snackbarScope, habitUpdateFailed) {
+        {
+            snackbarScope.launch {
+                snackbarHostState.showSnackbar(habitUpdateFailed)
+            }
+            Unit
+        }
+    }
     val onTaskMutationFailure = remember(snackbarHostState, snackbarScope, taskUpdateFailed) {
         {
             snackbarScope.launch {
@@ -1127,7 +1142,7 @@ private fun MainScreen(
                 isCalendar = true,
             ),
             BottomNavItem(iconRes = Res.drawable.ic_note, labelRes = Res.string.notes),
-            BottomNavItem(iconRes = Res.drawable.ic_schedule, labelRes = Res.string.countdown_title),
+            BottomNavItem(iconRes = Res.drawable.ic_schedule, labelRes = Res.string.track),
         )
     }
 
@@ -1166,7 +1181,7 @@ private fun MainScreen(
             is Screen.TaskList, is Screen.TaskListDestination -> 1
             is Screen.Calendar -> 2
             is Screen.Notes -> 3
-            is Screen.Countdown -> 4
+            is Screen.Track -> 4
             else -> 0
         }
     }
@@ -1252,6 +1267,12 @@ private fun MainScreen(
         }
     }
 
+    val onAddTracked: () -> Unit = {
+        when (trackSection) {
+            TrackSection.HABITS -> habitCreationRequested = true
+            TrackSection.COUNTDOWNS -> navController.navigate(Screen.CreateCountdown())
+        }
+    }
     val onSettingsClick = remember { { navController.navigate(Screen.Settings) } }
 
     if (sharedPayloadEvent != null) {
@@ -1858,16 +1879,36 @@ private fun MainScreen(
                     }
                 }
 
-                entry<Screen.Countdown> {
-                    val viewModel: CountdownViewModel = koinViewModel()
-                    CountdownScreen(
-                        onCreateCountdown = { navController.navigate(Screen.CreateCountdown()) },
-                        viewModel = viewModel,
-                        onCountdownClick = { countdown ->
-                            navController.navigate(Screen.CountdownDetail(countdown.id))
-                        },
+                entry<Screen.Track> {
+                    TrackScreen(
+                        section = trackSection,
+                        onSectionSelected = { trackSection = it },
+                        onAdd = onAddTracked,
                         onSettingsClick = onSettingsClick,
-                    )
+                    ) {
+                        when (trackSection) {
+                            TrackSection.HABITS -> {
+                                val viewModel: HabitsViewModel = koinViewModel()
+                                HabitsScreen(
+                                    viewModel = viewModel,
+                                    createRequested = habitCreationRequested,
+                                    onCreateRequestConsumed = { habitCreationRequested = false },
+                                    onFailure = onHabitMutationFailure,
+                                    onModalBusyChanged = { isBusy -> onChildModalBusyChanged(Screen.Track, isBusy) },
+                                )
+                            }
+                            TrackSection.COUNTDOWNS -> {
+                                val viewModel: CountdownViewModel = koinViewModel()
+                                CountdownScreen(
+                                    onCreateCountdown = onAddTracked,
+                                    viewModel = viewModel,
+                                    onCountdownClick = { countdown ->
+                                        navController.navigate(Screen.CountdownDetail(countdown.id))
+                                    },
+                                )
+                            }
+                        }
+                    }
                 }
 
                 entry<Screen.CreateCountdown> { screen ->
@@ -2044,7 +2085,7 @@ private fun MainScreen(
 
         // FAB — slides out with nav bar
         AnimatedVisibility(
-            visible = showBottomNav && !(reimagined && (currentScreen == Screen.Matrix || currentScreen == Screen.TaskList || currentScreen == Screen.Calendar || currentScreen == Screen.Notes || currentScreen == Screen.Countdown)),
+            visible = showBottomNav && !(reimagined && (currentScreen == Screen.Matrix || currentScreen == Screen.TaskList || currentScreen == Screen.Calendar || currentScreen == Screen.Notes || currentScreen == Screen.Track)),
             enter = slideInVertically { it } + fadeIn(),
             exit = slideOutVertically { it } + fadeOut(),
             modifier = Modifier.align(Alignment.BottomEnd),
@@ -2053,12 +2094,12 @@ private fun MainScreen(
                 isLabeled = selectedTab == 1,
                 contentDescription = stringResource(when (selectedTab) {
                     3 -> Res.string.note_new
-                    4 -> Res.string.countdown_new
+                    4 -> trackSection.addLabel
                     else -> Res.string.add_task
                 }),
                 onClick = {
                     if (selectedTab == 4) {
-                        navController.navigate(Screen.CreateCountdown())
+                        onAddTracked()
                     } else if (selectedTab == 3) {
                         openCreateNoteSheet()
                     } else {

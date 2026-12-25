@@ -6,16 +6,12 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBarsPadding
-import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -36,16 +32,12 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import com.udnahc.opentasks.data.model.Countdown
 import com.udnahc.opentasks.data.model.CountdownType
 import com.udnahc.opentasks.data.model.CountingMode
 import com.udnahc.opentasks.domain.usecase.countdown.CountdownOccurrence
-import com.udnahc.opentasks.ui.screens.OpenTasksSettingsButton
-import com.udnahc.opentasks.ui.screens.OpenTasksTopBar
-import com.udnahc.opentasks.ui.screens.OpenTasksTopBarContainerStyle
 import com.udnahc.opentasks.ui.theme.isReimagined
 import com.udnahc.opentasks.viewmodel.ReimaginedCountdownItem
 import com.udnahc.opentasks.viewmodel.CountdownRelativeLabel
@@ -53,7 +45,7 @@ import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.material3.TextButton
-import opentasks.composeapp.generated.resources.*
+import com.udnahc.opentasks.ui.screens.trackListBottomPadding
 import com.udnahc.opentasks.ui.theme.OpenTasksTheme
 import com.udnahc.opentasks.ui.theme.PrimaryBlue
 import com.udnahc.opentasks.ui.theme.PriorityHigh
@@ -61,6 +53,7 @@ import com.udnahc.opentasks.ui.theme.PriorityMedium
 import com.udnahc.opentasks.ui.theme.PriorityNone
 import com.udnahc.opentasks.viewmodel.CountdownIntent
 import com.udnahc.opentasks.viewmodel.CountdownViewModel
+import opentasks.composeapp.generated.resources.*
 import opentasks.composeapp.generated.resources.Res
 import opentasks.composeapp.generated.resources.countdown_days_ago
 import opentasks.composeapp.generated.resources.countdown_days_left
@@ -77,7 +70,6 @@ import opentasks.composeapp.generated.resources.countdown_initial_countdown
 import opentasks.composeapp.generated.resources.countdown_initial_holiday
 import opentasks.composeapp.generated.resources.countdown_no_items
 import opentasks.composeapp.generated.resources.countdown_no_visible_items
-import opentasks.composeapp.generated.resources.countdown_title
 import opentasks.composeapp.generated.resources.today
 import org.jetbrains.compose.resources.StringResource
 import org.jetbrains.compose.resources.stringResource
@@ -119,7 +111,6 @@ fun CountdownScreen(
     onCreateCountdown: () -> Unit = {},
     viewModel: CountdownViewModel,
     onCountdownClick: (Countdown) -> Unit,
-    onSettingsClick: () -> Unit = {},
 ) {
     val selectFilter: (CountdownType?) -> Unit = { viewModel.onIntent(CountdownIntent.SelectFilter(it)) }
     val retry = { viewModel.onIntent(CountdownIntent.Retry) }
@@ -127,18 +118,16 @@ fun CountdownScreen(
         val state by viewModel.reimaginedState.collectAsState()
         ReimaginedCountdownContent(
             state.items, state.hasStoredCountdowns, state.selectedFilter, selectFilter,
-            onCountdownClick, onCreateCountdown, onSettingsClick, state.loadState, retry,
+            onCountdownClick, onCreateCountdown, state.loadState, retry,
         )
     } else {
         val state by viewModel.state.collectAsState()
         CountdownContent(
-            onCreateCountdown = onCreateCountdown,
             countdowns = state.items,
             hasStoredCountdowns = state.hasStoredCountdowns,
             selectedFilter = state.selectedFilter,
             onFilterSelected = selectFilter,
             onCountdownClick = onCountdownClick,
-            onSettingsClick = onSettingsClick,
             loadState = state.loadState,
             onRetry = retry,
         )
@@ -148,39 +137,26 @@ fun CountdownScreen(
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 internal fun CountdownContent(
-    onCreateCountdown: () -> Unit = {},
     countdowns: List<CountdownOccurrence>,
     hasStoredCountdowns: Boolean = countdowns.isNotEmpty(),
     selectedFilter: CountdownType?,
     onFilterSelected: (CountdownType?) -> Unit,
     onCountdownClick: (Countdown) -> Unit,
-    onSettingsClick: () -> Unit = {},
     loadState: com.udnahc.opentasks.viewmodel.CountdownLoadState = com.udnahc.opentasks.viewmodel.CountdownLoadState.READY,
     onRetry: () -> Unit = {},
 ) {
     val dimens = OpenTasksTheme.dimens
-    val density = LocalDensity.current
-    val statusBarHeight = with(density) {
-        WindowInsets.statusBars.getTop(this).toDp()
-    }
-    val navBarHeight = with(density) {
-        WindowInsets.navigationBars.getBottom(this).toDp()
-    }
-    val topBarHeight = dimens.topBarHeight + statusBarHeight
-
-    Box(modifier = Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background)) {
+    Column(Modifier.fillMaxSize()) {
+        FilterChipRow(selectedFilter = selectedFilter, onFilterSelected = onFilterSelected)
         if (loadState != com.udnahc.opentasks.viewmodel.CountdownLoadState.READY) {
             com.udnahc.opentasks.ui.screens.ReimaginedReadStatus(
                 loading = loadState == com.udnahc.opentasks.viewmodel.CountdownLoadState.LOADING,
                 onRetry = onRetry,
-                modifier = Modifier.padding(
-                    top = topBarHeight + dimens.paddingMedium + dimens.touchTargetLarge + dimens.paddingMedium,
-                    bottom = navBarHeight + dimens.fabAreaBottom + dimens.paddingXLarge,
-                ),
+                modifier = Modifier.padding(bottom = trackListBottomPadding()),
             )
         } else if (countdowns.isEmpty()) {
             Box(
-                modifier = Modifier.fillMaxSize(),
+                modifier = Modifier.fillMaxSize().padding(bottom = trackListBottomPadding()),
                 contentAlignment = Alignment.Center,
             ) {
                 Text(
@@ -194,11 +170,8 @@ internal fun CountdownContent(
             }
         } else {
             LazyColumn(
-                modifier = Modifier.fillMaxSize(),
-                contentPadding = PaddingValues(
-                    top = topBarHeight + dimens.paddingMedium + dimens.touchTargetLarge + dimens.paddingMedium,
-                    bottom = navBarHeight + dimens.fabAreaBottom + dimens.paddingXLarge,
-                ),
+                modifier = Modifier.weight(1f),
+                contentPadding = PaddingValues(top = dimens.paddingMedium, bottom = trackListBottomPadding()),
             ) {
                 items(countdowns, key = { it.countdown.id }) { countdown ->
                     CountdownCard(
@@ -208,24 +181,6 @@ internal fun CountdownContent(
                 }
             }
         }
-
-        // Filter chips row — below top bar
-        Column {
-            Spacer(Modifier.height(topBarHeight))
-            FilterChipRow(
-                selectedFilter = selectedFilter,
-                onFilterSelected = onFilterSelected,
-            )
-        }
-
-        // Translucent Top bar overlay
-        OpenTasksTopBar(
-            title = stringResource(Res.string.countdown_title),
-            containerStyle = OpenTasksTopBarContainerStyle.Translucent,
-            actions = {
-                OpenTasksSettingsButton(onClick = onSettingsClick)
-            },
-        )
     }
 }
 
@@ -410,13 +365,9 @@ internal val previewCountdowns = listOf(
 
 
 @Composable
-private fun ReimaginedCountdownContent(items: List<ReimaginedCountdownItem>, hasStored: Boolean, filter: CountdownType?, onFilter: (CountdownType?) -> Unit, onOpen: (Countdown) -> Unit, onCreate: () -> Unit, onSettings: () -> Unit, loadState: com.udnahc.opentasks.viewmodel.CountdownLoadState, onRetry: () -> Unit) {
+private fun ReimaginedCountdownContent(items: List<ReimaginedCountdownItem>, hasStored: Boolean, filter: CountdownType?, onFilter: (CountdownType?) -> Unit, onOpen: (Countdown) -> Unit, onCreate: () -> Unit, loadState: com.udnahc.opentasks.viewmodel.CountdownLoadState, onRetry: () -> Unit) {
     val d = OpenTasksTheme.dimens
     Column(Modifier.fillMaxSize().navigationBarsPadding().padding(bottom = d.fabAreaBottom)) {
-        OpenTasksTopBar(titleContent = {}, actions = {
-            com.udnahc.opentasks.ui.screens.ReimaginedAddButton(onCreate, Res.string.countdown_new)
-            OpenTasksSettingsButton(onSettings)
-        })
         FilterChipRow(filter, onFilter)
         if (loadState != com.udnahc.opentasks.viewmodel.CountdownLoadState.READY) {
             com.udnahc.opentasks.ui.screens.ReimaginedReadStatus(loadState == com.udnahc.opentasks.viewmodel.CountdownLoadState.LOADING, onRetry)

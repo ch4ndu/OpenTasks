@@ -21,7 +21,7 @@ private val REIMAGINED_TAB_LABELS = listOf(
     Res.string.tasks,
     Res.string.calendar,
     Res.string.notes,
-    Res.string.countdown_title,
+    Res.string.track,
 )
 
 private val REIMAGINED_TAB_ICONS = listOf(

@@ -37,6 +37,7 @@ import com.udnahc.opentasks.domain.action.note.GetOrCreateNoteTagAction
 import com.udnahc.opentasks.domain.action.task.BulkUpdateTasksAction
 import com.udnahc.opentasks.domain.action.task.TaskWriteCoordinator
 import com.udnahc.opentasks.domain.usecase.tag.ObserveAllTagsUseCase
+import com.udnahc.opentasks.viewmodel.HabitsViewModel
 import com.udnahc.opentasks.viewmodel.WeeklyReviewViewModel
 import com.udnahc.opentasks.viewmodel.LogbookViewModel
 import com.udnahc.opentasks.viewmodel.BulkTasksViewModel
@@ -44,6 +45,7 @@ import com.udnahc.opentasks.viewmodel.NoteTasksViewModel
 import com.udnahc.opentasks.domain.time.DateTimeTextFormatter
 import com.udnahc.opentasks.data.database.MIGRATION_16_17
 import com.udnahc.opentasks.data.database.MIGRATION_17_18
+import com.udnahc.opentasks.data.database.MIGRATION_18_19
 import com.udnahc.opentasks.data.database.MIGRATION_15_16
 import com.udnahc.opentasks.data.repository.CompletionRepository
 import com.udnahc.opentasks.data.repository.CompletionRepositoryImpl
@@ -86,6 +88,8 @@ import com.udnahc.opentasks.data.repository.CategoryRepository
 import com.udnahc.opentasks.data.repository.CategoryRepositoryImpl
 import com.udnahc.opentasks.data.repository.CountdownRepository
 import com.udnahc.opentasks.data.repository.CountdownRepositoryImpl
+import com.udnahc.opentasks.data.repository.HabitRepository
+import com.udnahc.opentasks.data.repository.HabitRepositoryImpl
 import com.udnahc.opentasks.data.repository.NoteRepository
 import com.udnahc.opentasks.data.repository.NoteRepositoryImpl
 import com.udnahc.opentasks.data.repository.TagRepository
@@ -100,6 +104,8 @@ import com.udnahc.opentasks.data.sync.SyncTrigger
 import com.udnahc.opentasks.data.sync.adapters.CategorySyncAdapter
 import com.udnahc.opentasks.data.sync.adapters.AttachmentSyncAdapter
 import com.udnahc.opentasks.data.sync.adapters.CountdownSyncAdapter
+import com.udnahc.opentasks.data.sync.adapters.HabitCheckSyncAdapter
+import com.udnahc.opentasks.data.sync.adapters.HabitSyncAdapter
 import com.udnahc.opentasks.data.sync.adapters.NoteSyncAdapter
 import com.udnahc.opentasks.data.sync.adapters.TagSyncAdapter
 import com.udnahc.opentasks.data.sync.adapters.TaskSyncAdapter
@@ -117,6 +123,12 @@ import com.udnahc.opentasks.domain.action.attachment.RemoveTaskImageAction
 import com.udnahc.opentasks.domain.action.attachment.RetryAttachmentTombstoneFileCleanupAction
 import com.udnahc.opentasks.domain.action.countdown.AddCountdownAction
 import com.udnahc.opentasks.domain.action.countdown.DeleteCountdownAction
+import com.udnahc.opentasks.domain.action.habit.AddHabitAction
+import com.udnahc.opentasks.domain.action.habit.AddHabitCheckAction
+import com.udnahc.opentasks.domain.action.habit.DeleteHabitAction
+import com.udnahc.opentasks.domain.action.habit.RemoveHabitCheckAction
+import com.udnahc.opentasks.domain.action.habit.SetHabitCheckedAction
+import com.udnahc.opentasks.domain.action.habit.UpdateHabitAction
 import com.udnahc.opentasks.domain.action.countdown.ScheduleCountdownRemindersAction
 import com.udnahc.opentasks.domain.action.countdown.UpdateCountdownAction
 import com.udnahc.opentasks.domain.action.note.AddNoteAction
@@ -152,6 +164,7 @@ import com.udnahc.opentasks.domain.usecase.account.ObserveAccountSessionUseCase
 import com.udnahc.opentasks.domain.usecase.attachment.ObserveTaskImageSummariesUseCase
 import com.udnahc.opentasks.domain.usecase.attachment.ObserveTaskImagesUseCase
 import com.udnahc.opentasks.domain.usecase.countdown.ObserveAllCountdownsUseCase
+import com.udnahc.opentasks.domain.usecase.habit.ObserveHabitWeekUseCase
 import com.udnahc.opentasks.domain.usecase.countdown.ObserveCountdownByIdUseCase
 import com.udnahc.opentasks.domain.usecase.note.ObserveAllNotesUseCase
 import com.udnahc.opentasks.domain.usecase.note.ObserveNoteByIdUseCase
@@ -248,6 +261,7 @@ val sharedModule = module {
                 MIGRATION_15_16,
                 MIGRATION_16_17,
                 MIGRATION_17_18,
+                MIGRATION_18_19,
             )
             .setDriver(BundledSQLiteDriver())
             .addCallback(object : RoomDatabase.Callback() {
@@ -268,6 +282,9 @@ val sharedModule = module {
     single { ObserveCompletionsUseCase(get()) }
     single { BulkUpdateTasksAction(get(), get(), get<AccountBoundaryExecutor>()) }
     viewModel { WeeklyReviewViewModel(get(), get(), get(), get(), get(), get(), get(), get()) }
+    viewModel {
+        HabitsViewModel(get(), get(), get<DateTimeTextFormatter>(), get(), get(), get(), get(), get(), get(), get())
+    }
     viewModel { LogbookViewModel(get(), get(), get(), get<DateTimeTextFormatter>()) }
     viewModel { (filter: TaskListFilter?) -> BulkTasksViewModel(filter, get(), get(), get(), get(), get(), get()) }
     viewModel { (noteId: String) -> NoteTasksViewModel(noteId, get(), get(), get(), get(), get()) }
@@ -279,11 +296,13 @@ val sharedModule = module {
     single { get<AppDatabase>().tagDao() }
     single { get<AppDatabase>().appSettingsDao() }
     single { get<AppDatabase>().countdownDao() }
+    single { get<AppDatabase>().habitDao() }
     single { get<AppDatabase>().attachmentDao() }
     single { get<AppDatabase>().syncStateDao() }
     single { AttachmentFileLeaseRecorder(get(), get()) }
     single { PendingTaskImageHandoff() }
     single<CountdownRepository> { CountdownRepositoryImpl(get(), get(), mutationGate = get(), database = get()) }
+    single<HabitRepository> { HabitRepositoryImpl(get(), get(), mutationGate = get(), database = get()) }
     single<TagRepository> { TagRepositoryImpl(get(), get(), mutationGate = get(), database = get()) }
     single<AppSettingsRepository> { AppSettingsRepositoryImpl(get()) }
     single<AttachmentRepository> { AttachmentRepositoryImpl(get(), get(), mutationGate = get()) }
@@ -337,6 +356,7 @@ val sharedModule = module {
     single { ObserveAllNotesUseCase(get()) }
     factory { ObserveNoteByIdUseCase(get()) }
     single { ObserveAllCountdownsUseCase(get()) }
+    single { ObserveHabitWeekUseCase(get()) }
     factory { ObserveTokenStorageWarningUseCase(get()) }
     factory { ObserveCountdownByIdUseCase(get()) }
     factory { ObserveTaskByIdUseCase(get()) }
@@ -390,6 +410,12 @@ val sharedModule = module {
     single { AddCountdownAction(get(), get(), get(), get<AccountBoundaryExecutor>()) }
     single { UpdateCountdownAction(get(), get(), get(), get<AccountBoundaryExecutor>()) }
     single { DeleteCountdownAction(get(), get(), get(), get<AccountBoundaryExecutor>()) }
+    single { AddHabitAction(get(), get<AccountBoundaryExecutor>()) }
+    single { UpdateHabitAction(get(), get<AccountBoundaryExecutor>()) }
+    single { DeleteHabitAction(get(), get<AccountBoundaryExecutor>()) }
+    single { SetHabitCheckedAction(get(), get(), get<AccountBoundaryExecutor>()) }
+    single { AddHabitCheckAction(get(), get(), get<AccountBoundaryExecutor>()) }
+    single { RemoveHabitCheckAction(get(), get(), get<AccountBoundaryExecutor>()) }
     single { UpdateNoteAction(get()) }
     single { DeleteNoteAction(get()) }
     single { AddTagAction(get()) }
@@ -434,6 +460,7 @@ val sharedModule = module {
             CategorySyncAdapter(get()), TagSyncAdapter(get()), TaskSyncAdapter(get()),
             AttachmentSyncAdapter(get(), get(), get(), get(), account = get()), TaskTagSyncAdapter(get()),
             NoteSyncAdapter(get()), CountdownSyncAdapter(get()), TaskCompletionSyncAdapter(get()),
+            HabitSyncAdapter(get()), HabitCheckSyncAdapter(get()),
         )
     }
     single { ServerSeedExecutor(get()) }

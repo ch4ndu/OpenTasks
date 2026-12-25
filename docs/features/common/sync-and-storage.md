@@ -14,13 +14,13 @@ Each editing device keeps the version it started from. Changes to independent fi
 
 If a task was deleted elsewhere, it stays deleted. The device holding the unsynced edit keeps a local recovery draft, including its retained images. Open **Review changes** from the banner or Settings → Sync. **Save as new task** opens a prefilled editor. Cancel to leave the draft pending, or save to create a new task with a new ID. **Discard edit** requires confirmation. Drafts survive an app restart on that device. Clearing app storage or losing the device can lose a draft.
 
-Categories, tags, notes and countdowns still use the latest whole record by UTC update time. A device with an incorrect clock can win a simultaneous edit to one of these records. Review changes covers tasks only.
+Categories, tags, notes, countdowns and habits still use the latest whole record by UTC update time, except that a deleted habit stays deleted. A device with an incorrect clock can win a simultaneous edit to one of these records. Review changes covers tasks only.
 
 ## Data and sync protocol
 
 Room schema 18 adds per-record sync state, pull checkpoints, reviews and protected image references. One active cache is bound to a local owner or to a Firebase project and UID, or to a PocketBase origin, instance and user. A boundary epoch invalidates stale actions after a reset or switch. Old PocketBase credentials and records are never imported. Ambiguous or legacy caches stay blocked until explicitly reset on that device. Keep older installations and backups separate.
 
-Shared Ktor clients use Firebase Authentication, Cloud Firestore and private Cloud Storage over HTTPS for Firebase. PocketBase uses its users collection and authenticated OpenTasks routes with conditional, transactional writes. The owner’s collections are `categories`, `tags`, `tasks`, `attachments`, `task_tags`, `notes`, `countdowns` and `task_completions`. App preferences stay local. The eight collections are checked for emptiness, including deletion markers, before claiming an unused namespace.
+Shared Ktor clients use Firebase Authentication, Cloud Firestore and private Cloud Storage over HTTPS for Firebase. PocketBase uses its users collection and authenticated OpenTasks routes with conditional, transactional writes. The owner’s collections are `categories`, `tags`, `tasks`, `attachments`, `task_tags`, `notes`, `countdowns`, `task_completions`, `habits` and `habit_checks`. App preferences stay local. The ten collections are checked for emptiness, including deletion markers, before claiming an unused namespace.
 
 Pulls are ordered by server change time and document ID. Revisions protect against reapplying delivered records. A write reads the current document in a transaction and carries its operation ID so the client can reconcile a lost reply. Server deletions are tombstones. A missing response or incomplete page cannot authorize resurrection. Task completion and its history event are committed together during normal sync. Images use private versioned objects and separate metadata. See [attachments](attachments.md).
 

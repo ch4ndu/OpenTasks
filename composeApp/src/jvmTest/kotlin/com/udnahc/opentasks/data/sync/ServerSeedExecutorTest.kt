@@ -73,7 +73,7 @@ class ServerSeedExecutorTest {
                 }, importId = "seed")
                 val executor = ServerSeedExecutor(testAdapters { operation, _ ->
                     calls += operation
-                    if (operation == "seed:task_completions") marker = afterSeed
+                    if (operation == "seed:${firebaseCollections.last()}") marker = afterSeed
                 })
                 val digest = executor.inventory().digest
                 val seeded = listOf("read:0") + firebaseCollections.map { "seed:$it" } + "read:8"

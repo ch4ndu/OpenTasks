@@ -209,17 +209,29 @@ service cloud.firestore {
                 && d.title is string && d.targetDate is int && d.countdownType in ['HOLIDAY', 'BIRTHDAY', 'ANNIVERSARY', 'COUNTDOWN']
                 && d.countingMode in ['COUNTDOWN', 'COUNT_UP'] && d.reminders is string && recurrence(d.recurrenceType)
                 && d.recurrenceInterval is int && d.recurrenceDaysOfWeek is string
-                && d.smartListVisibility in ['ON_THE_DAY', 'THREE_DAYS_EARLY', 'SEVEN_DAYS_EARLY', 'ALWAYS', 'DO_NOT_SHOW'] && d.isCompleted is bool)
+                && d.smartListVisibility in ['ON_THE_DAY', 'THREE_DAYS_EARLY', 'SEVEN_DAYS_EARLY', 'ALWAYS', 'DO_NOT_SHOW'] && d.isCompleted is bool) ||
+              (collection == 'habits' && fields(d, ['title', 'icon', 'timeOfDay', 'timesPerDay', 'sortOrder'])
+                && d.title is string && d.title.size() > 0 && d.icon is string
+                && d.timeOfDay in ['NONE', 'MORNING', 'DAYTIME', 'EVENING']
+                && d.timesPerDay is int && d.timesPerDay >= 1 && d.timesPerDay <= 99
+                && d.sortOrder is int && d.sortOrder >= -2147483648 && d.sortOrder <= 2147483647) ||
+              (collection == 'habit_checks' && fields(d, ['habitId', 'day'])
+                && validId(d.habitId) && d.day is int)
             );
         }
 
         // Reads also cover absent documents and the pre-claim inventory query.
         allow get, list: if owns(uid) && collection in [
-          'categories', 'tags', 'tasks', 'attachments', 'task_tags', 'notes', 'countdowns', 'task_completions'
+          'categories', 'tags', 'tasks', 'attachments', 'task_tags', 'notes', 'countdowns', 'task_completions',
+          'habits', 'habit_checks'
         ];
         allow create: if owns(uid) && request.resource.data.revision == 1 && valid(request.resource.data);
         allow update: if owns(uid) && collection != 'task_completions'
-          && (!resource.data.isDeleted || !(collection in ['tasks', 'attachments']))
+          && (!resource.data.isDeleted || !(collection in ['tasks', 'attachments', 'habits', 'habit_checks']))
+          && (collection != 'habit_checks' || (request.resource.data.isDeleted
+            && request.resource.data.habitId == resource.data.habitId
+            && request.resource.data.day == resource.data.day
+            && request.resource.data.createdAt == resource.data.createdAt))
           && (collection != 'attachments' || request.resource.data.ownerId == resource.data.ownerId)
           && request.resource.data.revision == resource.data.revision + 1
           && request.resource.data.operationId != resource.data.operationId

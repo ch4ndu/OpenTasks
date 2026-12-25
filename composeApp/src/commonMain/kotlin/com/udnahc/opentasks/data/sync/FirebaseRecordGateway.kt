@@ -22,6 +22,7 @@ import kotlin.time.Instant
 
 internal val firebaseCollections = listOf(
     "categories", "tags", "tasks", "attachments", "task_tags", "notes", "countdowns", "task_completions",
+    "habits", "habit_checks",
 )
 
 internal data class FirebaseKey(val collection: String, val id: String) {

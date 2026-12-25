@@ -72,6 +72,7 @@ See [docs/README.md](docs/README.md) for feature behavior and technical design n
 - **Eisenhower Matrix** — Visualize tasks across four priority quadrants (Urgent & Important, Not Urgent & Important, Urgent & Unimportant, Not Urgent & Unimportant)
 - **Task Lists** — Organize tasks into custom categories (default "Inbox" included)
 - **Quick Add** — Capture a title with bounded offline English date, time, and recurrence phrases, review removable inference chips, or choose the full editor
+- **Habits** — Track daily habits on a weekly grid, including habits completed several times a day
 - **Recurring Tasks** — Daily, weekly, monthly, yearly, or every weekday with configurable intervals
 - **Reminders** — Configurable notifications (days/weeks/months before deadline), plus duration and date-based reminders
 - **Tags** — Color-coded tags for flexible cross-category organization

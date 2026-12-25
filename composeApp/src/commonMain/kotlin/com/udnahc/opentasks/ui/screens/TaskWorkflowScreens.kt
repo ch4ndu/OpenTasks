@@ -33,7 +33,7 @@ private fun WorkflowLayout(title: String, onBack: () -> Unit, content: @Composab
 }
 
 @Composable
-private fun WorkflowMessage(text: String) {
+internal fun WorkflowMessage(text: String) {
     Text(text, modifier = Modifier.padding(OpenTasksTheme.dimens.paddingLarge), style = MaterialTheme.typography.bodyMedium, color = if (isReimagined) MaterialTheme.colorScheme.onSurfaceVariant else LocalContentColor.current)
 }
 

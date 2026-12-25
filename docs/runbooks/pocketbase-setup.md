@@ -10,6 +10,10 @@ Use a **fresh, dedicated PocketBase 0.40.6** installation. Existing OpenTasks mi
 4. Prefer a trusted HTTPS origin, for example `https://tasks.example.org`. Terminate TLS at a reverse proxy, preserve authorization headers, allow multipart requests larger than a 5 MiB image, and disable caching of private responses. Keep request bodies, tokens and private content out of logs. Expose the OpenTasks routes and the users password and refresh endpoints. Restrict administrative access separately.
 5. Verify `GET /api/opentasks/v1/capabilities` at that exact origin returns protocol 1, target `0.40.6` and a stable 32-character instance ID after restart. This declares the package target. Verify the actual executable version separately. Review every upgrade against the [route bindings](https://github.com/pocketbase/pocketbase/blob/v0.40.6/plugins/jsvm/binds.go), transactions, file handling and [acceptance checks](sync-provider-verification.md).
 
+## Update for habits
+
+Back up the server, stop it, replace `pb_hooks` with this revision and restart. No migration is needed. Do this before installing an app version with habits. On Firebase, deploy `firebase/firestore.rules` instead.
+
 ## Connect a device
 
 Choose **Connect a backend → PocketBase**, enter the server address with an optional port and choose **Test connection**. Check the destination before signing in. Paths, redirects and self-signed certificates without a trusted chain are unsupported. On iOS, allow local network access when connecting on a LAN. A private server may require your VPN while traveling.

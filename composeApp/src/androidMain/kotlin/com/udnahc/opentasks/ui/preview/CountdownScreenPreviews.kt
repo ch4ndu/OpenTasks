@@ -15,7 +15,6 @@ private fun CountdownContentPreview() {
             selectedFilter = null,
             onFilterSelected = {},
             onCountdownClick = {},
-            onSettingsClick = {},
         )
     }
 }
@@ -29,7 +28,6 @@ private fun CountdownContentEmptyPreview() {
             selectedFilter = null,
             onFilterSelected = {},
             onCountdownClick = {},
-            onSettingsClick = {},
         )
     }
 }

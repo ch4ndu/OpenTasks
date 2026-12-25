@@ -306,6 +306,8 @@ fun dayKeyFromDate(
 ): Long =
     floorDiv(startOfDayLocalMillis(year, month, day), MILLIS_PER_DAY)
 
+fun LocalDate.toDayKey(): Long = toEpochDays().toLong()
+
 /** Local-shifted millis from a day key. */
 fun dayKeyToMillis(dayKey: Long): Long = dayKey * MILLIS_PER_DAY
 

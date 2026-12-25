@@ -8,6 +8,7 @@ This folder contains durable project documentation for app functionality and imp
 - [Calendar](features/calendar.md) - calendar views, task/countdown display, and calendar interactions.
 - [Notes](features/notes.md) - rich note creation, editing, storage, and sync.
 - [Countdowns](features/countdowns.md) - countdown types, visibility, recurrence, and reminders.
+- [Habits](features/habits.md) - weekly habit grid, daily targets, and sync behavior.
 - [Settings](features/settings.md) - Local only, Firebase and PocketBase account controls, empty-account uploads, preferences, import/export entry points, and local data reset.
 - [Widgets](features/widgets.md) - Android task, calendar, and week widgets.
 

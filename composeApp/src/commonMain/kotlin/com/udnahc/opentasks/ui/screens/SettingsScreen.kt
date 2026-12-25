@@ -819,6 +819,8 @@ private fun uploadCollectionLabel(collection: String): String = stringResource(w
     "task_completions" -> Res.string.completion_logbook
     "notes" -> Res.string.notes
     "countdowns" -> Res.string.upload_countdowns
+    "habits" -> Res.string.habits
+    "habit_checks" -> Res.string.upload_habit_checks
     else -> Res.string.firebase_other
 })
 

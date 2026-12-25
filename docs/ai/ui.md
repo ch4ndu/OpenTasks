@@ -85,6 +85,7 @@ Load this for Compose UI, screens, bottom sheets, previews, theme work, or recom
 - Matrix mutations require the active experience, destination, matching priority and ready projection. An inactive projection cannot veto a valid action. Always allow series dismissal.
 - After a conflict projection fails, replace stale choices before allowing decisions. Show enough offset and time precision to distinguish repeated-hour choices.
 - The note-to-linked-tasks action saves the open draft and navigates only on the matching successful note operation. A plain Save or Delete clears a pending linked-task navigation request. Source-note navigation from a task retains that task editor entry and its draft.
+- The Track root tab hosts Habits and Countdowns. `TrackScreen` owns their top bar and tab bar; `MainScreen` holds the selected section so both add buttons follow it and it survives root-tab changes. Report the open habit editor as a busy child modal. Day cells keep the 48dp target; the seven-day strip scrolls horizontally when it cannot fit. Day intents carry the rendered habit ID and day so week changes cannot redirect a tap.
 - All workflow destinations count as busy for shared intake, preventing a system share from replacing an active review or batch-selection flow.
 
 ## Audit repair contracts

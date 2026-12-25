@@ -229,11 +229,15 @@ function write(c, q, files) {
         const old = row ? decoded(row.getString("payload"), v.collection) : null
         check(!row || !c.importId, "occupied", 409)
         if (old && old.isDeleted) {
-            check(v.collection !== "tasks" && v.collection !== "attachments", "deleted", 409)
+            check(!["tasks", "attachments", "habits", "habit_checks"].includes(v.collection), "deleted", 409)
             if (!value.isDeleted && v.collection !== "task_tags") {
                 check(["categories", "tags", "notes", "countdowns"].includes(v.collection), "deleted", 409)
                 check(compareTime(value.updatedAt, old.updatedAt) > 0, "stale", 409)
             }
+        }
+        if (old && v.collection === "habit_checks") {
+            check(value.isDeleted && value.habitId === old.habitId && value.day === old.day &&
+                value.createdAt === old.createdAt, "immutable", 409)
         }
         return { input: v, row, value, old }
     })
@@ -417,6 +421,11 @@ const fields = {
     task_completions: {
         taskId: key, title: string, categoryId: key, categoryName: string, completedAt: long, occurrenceAt: nullable(long),
     },
+    habits: {
+        title: string, icon: string, timeOfDay: oneOf("NONE", "MORNING", "DAYTIME", "EVENING"),
+        timesPerDay: integer, sortOrder: integer,
+    },
+    habit_checks: { habitId: key, day: long },
 }
 
 function utf8ByteLength(text) {
@@ -513,6 +522,8 @@ function payload(input) {
         check(!v.taskId.includes(":") && !v.tagId.includes(":") && v.id === v.taskId + ":" + v.tagId)
     } else if (input.collection === "task_completions") {
         check(v.occurrenceAt === null || v.id === v.taskId + ":" + v.occurrenceAt)
+    } else if (input.collection === "habits") {
+        check(v.title && v.timesPerDay >= 1 && v.timesPerDay <= 99)
     }
     return v
 }

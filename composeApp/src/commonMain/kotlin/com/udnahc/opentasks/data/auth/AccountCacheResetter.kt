@@ -36,7 +36,8 @@ internal class AccountCacheInspector(
         val unsynced = database.categoryDao().getUnsynced().count { !it.isPristineInboxPlaceholder() } +
             database.tagDao().getUnsynced().size + database.tagDao().getUnsyncedTaskTags().size +
             database.taskDao().getUnsynced().size + files.size + database.noteDao().getUnsynced().size +
-            database.countdownDao().getUnsynced().size + database.taskCompletionDao().getUnsynced().size
+            database.countdownDao().getUnsynced().size + database.taskCompletionDao().getUnsynced().size +
+            database.habitDao().getUnsyncedHabits().size + database.habitDao().getUnsyncedChecks().size
         val journal = database.syncStateDao()
         val pendingFiles = if (owner == null) {
             files.size + database.attachmentDao().getAttachmentFileCleanupPaths().size
@@ -66,6 +67,7 @@ internal class AccountCacheInspector(
                     OR EXISTS(SELECT 1 FROM task_tags) OR EXISTS(SELECT 1 FROM attachments)
                     OR EXISTS(SELECT 1 FROM notes)
                     OR EXISTS(SELECT 1 FROM countdowns) OR EXISTS(SELECT 1 FROM task_completions)
+                    OR EXISTS(SELECT 1 FROM habits) OR EXISTS(SELECT 1 FROM habit_checks)
                 """
             ) { it.step() && it.getLong(0) == 0L }
         }
@@ -140,6 +142,8 @@ internal class AccountCacheResetter(
             database.attachmentDao().deleteAll()
             database.countdownDao().deleteAll()
             database.taskCompletionDao().deleteAll()
+            database.habitDao().deleteAllChecks()
+            database.habitDao().deleteAllHabits()
             database.tagDao().deleteAllTags()
             database.taskDao().deleteAll()
             database.noteDao().deleteAll()
