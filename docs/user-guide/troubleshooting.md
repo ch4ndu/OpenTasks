@@ -36,7 +36,9 @@ Keep the original text somewhere safe before shortening a task description or sp
 
 ## A reminder didn't arrive
 
-Open the task or countdown and check its date, time and **Reminder** choice. Adding a due date alone doesn't request an alert. On Android and iOS, [check notification permission](settings.md#allow-reminders-and-calendar-access). Android may delay alerts without exact timing access. Desktop doesn't send notifications.
+Open the task or countdown and check its date, time and **Reminder** choice. **Quick add** doesn't set an advance reminder. On Android and iOS, [check notification permission](settings.md#allow-reminders-and-calendar-access). Android may delay alerts without exact timing access. Desktop doesn't send notifications.
+
+With notifications allowed, you may still get an overdue alert when a task's deadline arrives. Android can also show an ongoing notification for an all-day task due today.
 
 ## The clocks went back and a repeating task changed
 

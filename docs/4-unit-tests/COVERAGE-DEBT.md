@@ -21,7 +21,7 @@ An extension and app check needs to cover these cases.
 
 ## macOS Calendar
 
-`JvmProcessRunnerTest` covers output, nonzero exit, timeout, cancellation, overflow and child termination. A macOS host check needs Calendar permission denial and one permitted AppleScript response. Verify the imported dates and the feedback when access is denied.
+`JvmProcessRunnerTest` covers output, nonzero exit, timeout, cancellation, overflow and child termination. On macOS, passive permission checks return `NOT_DETERMINED` without opening Calendar or prompting for access. To exercise JavaScript for Automation (JXA), open **Settings → Import → Import from Calendar**, choose a range containing a test event and select **Import**. With access denied, check that the error directs you to System Settings. With access allowed, verify the imported task’s dates against the event.
 
 ## Live Firebase and PocketBase
 

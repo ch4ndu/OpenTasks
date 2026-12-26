@@ -52,6 +52,8 @@ If you see either of these messages instead, keep your data in place and [follow
 2. Choose **Quick add**. Type `Buy milk today` and leave the suggested date selected.
 3. Select **Add**, then open **Today** in Tasks. You should see **Buy milk**. Open it to check its date and list (**Inbox**).
 
-If the whole phrase became the title, find it in **Inbox**, shorten the title and set **Date and Reminder** to today. Confirm the date and save the task. A date alone won't send a notification.
+If the whole phrase became the title, find it in **Inbox**, shorten the title and set **Date and Reminder** to today. Confirm the date and save the task.
+
+**Quick add** doesn't set an advance reminder. If you allow notifications, Android may still show an ongoing notification for this all-day task today.
 
 [Set a reminder or organize your tasks](tasks.md) · [Find help](troubleshooting.md)

@@ -22,7 +22,9 @@ Under **Permissions**, check the feature you want to use.
 | **Exact reminder timing** | On Android, select this row if it says **Permission needed**. Allow access in the system settings to avoid delays. If you see **Available** or **Not required on this device**, you're set. |
 | **Calendar** | Grant access to [import calendar events](managing-data.md#import-calendar-events). iOS requests full calendar access. On macOS, start the import to trigger the system's Automation request. |
 
-Return to Settings and check the status. On Desktop, **Notifications** and **Exact reminder timing** show **Not supported**. Desktop can display a schedule but won't send reminders. Windows and Linux users can import calendar files instead of reading a device calendar.
+On Android and iOS, return to Settings to check permission status. On macOS, Settings can't confirm calendar access. Check the import count and look for the events in **Tasks → Calendar Imports**.
+
+On Desktop, **Notifications** and **Exact reminder timing** show **Not supported**. Desktop can display a schedule but won't send reminders. Windows and Linux users can import calendar files instead of reading a device calendar.
 
 ## Add an Android home screen widget
 
