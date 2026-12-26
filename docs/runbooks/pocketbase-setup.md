@@ -39,6 +39,9 @@ Keep the original server until every device has synced and signed out online. Do
 The authenticated sync handler derives ownership from the signed-in `users` record. Preserve `ot_meta` (instance), `ot_accounts` (sequence and import state), `ot_records`, `ot_operations` (retry receipts) and `ot_images` with its private files. Budget space for receipts and tombstones. Never prune these to free space.
 
 1. Pause client writes and stop the service. Back up the database and files together. Preserve the matching binary, hooks and migration.
+
+   Rehearse restoring the offline backup in an isolated, disposable directory. Use the matching PocketBase version, hooks, migration and private files. Never expose the copy, connect existing clients to it or roll back in place. Read the restored image files. Compare their bytes, the instance ID, each account’s sequence and the records with the original server’s state at backup time. Stop if anything differs or cannot be read.
+
 2. For an existing **fresh-package** server adding habits, replace the complete `pb_hooks` directory with this revision before upgrading clients. No additional migration is needed. Old hooks reject the habit collections and can block sign-in and sync.
 3. Restart and recheck the instance, sequence, sign-in and [shared sync contract](../features/common/sync-and-storage.md). Confirm habit checks and a task image on a second device.
 

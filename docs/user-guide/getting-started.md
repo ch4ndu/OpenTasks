@@ -10,6 +10,10 @@
 
 ## Before you install
 
+Once a newer build upgrades your library, **never open that library with an older build**. This applies even if you use OpenTasks without sync or both builds show **1.2.0**.
+
+Desktop builds share data under the same computer login. To compare builds, use a separate login or another device.
+
 > **If an older installation is connected to PocketBase, stop before upgrading over it.** Keep the original device, installation and backups intact. OpenTasks has no in-app transfer from legacy PocketBase or between providers.
 
 These guides describe the development build. Android and Desktop can show version **1.2.0** for two different builds. Look for the sign-in options or the connection choice in Settings.

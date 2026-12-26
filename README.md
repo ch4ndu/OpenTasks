@@ -8,7 +8,7 @@ Organize tasks, decide what to do next, and see your plans on a calendar. Keep n
 
 ## Start here
 
-These guides describe the development build with **Get started** and **Connect a backend** on Welcome. The [v1.2.0 tag](https://github.com/ch4ndu/OpenTasks/tree/v1.2.0) has a different PocketBase connection process, even though both builds can show 1.2.0.
+These guides describe the development build with **Get started** and **Connect a backend** on Welcome. The [v1.2.0 tag](https://github.com/ch4ndu/OpenTasks/tree/v1.2.0) has a different PocketBase connection process, even though both builds can show 1.2.0. **Once a newer build has upgraded your library, never open it with an older build.**
 
 > **Already using an older PocketBase installation?** Keep it and its data intact. Read [Before you install](docs/user-guide/getting-started.md#before-you-install) first. If you see **Replace server data?**, stop. Confirming can delete the existing account's server data.
 
