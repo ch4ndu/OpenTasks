@@ -1,56 +1,31 @@
-# Attachments
+[Engineering Guide](../../engineering/README.md) / [Tasks](../tasks.md)
 
-## Overview
+# Task image attachments
 
-Attachments are designed as owner-based shared infrastructure. Each attachment records an `ownerType`, `ownerId`, and `kind`, which allows the same table and sync collection to support multiple feature owners over time.
+The `attachments` table supports ordered images on tasks. Each row identifies its task through `ownerType = "task"` and `ownerId`, with `kind = "image"`. Notes, habits and countdowns have no attachment controls. See [add and view task images](../../user-guide/tasks.md).
 
-The current implemented feature is task image attachments:
+## Save and retry
 
-- `ownerType = "task"`
-- `kind = "image"`
-- Multiple ordered images per task.
-- Local-first storage with thumbnails.
-- Private Firebase Storage or PocketBase image uploads and downloads. Keep each immutable version private and verify the attachment tombstone and object generation before cleanup.
+`ObserveTaskImagesUseCase` supplies the editor and full-screen viewer. `ObserveTaskImageSummariesUseCase` supplies the indicators on task list and Matrix rows. The editor uses `AddTaskImageAction` and `RemoveTaskImageAction`.
 
-Notes, countdowns, and other owners do not currently have attachment UI or domain actions.
+The picker stays busy until result delivery. Save and Delete wait for it. A new task must have an ID before images can be attached, so the form commits the task first. Edits also commit before pending images. If a new task saves but an image fails, the edit screen receives the failed selection once for that task and account epoch. Retry there without creating a duplicate task.
 
-## User Flow
+## Image limits and storage
 
-In the task editor, users can add pending images from the platform picker or camera where available. For new tasks, the app saves the task first and then saves pending images against the new task id. For existing tasks, pending images are attached after the task update completes.
+`AttachmentFilePolicy` limits each source to 32 MiB, 16,384 pixels per side and 64 million pixels in total. Pending images share a 64 MiB budget per draft. The storage layer checks dimensions before full decoding. It optimizes the long edge to at most 1,600 pixels and creates a 320-pixel thumbnail at quality 80. Uploads and downloads are capped at 5 MiB per image.
 
-Existing task images appear as thumbnails in the editor and as lightweight image indicators in task list and matrix rows. Users can open an existing image in a full-screen viewer and delete it.
+| Platform | Intake and local storage |
+| --- | --- |
+| Android | Gallery or camera. Apply EXIF orientation. Store WebP on Android 11 and later, JPEG on earlier releases, under the app’s files directory. |
+| iOS | Copy one `PHPicker` representation while its URL is valid. Read at most 32 MiB plus one byte to detect overflow. ImageIO checks dimensions and orientation. Camera capture uses `UIImage` preprocessing. Store JPEG under the app’s Documents directory. |
+| Desktop | Choose a file. Skia resizes and encodes WebP with JPEG fallback under `~/.opentasks/attachments/images`. Camera capture is unavailable. |
 
-If image save fails after a new task is created, the task remains saved and failed pending images are handed off to the edit flow so the user can retry instead of losing the selection.
+## Transfer and cleanup
 
-## Technical Design
+`AttachmentSyncAdapter` separates metadata from immutable image versions. Firebase stores metadata in Firestore and bytes in private Storage objects at `users/{uid}/attachments/{attachmentId}/{version}`. PocketBase stores records and protected `ot_images` files behind the authenticated sync route. Local paths and thumbnails stay on the device.
 
-The local model is `Attachment` in the `attachments` Room table. Important fields include owner identity, local image path, thumbnail path, remote file name, MIME type, dimensions, sort order, sync state and soft-delete flags.
+- Validate the owner, parent task, version, media type and size before publishing a pointer. Retries check existing bytes and metadata. Recheck the row and remote revision before installing a download. A missing file leaves a retryable transfer and cannot delete a task.
+- Register both paths in the account’s `attachment_file_cleanup` table before the first write. Drop the entry when an exact row reference is confirmed, or after deletion and a check that the file is absent. Failed, cancelled, superseded and competing downloads remain recoverable after restart.
+- Task deletion commits attachment and task-tag tombstones with the task in one Room transaction. File cleanup follows commit. Preserve paths held by recovery drafts. Verify the remote attachment tombstone and object generation before removing a version.
 
-Domain actions currently include `AddTaskImageAction` and `RemoveTaskImageAction`. Read use cases include `ObserveTaskImagesUseCase` for editor images and `ObserveTaskImageSummariesUseCase` for task row affordances.
-
-Platform storage is abstracted by `AttachmentFileStorage`:
-
-- Android stores optimized image files under app files, respects EXIF orientation, uses WebP on Android 11+, and falls back to JPEG.
-- iOS stores optimized JPEG files under the app documents attachment directory.
-- JVM stores optimized and thumbnail files under `~/.opentasks/attachments/images`, using Skia to resize and encode WebP with JPEG fallback.
-
-Image intake rejects sources larger than 32 MiB, any source dimension above 16,384 px, or more than 64 million decoded pixels before allocating the full decoded image. Accepted images are optimized to a 1600 px maximum long edge with 320 px thumbnails, quality 80, and a 5 MiB upload cap.
-
-iOS gallery selection uses one-image `PHPicker` file representations. The temporary representation is copied through a 32 MiB-plus-one bounded native read while the provider callback owns its URL; ImageIO then validates metadata and applies orientation while producing the stored 1600 px image and 320 px thumbnail. Camera capture retains the camera-specific `UIImage` preprocessing path.
-
-Each allocated image/thumbnail pair is recorded in the account-owned `attachment_file_cleanup` table before the first file write. A file lease is released only after an exact attachment-row read proves the path is referenced, or after deletion proves the path is absent. Failed, cancelled, losing-download, and superseded-file paths therefore remain durably retryable across process death.
-
-## Sync Behavior
-
-Firebase stores task image metadata in Firestore and private, versioned Cloud Storage objects at `users/{uid}/attachments/{attachmentId}/{version}`. PocketBase uses attachment records and protected `ot_images` files through the authenticated sync route. Both providers validate the media type and enforce the 5 MiB limit. The client generates thumbnails and keeps local paths on the device.
-
-Upload retries check existing bytes and metadata. Downloads must still match the attachment when installed. A failed transfer stays retryable. A missing image cannot delete a task. The sync service records a deletion before attempting remote cleanup. Keep image files while a recovery draft references them.
-
-## Related Docs
-
-- [Tasks](../tasks.md) for the current task image UI.
-- [Sync and Storage](sync-and-storage.md) for the broader sync model and migrations.
-
-## Current Limitations
-
-The attachment model is generic, but only task images are wired today. Adding attachments to notes, countdowns, or other owners requires owner-specific UI, use cases/actions, and any needed row affordances.
+To check transfer, [open the image on a second device](../../runbooks/firebase-verification.md#exercise-two-devices). For failed uploads, see [sync recovery](../../user-guide/sync/recovery.md).

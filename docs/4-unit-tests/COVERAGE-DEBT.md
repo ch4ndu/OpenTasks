@@ -1,11 +1,36 @@
-# Coverage Debt
+[Engineering Guide](../engineering/README.md) / [Tests](TESTING.md) / Coverage debt
 
-This is a compact risk ledger, not a request for a broad integration harness. Remove an entry only when the listed boundary is covered by a focused, maintainable test or an equivalent owner-approved host check.
+# Coverage debt
 
-| Boundary | Risk and why focused automation is insufficient | Current evidence | Removal trigger |
-| --- | --- | --- | --- |
-| iOS Share Extension durable publish and host intake | Native `NSItemProvider` completion ordering, App Group file protection/locking, extension alerts, app lifecycle delivery, and process interruption require an extension/app host; portable tests cannot prove them. | Bounded Swift source contract; deterministic 24-hour pending discovery and single-use claim/recovery; common readiness/ticket/review tests; Swift/Kotlin and Xcode compile inspection. Owner manual checks: cancel before Save; saved item with app closed; multiple pending FIFO; signed-out then active; task Save/Cancel; ICS confirm/cancel; account switch during claim; background/resume during disk claim; background/resume while task or ICS review is open; expired/full queue; app termination before and after claim; injected App Group I/O failure and Retry. Device/runtime evidence remains unrun. | Add a focused extension-host/App Group integration test for provider ordering, quota/TTL/recovery, lifecycle readiness, and localized feedback when a maintainable host seam is approved. |
-| Android `ContentResolver` share/import integration | Provider metadata, stream cancellation, strict UTF-8 decoding, and late-generation rejection depend on Android framework behavior. | Bounded reader/source-contract tests plus Android compile/lint inspection. | Add a focused resolver seam test covering dishonest metadata and cancellation when an inexpensive framework fake is approved. |
-| macOS Calendar permission/AppleScript integration | Permission prompts and AppleScript/calendar availability are host-service behavior; JVM process-runner tests do not prove Calendar authorization or script semantics. | Process-runner success/non-zero/timeout/cancellation/overflow tests, including bounded child-death polling, and provider source inspection. | Add a focused macOS host check for permission denial and one representative AppleScript response. |
-| Live PocketBase authentication and owner-replacement integration | MockEngine proves the request/session contract but not deployed schema rules, sockets, migrations, or concurrent remote replacement. | Focused `AccountClientSession` MockEngine/auth tests and provider lifecycle tests; no live service is required for local verification. | Obtain separate approval and a controlled service environment for a small live contract check. |
-| iOS bundled ICU deployment metadata | Bundled `libicu.icudtl_dat.o` was built for iOS Simulator 18.5 while linking the retained iOS 18.2 target. | The native build succeeds and iOS 18.2 remains supported; do not raise the target, patch the generated binary, or change Kotlin/Compose tool versions for this warning alone. | Retire when an upstream artifact stops emitting the warning, or after a separate compatibility decision is approved. |
+These gaps need evidence beyond the [host suites](TESTING.md). Record individual runs in [verification](../engineering/verification.md). Retire a gap when a focused, maintainable test or an agreed equivalent check covers the risk. Get separate approval before adding a platform host or persistent server fixture.
+
+## iOS share extension and app
+
+`SharedTaskPayloadTest` exercises readiness, stale account rejection and one review at a time. It cannot exercise `NSItemProvider` completion order, extension alerts, protected App Group files or interruptions between [the native claim](../../iosApp/Shared/ShareHandoffStore.swift) and [app delivery](../../iosApp/iosApp/SharedTaskURLHandler.swift).
+
+An extension and app check needs to cover these cases.
+
+- Cancel before **Save**. Save with the app closed, queue several items and check oldest-first delivery. Try signed out, then open a library.
+- Save and cancel a task. Confirm and dismiss a calendar import. Background the app during a claim and again during each open review. A stale claim must never reach another account. An established review should survive ordinary resume.
+- Change accounts during a claim. Interrupt the process before and after publication. Check for duplicate delivery, expired items after 24 hours, a full queue, and feedback and retry after an App Group write failure.
+- Distinguish ambiguous ownership from a corrupt journal. Retain the original content and follow [share recovery guidance](../known-issues.md). Expiry cannot repair a malformed journal.
+
+## Android content providers
+
+`FileContractTest` covers byte limits and malformed UTF-8. `SharedTaskPayloadTest` covers stale account and host changes. A focused Android `ContentResolver` check still needs a provider with misleading size metadata, a cancelled stream and a late result after the receiving request changes. Check that the app rejects oversized or stale input without opening an editor.
+
+## macOS Calendar
+
+`JvmProcessRunnerTest` covers output, nonzero exit, timeout, cancellation, overflow and child termination. A macOS host check needs Calendar permission denial and one permitted AppleScript response. Verify the imported dates and the feedback when access is denied.
+
+## Live Firebase and PocketBase
+
+MockEngine, Room and session tests cover client requests, conditional writes, recovery and owner checks. They cannot establish deployed rules, hook compatibility, file access or concurrent behavior on a real service. The opt-in Firebase checkpoint is separate from ordinary JVM coverage.
+
+Use [both provider procedures](../runbooks/sync-provider-verification.md) with approved test accounts and isolated data. Check access isolation, concurrent claims on an empty account, interruption and resume, deleted-note activation, conflict recovery and opening an image on a second device. Keep the gap open for any unexercised provider or client platform.
+
+## iOS simulator deployment warning
+
+An earlier native link reported that bundled `libicu.icudtl_dat.o` targeted iOS Simulator 18.5 while the project targeted 18.2. Recheck the linker output with the current toolchain. Keep 18.2 unless a separate compatibility decision changes it. Avoid patching generated binaries or changing tool versions solely to hide the warning. Retire this entry when the upstream artifact no longer triggers it or a reviewed target change resolves it.
+
+See [outstanding device and provider checks](../engineering/verification.md#verification-still-needed) before release.

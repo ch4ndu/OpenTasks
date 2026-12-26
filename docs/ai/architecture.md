@@ -1,92 +1,83 @@
-# OpenTasks Architecture
+[Engineering Guide](../engineering/README.md) / Architecture conventions
 
-Load this when working on architecture, source layout, dependency flow, or cross-layer behavior.
+# OpenTasks architecture conventions
+
+Use these rules for source layout, dependency direction and cross-layer changes. See [the architecture overview](../ARCHI.md) for startup, data flow and platform behavior.
 
 ## Stack
 
-- Kotlin Multiplatform Compose targeting Android, iOS, and JVM Desktop.
-- Room database with `BundledSQLiteDriver` and KSP code generation.
-- Koin DI with `sharedModule` in common code and per-platform `platformModule` database builders.
-- AndroidX Navigation 3 for app navigation.
-- `kotlinx-datetime` for date/time logic.
+Prefer Kotlin and Compose Multiplatform in `commonMain`. Reuse Navigation 3, Koin, Room with `BundledSQLiteDriver` and KSP, and `kotlinx-datetime`. Keep dependency versions in the [catalog](../../gradle/libs.versions.toml). Follow the [dependency policy](audit.md#phase-5-dependency-and-lint-policy) when updating them.
 
 ## Layering
 
-- Data layer owns models, DAOs, repositories, database setup, sync adapters, and date/time boundary conversion.
-- Domain layer owns read UseCases and write Actions.
-- ViewModels are per screen and inject UseCases/Actions, never repositories.
-- Use feature-scoped MVI. Screen adapters dispatch sealed intents through synchronous exhaustive handlers. Keep interacting choices in explicit state transitions and expose read-only projections. A passive observer such as Appearance needs no artificial intent.
-- Preserve admission-time ownership of account-bound operations. Keep critical results in state until their designated consumer claims the matching instance, request or revision.
-- UI renders state and sends events. Filtering, sorting, grouping, and mapping belong in UseCases or ViewModels, not composables.
-- Expensive screen projections and mode-specific UI state belong in the screen ViewModel. Keep transient view mode and selected-date state in memory unless there is an explicit persistence requirement. Calendar row/day projections are immutable, equality-reused values built on `Dispatchers.Default`; measured-height prefix selection is the only layout-boundary exception.
+- Keep models, DAOs, repository implementations, database setup, sync adapters and time conversions in the data layer. Expose repositories through interfaces.
+- Inject domain UseCases and Actions into screen ViewModels. Never inject repositories into ViewModels or call DAOs from composables.
+- Use feature-scoped Model–View–Intent. Screen adapters send sealed intents. Handle them synchronously and exhaustively before launching asynchronous work. Model interacting choices as explicit state transitions. A passive observer such as Appearance needs no artificial intent.
+- Publish read-only state. Keep critical outcomes until their designated consumer acknowledges the matching instance, request or revision. Distinguish a committed write with a maintenance warning from a failed write.
+- Put filtering, sorting, grouping and formatting in UseCases or ViewModels. Keep transient view mode and selected dates in memory unless persistence is required. Follow [Compose conventions](ui.md) for subscriptions and state ownership. Calendar reuses unchanged day and row projections built on `Dispatchers.Default`. Only measured prefix selection belongs at the layout boundary.
 
-## UseCases And Actions
+## UseCases and Actions
 
-- Reads use one UseCase class per read operation. UseCases return `Flow` via `operator fun invoke()`.
-- Writes use one Action class per write operation. Actions expose `suspend operator fun invoke(...)`.
-- Actions handle timestamps with `localNow()`; repositories convert local values to UTC for persistence.
-- New features should create or reuse UseCases/Actions first, then wire them into the relevant ViewModel.
+- Reuse or add one focused UseCase per read. Observable reads return `Flow` through `operator fun invoke()`. Pure transformations such as parsing can return a value directly.
+- Use a focused Action with `suspend operator fun invoke(...)` for each write. Use `localNow()` for ordinary timestamps. Repositories own UTC conversion. Preserve explicit import and notification exceptions and civil day keys in [data and time rules](data-sync-time.md).
+- Register dependencies in `sharedModule`. Use the platform's `platformModule` for the Room builder and native services. Check Koin resolution when constructors change.
 
-## Source Layout
+## Source layout
 
-```text
-composeApp/src/commonMain/kotlin/.../
-├── data/          # Models, DAOs, repositories, DB, sync
-├── domain/        # UseCases and Actions
-├── viewmodel/     # Per-screen ViewModels + AppViewModel
-├── ui/            # Screens, theme, composables
-└── di/            # Koin modules
-```
+Use `expect` and `actual` only for behavior that needs platform support. Keep the implementations in `androidMain`, `iosMain` or `jvmMain`. See [project layout](../engineering/development.md#find-the-code-to-change) for host and resource locations.
 
-Platform directories are `androidMain/`, `iosMain/`, and `jvmMain/`. Use `expect`/`actual` only when shared common code cannot reasonably handle the behavior.
+### Key files
 
-## Android App Boundary
+Under [the shared package](../../composeApp/src/commonMain/kotlin/com/udnahc/opentasks), follow the existing feature directories.
 
-- `composeApp` is the KMP shared library. It owns common code, Android `actual` implementations, and Room/KSP generation; its Android library namespace is `com.udnahc.opentasks.shared`.
-- `androidApp` is the Android application shell. It owns the application ID/version/build types, manifest, `OpenTasksApplication`, `MainActivity`, notification receivers, sync worker, widget components, and Android resources.
-- Android component packages remain `com.udnahc.opentasks...` so the manifest names, Room database location, widget bindings, notifications, and WorkManager class names stay stable.
-- Build the Android APK with `./gradlew :androidApp:assembleDebug`.
-- Release builds retain verbose application logging through `initKoin`. Sync conflict diagnostics report failure types and differing schema field names without logging record values or credentials.
-
-## Key Files
-
-| Purpose | Path |
+| Responsibility | Location |
 | --- | --- |
-| App entry and navigation | `App.kt` |
-| ViewModels | `viewmodel/` |
-| UseCases and Actions | `domain/usecase/`, `domain/action/` |
-| Database | `data/database/AppDatabase.kt` |
-| DI modules | `di/AppModule.kt` |
-| Date utilities | `data/extensions/DateTimeUtils.kt` |
-| Models | `data/model/` |
-| Version catalog | `gradle/libs.versions.toml` |
+| Composition, account routing and navigation | `App.kt`, `AccountEpochViewModelStoreOwner.kt`, `navigation/` |
+| Screen state and events | `viewmodel/`, `ui/screens/`, `ui/theme/` |
+| Reads, writes and date-relative projections | `domain/usecase/`, `domain/action/`, `domain/time/` |
+| Persistence and conversion | `data/model/`, `data/database/`, `data/dao/`, `data/repository/`, `data/extensions/DateTimeUtils.kt` |
+| Sessions, sync and file ownership | `data/auth/`, `data/sync/`, `data/attachment/` |
+| Dependency registration | `di/AppModule.kt`, `di/KoinInit.kt` |
+
+## Android app boundary
+
+- Keep `composeApp` as the shared library. It owns Android platform implementations, previews and Room generation. Its Android namespace is `com.udnahc.opentasks.shared`.
+- Keep application identity, version, build types, manifest, Application, Activity, receivers, workers, Glance components and Android application resources in `androidApp`.
+- Preserve `com.udnahc.opentasks` and existing component class names. Installed widget bindings, reminders, WorkManager jobs and storage depend on stable identities. Follow [widget rules](widgets.md) for background reads and refresh.
 
 ## Optional sync
 
-- Room 18 keeps one active library. A positive epoch scopes callbacks and sync state. Bind `LOCAL_ONLY` to the reserved owner or `FIREBASE` to a project, UID and supported schema. Bind `POCKETBASE_V1` to the canonical origin including its scheme, server instance, user and version. A legacy `POCKETBASE` value is upgrade evidence only. Never silently adopt or upload legacy data.
-- Local only needs no client. Select one provider at runtime through `BackendSessionFactory`. Both use shared Ktor REST with platform engines and token stores. Firebase Authentication establishes the UID, Firestore stores per-user records and Cloud Storage holds private versioned images. PocketBase uses the [versioned server package](../runbooks/pocketbase-setup.md) for conditional transactions and protected files.
-- Only local and authenticated sessions mount the navigation subtree. Serialize mutations and transitions through `AccountMutationGate`. Require an online final sync and no pending edits, reviews or files before logout or switch. Persist transition phases across process death.
-- Connecting a local library requires a detached preview, unchanged local content and an atomic empty-account reservation. Seed and verify the same import before activation. Never clear a destination to make it eligible.
-- Keep sync logic in `SyncService`, the owner-scoped gateway and adapters. Read [sync and storage](../features/common/sync-and-storage.md) and [data rules](data-sync-time.md) for checkpoints, completion history, recoverable edits and cleanup.
-- Keep builds independent of provider settings. Follow [provider verification](../runbooks/sync-provider-verification.md) before release.
+- Keep builds independent of provider settings. Select Firebase or PocketBase at runtime through `BackendSessionFactory`. Preserve shared Ktor clients, platform engines and credential stores. Local use needs no client.
+- Keep one active Room library. Bind `LOCAL_ONLY` to the reserved owner, `FIREBASE` to the project and user, or `POCKETBASE_V1` to the canonical origin, instance and user. Validate the supported version and positive epoch. Treat legacy `POCKETBASE` only as upgrade evidence. Never silently adopt or upload an unverified cache.
+- Mount library navigation only for local or authenticated sessions. Capture the owner and epoch when admitting work. Revalidate them inside the single `AccountMutationGate` before acting. Retire the old ViewModel store on epoch change or sign-out.
+- Keep Room 19 migrations explicit. Scope checkpoints, record revisions, task reviews and file references to the owner and epoch. Use `SyncService`, the session's gateway and ordered adapters. Preserve all ten collections, including habits and checks, across inventory, sync and recovery.
+- Preview local upload in a separate session. Revalidate the unchanged source and files, reserve an empty destination atomically and verify the same import before activation. Never clear or merge an occupied destination. Preserve transition phases across process death. Switch or sign out only after a successful online final sync with no outstanding work.
+
+See [sync and storage](../features/common/sync-and-storage.md) for the protocol and [provider checks](../runbooks/sync-provider-verification.md) for release scenarios.
 
 ## External boundaries and cleanup
 
-- External file/share data is bounded by byte count and decoded with strict UTF-8 before parsing or navigation. Rejections are typed and localized; raw platform exception text and user-authored content do not enter diagnostics.
-- Native share handoffs carry user content through a bounded, single-use platform container. The iOS extension publishes a 24-hour pending envelope before reporting success and does not depend on opening the containing app. Launch, foreground activation, and exact-shape nonce URLs only signal one serialized scanner. It may claim while the app is active and the active account UI is mounted and idle, after reserving a ticket for that readiness generation and owner/epoch; backgrounding or another readiness change invalidates publication from that ticket. An established review lease survives ordinary background/resume. The shared consumer atomically acquires one review lease while removing the queue head and holds it through task-editor exit or the terminal confirmed ICS-import path.
-- Every temporary or replaced native resource has one owner and one idempotent cleanup path. This includes provider sessions and Ktor HTTP engines, attachment files, and JVM Calendar child processes. Attachment file ownership is durably leased in Room before the first write; exact row rereads transfer a referenced lease, while deletion must prove absence before releasing an unreferenced lease.
-- Cancellation remains cancellation across file import, export handoff, attachment work, sync, Settings, and authenticator sessions. Do not convert `CancellationException` into ordinary failure state or continue destructive work after cancellation.
-- JVM Calendar commands use a timeout- and 16 MiB-output-bounded process runner that drains merged output without deadlock and destroys/forcibly destroys children on timeout, cancellation, or overflow.
+- Bound external file and share reads by bytes. Decode text strictly as UTF-8 before parsing. Return typed failures for localized feedback. Release logging can be verbose. Limit diagnostics to safe failure types and schema field names. Exclude raw platform errors, field values, credentials, private paths and user content.
+- Keep native shares single-use. The iOS extension saves a pending envelope for up to 24 hours without relying on app launch. Launch, activation, readiness changes and validated nonce URLs signal one scanner. Claim only while the app is active and the mounted library is idle. Bind the claim to its owner and epoch before reading content. Recheck the readiness generation before publication. Preserve ambiguous ownership evidence.
+- Remove the queue head and acquire the review lease atomically. Keep it through editor exit or the terminal calendar import result. Backgrounding invalidates an in-flight claim's readiness. An established review survives ordinary resume. See [share intake](../features/common/import-export.md).
+- Give each temporary resource one owner and an idempotent cleanup path. Close abandoned provider sessions and engines. Lease attachment paths in Room before writing. Reread the exact stored references before transferring ownership. Confirm deletion before releasing an unreferenced lease.
+- Preserve cancellation through imports, export handoffs, attachments, Settings, authentication and sync. Never turn `CancellationException` into ordinary failure or continue destructive work after cancellation. Keep JVM Calendar commands time-limited, drain merged output up to 16 MiB and terminate children on timeout, cancellation or overflow.
 
-## Quick Add
+## Quick add
 
-- Quick Add parsing is a pure common UseCase. The entry-scoped ViewModel owns the stable reference time, recognized/dismissed tokens, validation, save state, and captured active-cache boundary; composables never parse input.
-- The parser is offline, deterministic, English-only, suffix/token-bounded, and limited to the grammar documented in `docs/features/tasks.md`. Do not add fuzzy matching, AI/network parsing, categories, tags, priorities, reminders, or arbitrary recurrence intervals without a new approved contract.
-- Quick Add and the full task editor receive the same opening-surface category, priority, and optional Calendar civil date. Explicit parsed date/time/recurrence overrides only its corresponding inferred field. Persistence reuses `AddTaskAction`.
+Use the deterministic offline parser and the [bounded English grammar](../features/tasks.md). The entry ViewModel owns the fixed reference time, recognized and dismissed tokens, validation, save state and opening account. Keep parsing out of composables. Fuzzy or network parsing, inferred categories, tags, priorities, reminders and arbitrary recurrence intervals require a separately approved contract.
 
-## Priority System
+Pass the same list, priority and optional Calendar date to Quick add and the full editor. Parsed date, time or recurrence overrides only the corresponding inferred field. Save through `AddTaskAction`. A transfer to the full editor initializes its draft once without saving.
 
-- `HIGH` = Urgent and Important, quadrant I, red.
-- `MEDIUM` = Not Urgent and Important, quadrant II, amber.
-- `LOW` = Urgent and Unimportant, quadrant III, blue.
-- `NONE` = Not Urgent and Unimportant, quadrant IV, green.
+## Priority system
+
+Keep the existing mapping and use shared theme colors.
+
+| Priority | Quadrant | Importance and urgency | Color |
+| --- | --- | --- | --- |
+| `HIGH` | I | Urgent & Important | Red |
+| `MEDIUM` | II | Not Urgent & Important | Amber |
+| `LOW` | III | Urgent & Unimportant | Blue |
+| `NONE` | IV | Not Urgent & Unimportant | Green |
+
+Before handoff, follow [implementation guidance](feature-implementation.md) and select [checks for the affected paths](../engineering/verification.md).

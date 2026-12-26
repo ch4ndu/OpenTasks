@@ -1,67 +1,58 @@
-# Import and Export
+[Engineering Guide](../../engineering/README.md) / [Settings](../settings.md)
 
-## Overview
+# Task imports, exports and sharing
 
-OpenTasks can bring external data into tasks and export tasks for use elsewhere. Import/export is task-centered; notes and countdowns do not currently have dedicated export formats.
+[Manage your data](../../user-guide/managing-data.md) explains the file controls. CSV and ICS exchange task fields. Neither format backs up a library. Both omit images, note links, the completion logbook, habit history, countdowns, account state and pending conflict drafts. Keep the original installation and backups.
 
-## Calendar Import
+## Calendar and ICS import
 
-Calendar import reads events from the platform calendar after permission is granted. Imported events become tasks in the stable `Calendar Imports` category and receive the stable `Imported` tag.
+**Settings → Import → Import from Calendar** reads events on Android, iOS and macOS. The app never writes edits back to the device calendar. Android and iOS use platform permission flows. On macOS, passive checks must avoid activating Calendar. Only an explicit import runs JavaScript for Automation (JXA), which can prompt for consent. Validate the bounded JSON response before use. Windows and Linux have no device calendar provider.
 
-On macOS, passive permission refreshes must not execute AppleScript because addressing the Calendar application activates it. OpenTasks queries Calendar only after the user explicitly starts a calendar import from Settings; macOS resolves any Automation consent at that point.
+`FetchCalendarEventsUseCase` reads at most 10,000 eligible events in deterministic order. A 10,001st event produces a localized overflow error. Narrow the range before retrying. **Import from .ics file** uses `ParseIcsUseCase`. A nested alarm’s summary, description, recipients and UID cannot replace the event’s own fields.
 
-`ImportCalendarEventsAction` assigns a deterministic identity from the first 16 bytes of a platform SHA-256 digest to each occurrence. A source UID is paired with its occurrence token; UID-less rows use the complete normalized record plus a stable identical-row ordinal. Existing legacy external ids remain one-use compatibility aliases within each import batch, so a canonical match never consumes an alias and formerly colliding rows can import canonically. Event metadata such as location, URL, organizer, status, attendees, all-day state, and time range is preserved on the task where supported by the task model.
+Both paths use `ImportCalendarEventsAction` to create tasks in **Calendar Imports** with the **Imported** tag. The action retains available time ranges, all-day state, location, URL, organizer, status and attendees.
 
-Platform calendar providers return at most 10,000 eligible events in deterministic order. A 10,001st event is a typed, localized overflow rather than a truncated import. Android converts all-day UTC civil dates to local civil starts and makes the exclusive end date inclusive. macOS keeps passive permission checks side-effect-free and uses a bounded, structurally validated JXA JSON response only after the explicit Import action.
+Android translates all-day UTC dates into local civil dates. New calendar and ICS imports normalize the end to the last included millisecond after duplicate detection. A three-day event spans three dates in Reimagined [Calendar](../calendar.md). Classic groups it on the start date. Older midnight ends can be inclusive or exclusive without a reliable source marker. Leave these records intact.
 
-New all-day calendar and ICS imports store the final included millisecond as the task's end. A three-day event therefore occupies all three days in Reimagined Calendar and exports with the following date as its exclusive ICS end. Classic Calendar retains its start-day grouping. This normalization happens after duplicate detection, so existing import identities remain stable. Existing imported tasks are preserved: older records can contain either inclusive or exclusive midnight ends without a reliable source marker, so their display/export ambiguity cannot safely be corrected automatically.
+## Duplicate detection
 
-## ICS Import and Export
+`ImportedIdentityBatch` uses the first 16 bytes of a SHA-256 digest. A source UID pairs with an occurrence token. Without a UID, the normalized record and an ordinal distinguish identical events. CSV uses normalized rows and repeated-row ordinals. Each historical external ID can match once per batch. A canonical match leaves the historical alias available for previously colliding rows.
 
-ICS import creates tasks from the event's own properties. A nested alarm's summary, description, recipients, or UID cannot overwrite the event's fields. For previously importable events, duplicate detection retains the historical identity and source-order ordinal. Reimport skips existing tasks, including user edits. ICS export generates calendar text from tasks and saves it with the platform file saver.
+Imports commit one task at a time. If a batch stops partway through, retrying the same input skips existing matches and preserves user edits. ICS keeps historical identities and source order for previously importable events. CSV preserves historical interpretations of reminder and recurrence fields for identity even when a fresh import now parses them differently.
 
-## CSV Import and Export
+## CSV and ICS output
 
-CSV import supports TickTick-style task CSV files. Header matching is locale-independent, and parsed rows become tasks through `ImportCsvTasksAction` with canonical SHA-256 identities and the same one-use legacy-alias compatibility rule.
+`SettingsViewModel` prepares files with `GenerateCsvExportUseCase` or `GenerateIcsExportUseCase` and a platform `FileExportLauncher`. Both read tasks in UTC.
 
-The CSV `Reminder` column stores whole minutes before the task start, including zero for an alert at the start. Export keeps representable date and duration reminders and legacy calendar reminders with an equivalent fixed offset. After a successful save, Settings shows the exported task count and a separate warning if it omitted end-relative reminders, recurring calendar reminders with a variable offset, or other offsets the column cannot express. The warning belongs to that save and appears once, even if Settings was recreated.
+- **ICS** emits `VEVENT` records. An undated task uses its creation time. All-day events export an exclusive end on the following civil date. Status maps to confirmed or tentative. Recurrence rules and alarms are omitted.
+- **CSV** uses TickTick-style headers. `ImportCsvTasksAction` resolves lists and creates completed or open tasks. A completed row without a completion timestamp receives the import time, which also appears in the logbook. Export represents To Do and In Progress with the same status.
+- **Reminder** in CSV stores whole minutes before the start, including zero. Date, duration and legacy reminders with fixed representable offsets can round-trip. A successful save reports the task count and warns once about omitted end-relative, varying recurring calendar or otherwise unrepresentable offsets. In older files `-PT-1M` restores an at-end reminder. `-PT1M` means one minute before the start.
+- **Repeat** preserves the weekday rule `FREQ=DAILY;BYDAY=MO,TU,WE,TH,FR` and the Friday-to-Monday transition. Lowercase or spaced keys can parse without changing historical duplicate matching.
 
-On fresh import, the exact token `-PT-1M` from older OpenTasks exports restores an at-end reminder. `-PT1M` means one minute before the start. Duplicate detection uses the historically parsed reminder sequence and repeated-row ordinal, so importing the same file again preserves existing tasks.
+Incoming shares wait during export preparation and the native save. Leaving Settings retires the request and clears progress without reporting success. On Android, document requests and camera capture retain their identity through configuration changes. Payloads stay in retained memory and reach the current started screen once. Leaving the screen or account retires the request. Process death is outside this guarantee.
 
-The supported weekday recurrence (`FREQ=DAILY;BYDAY=MO,TU,WE,TH,FR`) round-trips as weekdays only, preserving the Friday-to-Monday transition. Import identities retain the historical recurrence interpretation, separately from corrected task behavior, so previously imported rows and repeated-row ordinals still deduplicate. This also preserves identity for lowercase or spaced recurrence keys newly recognized by the parser. Reimport does not rewrite an existing task's recurrence.
+## Share intake and limits
 
-On Android, a pending document selection/export or camera capture survives configuration recreation with its original request identity. Payloads remain in retained memory rather than the saved-state Bundle, and results are handed to the current started screen once. Leaving the owning screen/account retires the request. This guarantee does not cover process death.
+Text and URLs prefill a task draft. A shared ICS payload requires confirmation before parsing or persistence. Image and document sharing into a task is unsupported. Add [task images](attachments.md) from the editor.
 
-Active export preparation and native export work keep incoming shared items queued for review. Leaving Settings retires the export request and clears its pending progress, so returning to the same Settings entry permits another export. Retirement does not report export success.
+| Input | Limit and behavior |
+| --- | --- |
+| Imported CSV or ICS file | 5 MiB on all targets. Enforce the bounded read even if Android provider metadata reports a smaller size. |
+| Android share | Up to eight providers or URIs. A ninth returns `too_many_items`. |
+| Shared payload | 32 KiB total UTF-8 across description, URL, ICS text and filename. The filename alone cannot exceed 255 UTF-8 bytes. |
+| iOS App Group | 64 KiB per envelope, up to 64 envelopes and 4 MiB total. Reject timestamps more than 60 seconds ahead. Entries expire after 24 hours. |
 
-## System Share Intake
+Android `MainActivity` accepts `ACTION_SEND` and `ACTION_SEND_MULTIPLE`. It extracts the first URL, avoids repeating a standalone URL in the description and routes calendar streams or raw ICS text to import. A newer intent cancels the previous read and invalidates late results.
 
-System share intake supports text, URLs, and calendar payloads. Text and URLs prefill Create Task fields. ICS payloads require explicit confirmation before the shared import path parses or persists them.
+`ExternalInputPolicy` and platform readers distinguish `too_large`, `too_many_items`, `invalid_file_type`, `invalid_utf8` and `unreadable` where supported. Show localized errors without platform exception text. Cancellation stops bounded reads and shared ICS import without publishing an ordinary error.
 
-On Android, the main activity handles `ACTION_SEND` and `ACTION_SEND_MULTIPLE`. Shared text becomes a task description, the first URL found in shared text fills the task URL field, and calendar MIME streams or raw ICS text route to ICS import.
+## iOS share recovery
 
-On iOS, the Share Extension accepts text, URLs, and calendar event payloads. Save durably publishes one bounded, owner-only envelope to the `group.com.udnahc.opentasks` App Group, then reports that the item is saved for review; Cancel before Save publishes nothing. The flow does not depend on `extensionContext.open`, so the pending record remains when the containing app is closed or cannot be opened. Publish I/O or full-queue failures stay visible in the extension with Retry and Cancel.
+1. The Share Extension’s **Save** publishes one owner-only envelope to `group.com.udnahc.opentasks` for later review. The app can be closed. **Cancel** before Save publishes nothing. A full queue or write failure leaves **Retry** and **Cancel** available. New submissions cannot evict fresh records.
+2. `SharedTaskURLHandler` serializes scans on launch, activation and renewed readiness. Only an exact legacy `opentasks://share?nonce=<64-lowercase-hex>` URL can also signal a scan. Content-bearing URLs or extra parameters are ignored.
+3. The app must be active with a mounted library and an idle review surface. `ShareHandoffStore` selects the oldest pending file by modification time, then nonce. Under a file lock it binds the claim to the account and epoch before reading the payload. Publication checks that ownership and the readiness generation again.
+4. One review stays active through task editor exit or ICS dismissal, cancellation or result consumption. Backgrounding can interrupt intake without releasing an established review. Never redirect a bound item to a different account.
 
-The containing app scans on launch, foreground activation, a strict legacy `opentasks://share?nonce=<64-lowercase-hex>` signal, and every transition from blocked to ready. These signals coalesce through one serialized scanner. It discovers the oldest valid pending record by creation time then nonce, reserves a process ticket for the exact active, mounted account/epoch and readiness generation, and only then atomically claims/deletes the disk record. Backgrounding or another readiness change invalidates publication from an in-flight ticket, and stale publication is rejected rather than retargeted to a later account. The app admits one item at a time: text and URLs hold intake while Create Task is open, and ICS holds it through confirmation and import completion. An established review remains leased across ordinary background/resume. Signed-out, restoring, inactive, busy, or full states leave disk records pending. Legacy content-bearing share URLs and forged, duplicate, or additional query parameters remain ignored.
+After interruption, restore a claim only with durable evidence that it can be retried. An uncertain publication must not replay. Preserve unreadable ownership evidence. If a partial journal entry could refer to multiple shares, hold the entire set and reject new publications until all candidates expire under the 24-hour policy.
 
-## Boundary limits and rejection
-
-External data is bounded before parsing or navigation:
-
-- File imports accept at most 5 MiB. Android `ContentResolver` metadata is only an early rejection; the bounded stream read remains authoritative. JVM and iOS file readers use the same limit.
-- Android accepts at most eight share providers/URIs. The ninth item is rejected as `too_many_items`.
-- A shared payload is at most 32 KiB in cumulative UTF-8 bytes across description, URL, ICS text, and filename; the ICS filename is at most 255 UTF-8 bytes.
-- An iOS App Group envelope is at most 64 KiB. The pending queue is limited to 64 envelopes and 4 MiB, envelopes remain eligible for 24 hours, and timestamps more than 60 seconds in the future are rejected. A full queue rejects new publication and never evicts a fresh pending record. Temporary, pending, and claimed files are serialized under one native file lock and fail closed on unknown or unsafe entries; interrupted claims are retired rather than replayed.
-- Malformed or unmappable UTF-8 is rejected as `invalid_utf8`, never replaced. Other typed failures are `too_large`, `too_many_items`, `invalid_file_type`, and `unreadable` where the boundary supports them. Rejections are carried through the one-shot event boundary and localized by the app; platform exception text is not shown.
-
-Cancellation remains cancellation: bounded Android/iOS reads and shared ICS import do not publish an ordinary error or continue later work after the caller is cancelled. A newer Android intent cancels the previous bounded read and rejects any late result by generation/current-job checks.
-
-The current deferred roadmap includes share-to-task images/files. Core task image attachment storage exists, but system share intake for images/documents is not wired yet.
-
-## Related Docs
-
-- [Tasks](../tasks.md)
-- [Calendar](../calendar.md)
-- [Settings](../settings.md)
-- [Attachments](attachments.md)
-- [Sync and Storage](sync-and-storage.md)
+For user-facing steps, see [sharing and file troubleshooting](../../user-guide/troubleshooting.md).

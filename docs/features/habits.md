@@ -1,21 +1,22 @@
+[Engineering Guide](../engineering/README.md) / Track
+
 # Habits
 
-The Track tab has a tab bar with Habits and Countdowns. Habits opens first, and the last choice is kept while the app runs. The add button creates whichever is selected. Habits shows a weekly grid, Sunday to Saturday. Use the arrows to view earlier weeks. Future days cannot be marked.
+[Track habits and countdowns](../user-guide/track.md) covers both sections of **Track**. `TrackScreen` shares the toolbar and tabs. The app starts on **Habits** within Track and remembers the selected section across tab changes for the active account epoch. Both add controls follow that selection.
 
-## Tracking
+## Weekly grid and daily counts
 
-Each habit has a name, an optional emoji, an optional time of day (Morning, Daytime or Evening) and a times-per-day target from 1 to 99.
+`HabitsViewModel` combines `ObserveHabitWeekUseCase` with `LocalDaySignal`. The current Sunday-to-Saturday week advances at rollover. A selected past week stays fixed. Each action carries the rendered habit ID and day, so navigating to another week cannot redirect a tap. The day actions reject future dates.
 
-- A once-a-day habit shows a checkbox for each day.
-- A habit with a higher target shows a counter ring. Each tap adds one, up to the target. Long-press or right-click removes one.
-- A progress dot fills when that day meets the target. Past days are compared with the current target.
+A habit has a name, optional emoji, time-of-day label and a daily target of 1–99. **When** offers **Any time**, **Morning**, **Daytime** and **Evening**. Progress for past days uses the current target.
 
-Tap a habit's name to edit or delete it. Deleting hides the habit and its history.
+- At a target of one, checking an empty day adds a completion. Clearing it removes every known completion for that day.
+- Above one, tapping the ring adds one up to the target. Long-press or right-click removes the newest check. `HabitRepositoryImpl` rereads the day’s checks and current target in the write transaction.
 
-## Storage and sync
+## Storage and rollout
 
-`habits` stores the definitions. `habit_checks` stores one row per completion with a civil day key, which is never converted between time zones. Room migration 18 → 19 creates both tables.
+Room 18 → 19 adds `habits` for definitions and `habit_checks` for individual completions. A check stores a civil day key that never shifts with the time zone. Each check has its own ID. Independent offline checks survive sync, so a shared day can show `4/3` even though local additions stop at the target.
 
-Completions are added or tombstoned, never edited, so completions recorded offline on two devices are both kept. A day can then exceed its target, for example `4/3`. Unticking a once-a-day habit removes every completion for that day.
+A check is immutable except for deletion. Both adapters give deletion precedence. Servers reject writes to deleted records in either collection. Checks have no sync parent because a late check for a deleted habit must stay hidden without blocking the rest of the pass.
 
-Deletion wins for both collections. Checks have no sync parent: a completion for a habit deleted elsewhere is accepted and stays hidden. Update the active server's Firestore rules or PocketBase hooks before installing an app version with habits. An older server rejects the new collections, which fails sync and first sign-in.
+Before installing clients with habits, publish the [Firebase rules](../runbooks/firebase-verification.md) or update the [PocketBase hooks](../runbooks/pocketbase-setup.md#backups-and-habit-rollout). Older servers can reject sync and first sign-in. Check [upload compatibility](common/sync-and-storage.md#upload-from-local-only) for libraries frozen before Room 19.
