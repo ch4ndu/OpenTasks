@@ -16,15 +16,14 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import com.udnahc.opentasks.data.extensions.dayOfWeekIndex
 import com.udnahc.opentasks.data.extensions.daysInMonth
 import com.udnahc.opentasks.ui.theme.OpenTasksTheme
-import com.udnahc.opentasks.ui.theme.PrimaryBlue
 import opentasks.composeapp.generated.resources.Res
 import opentasks.composeapp.generated.resources.fri
 import opentasks.composeapp.generated.resources.ic_chevron_left
@@ -77,18 +76,20 @@ internal fun MonthPagerHeader(
     }
 }
 
+private val WEEKDAY_LABEL_RESOURCES = listOf(
+    Res.string.sun,
+    Res.string.mon,
+    Res.string.tue,
+    Res.string.wed,
+    Res.string.thu,
+    Res.string.fri,
+    Res.string.sat,
+)
+
 @Composable
 internal fun WeekdayHeader(modifier: Modifier = Modifier) {
     Row(modifier = modifier.fillMaxWidth()) {
-        listOf(
-            Res.string.sun,
-            Res.string.mon,
-            Res.string.tue,
-            Res.string.wed,
-            Res.string.thu,
-            Res.string.fri,
-            Res.string.sat,
-        ).forEach { dayRes ->
+        WEEKDAY_LABEL_RESOURCES.forEach { dayRes ->
             Text(
                 text = stringResource(dayRes),
                 modifier = Modifier.weight(1f),
@@ -110,9 +111,13 @@ internal fun SelectableDayGrid(
     useLargeCells: Boolean = false,
 ) {
     val dimens = OpenTasksTheme.dimens
-    val totalDays = daysInMonth(year, month)
-    val firstDow = dayOfWeekIndex(year, month, 1)
-    val rows = ((totalDays + firstDow + 6) / 7).coerceAtLeast(6)
+    val accent = MaterialTheme.colorScheme.primary
+    val onAccent = MaterialTheme.colorScheme.onPrimary
+    val (totalDays, firstDow, rows) = remember(year, month) {
+        val days = daysInMonth(year, month)
+        val dow = dayOfWeekIndex(year, month, 1)
+        Triple(days, dow, ((days + dow + 6) / 7).coerceAtLeast(6))
+    }
     val cellHeight = if (useLargeCells) dimens.touchTargetLarge else dimens.reminderRowButtonHeight
     val daySize = if (useLargeCells) dimens.calendarDaySize else dimens.reminderDayButtonSize
 
@@ -141,9 +146,9 @@ internal fun SelectableDayGrid(
                                     .size(daySize)
                                     .then(
                                         when {
-                                            isSelected -> Modifier.background(PrimaryBlue, shape)
+                                            isSelected -> Modifier.background(accent, shape)
                                             isToday -> Modifier.background(
-                                                PrimaryBlue.copy(alpha = 0.3f),
+                                                accent.copy(alpha = 0.3f),
                                                 shape,
                                             )
 
@@ -154,7 +159,7 @@ internal fun SelectableDayGrid(
                             ) {
                                 Text(
                                     text = dayIndex.toString(),
-                                    color = if (isSelected) Color.White
+                                    color = if (isSelected) onAccent
                                     else MaterialTheme.colorScheme.onBackground,
                                     style = if (useLargeCells) MaterialTheme.typography.bodySmall
                                     else MaterialTheme.typography.bodyMedium,

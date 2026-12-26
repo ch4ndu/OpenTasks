@@ -1,43 +1,28 @@
+[Engineering Guide](../engineering/README.md) / Accounts and preferences
+
 # Settings
 
-## Overview
+`SettingsViewModel` owns installation preferences, permission checks, manual sync and export requests. `AuthViewModel` supplies account state and actions. Both use domain operations. See [change settings](../user-guide/settings.md) and [manage devices and accounts](../user-guide/sync/devices-and-accounts.md) for the controls.
 
-Settings centralizes Local only and Firebase account controls, app preferences, sync status, permissions, and import/export entry points.
+## Entry points and account state
 
-## User Flow
+Identify the build by its Welcome screen. The development build offers **Get started** and **Connect a backend**. Tag v1.2.0 used **Use without sync** at sign-in and **Connect to PocketBase** in Settings. Both can display version 1.2.0. If **Replace server data?** appears, stop before confirmation. Preserve a connected legacy installation, its server and backups before any upgrade.
 
-Users can:
+| State | Available path |
+| --- | --- |
+| Clean installation | **Get started** creates a local library. **Connect a backend** opens a pre-created Firebase or PocketBase account, including an existing cloud library. |
+| Local only | **Settings → Sync → Connect a backend** checks a candidate for upload. Review the account, destination and counts. **Upload and connect** requires an empty destination and cannot be cancelled once started. For **Account already in use**, choose **Keep using locally** or **Try another account**. Open the cloud library on a separate clean installation. |
+| Signed in | The **Sync** row requests a pass. **Connected** alone cannot establish a round trip. **Review changes** remains available for pending comparisons and drafts after the banner closes. **Switch account** stays on this backend. Use **Logout** before changing providers. |
+| **Sign in again** | Use **Review settings** when offered and sign in to the original destination and account. If the destination cannot be verified, use **Retry**. |
+| **Previous data on this device** | An ambiguous or legacy cache stays blocked. Stop before **Start fresh on this device** and **Erase device data**. Confirmation permanently deletes device records and files, including unsynced work. The old server is untouched. |
 
-- Choose **Use without sync** without creating an account.
-- In a configured build, sign in to Firebase or connect a local library to an empty account. Review the destination and local counts first. If the destination already has data, keep using the local library or try another account.
-- Under **Sync → Review changes**, resolve conflicting values or recover a draft. The entry is available while changes are pending, even after dismissing the banner.
-- Sync, switch accounts or log out when signed in. Finish pending work before switching or signing out.
-- Change theme mode.
-- Choose Classic or Reimagined interface. The installation preference defaults to Classic and does not switch accounts or duplicate data.
-- Change text size.
-- Check notification and exact reminder permission status.
-- Check calendar permission status.
-- Start calendar, ICS, or CSV imports.
-- Export tasks to CSV or ICS.
+Local only has no manual network sync, connection error or network pull-to-refresh. Remote account changes require an online final sync and no pending work. The app offers no account creation, invitations, password reset, shared libraries or bypass for pending changes. See [sync and storage](common/sync-and-storage.md) and [recovery](../user-guide/sync/recovery.md).
 
-## Technical Design
+## Preferences and device data
 
-`SettingsViewModel` observes installation preferences through settings use cases and writes through Actions such as `TriggerSyncAction`, `SaveThemePreferenceAction`, and `SaveTextSizePreferenceAction`. Account identity, switching, and logout are supplied by `AuthViewModel`, which uses account UseCases and Actions rather than repositories.
+- Room stores **Theme**, **Text size** and **UI experience** for the installation. Classic is the default. Switching to Reimagined uses the same library.
+- **Permissions** reflects notification, exact alarm and calendar access. Desktop disables both notification rows. See [reminder scheduling](common/reminders.md).
+- Dedicated import ViewModels handle calendar, ICS and CSV input. Settings owns the [task export request](common/import-export.md) through native completion or cancellation.
+- **Account → Clear local data** permanently deletes the Local only library and forgets the last backend settings. Logout can retain verified settings for the next setup. Neither action is a recovery procedure.
 
-Installation preferences live in Room. Each active cache has a binding and an epoch. Connecting a library first authenticates a candidate separately, checks the destination and reserves it only after confirmation. A confirmed upload can resume after interruption. A reserved or populated account cannot be replaced. Open an existing cloud account on a clean installation to leave a separate local library intact.
-
-A previous PocketBase cache or an ambiguous installation stays blocked. Inspect the warning before choosing a device-only reset. Reset erases local records and files, including changes that never synced. It leaves the old server untouched.
-
-Local-only mode has no manual Sync action, connection-error status, or network pull-to-refresh. Clear Local Data writes a durable transition before resetting Room and separately records pending attachment-file cleanup, so process death cannot remount a cleared cache as active.
-
-Import dialogs are opened from Settings but handled by dedicated import ViewModels and actions. Export uses `GenerateCsvExportAction`, `GenerateIcsExportAction`, and platform `FileSaver` implementations.
-
-## Shared Capabilities
-
-- [Sync and Storage](common/sync-and-storage.md) for Firebase setup, sync behavior, migrations, and local data reset.
-- [Import and Export](common/import-export.md) for calendar, ICS, CSV, and shared task intake.
-- [Reminders](common/reminders.md) for notification and exact reminder permissions.
-
-## Current Limitations
-
-Account creation, invitations, password reset, account administration, shared tasks, and a discard-pending-data switch path are not supported. The project owner creates accounts in Firebase Authentication.
+Local clear persists `LOCAL_CLEAR` in phase `PRE_RESET` under `AccountMutationGate`. The Room reset records `FILES_PENDING` atomically. A restart retries file cleanup before clearing credentials and publishing `SignedOut`. The previous cache cannot remount during cleanup.

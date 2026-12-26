@@ -42,6 +42,8 @@ import opentasks.composeapp.generated.resources.ic_check
 import opentasks.composeapp.generated.resources.ic_close
 import opentasks.composeapp.generated.resources.ic_open_in_new
 import opentasks.composeapp.generated.resources.loading
+import opentasks.composeapp.generated.resources.retry
+import opentasks.composeapp.generated.resources.saved_items_load_failed
 import opentasks.composeapp.generated.resources.task_notification_due
 import opentasks.composeapp.generated.resources.task_notification_got_it
 import opentasks.composeapp.generated.resources.task_notification_mark_done
@@ -84,6 +86,7 @@ internal fun TaskNotificationSheetHost(
         sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
         uiState = state,
         onDismiss = { close() },
+        onRetryLoad = { viewModel.onIntent(TaskNotificationIntent.RetryLoad) },
         onMarkDone = { viewModel.onIntent(TaskNotificationIntent.MarkDone(event, onTaskUpdated)) },
         onGotIt = { viewModel.onIntent(TaskNotificationIntent.GotIt(event)) },
         onEdit = {
@@ -101,16 +104,23 @@ fun TaskNotificationBottomSheet(
     onMarkDone: () -> Unit,
     onGotIt: () -> Unit,
     onEdit: () -> Unit,
+    onRetryLoad: () -> Unit = {},
 ) {
     ModalBottomSheet(
-        onDismissRequest = onDismiss,
+        onDismissRequest = { if (!uiState.isBusy) onDismiss() },
         sheetState = sheetState,
+        sheetGesturesEnabled = !uiState.isBusy,
+        properties = androidx.compose.material3.ModalBottomSheetProperties(
+            shouldDismissOnBackPress = !uiState.isBusy,
+            shouldDismissOnClickOutside = !uiState.isBusy,
+        ),
     ) {
         TaskNotificationBottomSheetContent(
             uiState = uiState,
             onMarkDone = onMarkDone,
             onGotIt = onGotIt,
             onEdit = onEdit,
+            onRetryLoad = onRetryLoad,
         )
     }
 }
@@ -121,6 +131,7 @@ internal fun TaskNotificationBottomSheetContent(
     onMarkDone: () -> Unit,
     onGotIt: () -> Unit,
     onEdit: () -> Unit,
+    onRetryLoad: () -> Unit = {},
 ) {
     val dimens = OpenTasksTheme.dimens
     val hasTask = uiState.task != null
@@ -141,6 +152,7 @@ internal fun TaskNotificationBottomSheetContent(
         Text(
             text = when {
                 uiState.isLoading -> stringResource(Res.string.loading)
+                uiState.hasReadError -> stringResource(Res.string.saved_items_load_failed)
                 hasTask -> uiState.taskTitle
                 hasEvent -> stringResource(Res.string.task_notification_missing)
                 else -> stringResource(Res.string.loading)
@@ -150,6 +162,15 @@ internal fun TaskNotificationBottomSheetContent(
             maxLines = 2,
             overflow = TextOverflow.Ellipsis,
         )
+        if (uiState.hasReadError) {
+            Spacer(Modifier.height(dimens.spacerSmall))
+            TextButton(
+                onClick = onRetryLoad,
+                enabled = !uiState.isBusy,
+            ) {
+                Text(stringResource(Res.string.retry))
+            }
+        }
         if (uiState.notificationTimeText.isNotBlank() || uiState.dueText.isNotBlank()) {
             Spacer(Modifier.height(dimens.spacerLarge))
             if (uiState.notificationTimeText.isNotBlank()) {

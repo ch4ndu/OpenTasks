@@ -6,6 +6,9 @@ import com.udnahc.opentasks.domain.action.settings.SaveUiExperienceAction
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.udnahc.opentasks.ExternalLaunchResult
+import com.udnahc.opentasks.data.auth.AccountBoundaryExecutor
+import com.udnahc.opentasks.data.auth.AccountBoundaryRejectedException
+import com.udnahc.opentasks.data.auth.withForegroundActionBoundary
 import com.udnahc.opentasks.data.calendar.CalendarPermissionStatus
 import com.udnahc.opentasks.data.model.TextSizePreference
 import com.udnahc.opentasks.data.model.ThemeMode
@@ -78,6 +81,7 @@ class SettingsViewModel(
     private val checkCalendarPermission: CheckCalendarPermissionUseCase,
     private val generateCsvExport: GenerateCsvExportUseCase,
     private val generateIcsExport: GenerateIcsExportUseCase,
+    private val accountBoundaryExecutor: AccountBoundaryExecutor? = null,
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
 ) : ViewModel() {
 
@@ -141,11 +145,21 @@ class SettingsViewModel(
 
     private fun triggerSync() {
         log.d { "Manual sync triggered" }
+        val expectedBoundary = accountBoundaryExecutor?.captureAuthenticatedForegroundBoundary()
+        if (accountBoundaryExecutor != null && expectedBoundary == null) return
         viewModelScope.launch(ioDispatcher) {
             try {
-                triggerSyncAction.syncNow()
+                if (accountBoundaryExecutor != null && expectedBoundary != null) {
+                    accountBoundaryExecutor.withForegroundActionBoundary(expectedBoundary) {
+                        triggerSyncAction.syncNow()
+                    }
+                } else {
+                    triggerSyncAction.syncNow()
+                }
             } catch (e: CancellationException) {
                 throw e
+            } catch (_: AccountBoundaryRejectedException) {
+                log.w { "Manual sync skipped because the foreground account boundary changed" }
             } catch (_: Exception) {
                 log.e { "Sync failed" }
             }

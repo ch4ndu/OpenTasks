@@ -3,6 +3,7 @@ package com.udnahc.opentasks.data.repository
 import com.udnahc.opentasks.data.dao.NoteDao
 import com.udnahc.opentasks.data.database.AppDatabase
 import com.udnahc.opentasks.data.sync.writeRecord
+import com.udnahc.opentasks.data.extensions.strictlyIncreasingUtcUpdatedAt
 import com.udnahc.opentasks.data.extensions.localNow
 import com.udnahc.opentasks.data.extensions.localToUtc
 import com.udnahc.opentasks.data.extensions.utcToLocal
@@ -67,17 +68,19 @@ class NoteRepositoryImpl(
         mutationGate.withExclusive {
             log.v { "Updating note" }
             val committed = withContext(ioDispatcher) {
-                val stored = checkNotNull(noteDao.getNoteById(note.id)) { "Cannot update a missing note" }
-                val updated = stored.copy(
-                    title = note.title, content = note.content,
-                    isPinned = note.isPinned, isArchived = note.isArchived,
-                    tagIds = note.tagIds.distinct(),
-                    linkedNoteIds = note.linkedNoteIds.distinct().filter { it != note.id },
-                    isSynced = false,
-                    updatedAt = maxOf(localToUtc(localNow()), localToUtc(note.updatedAt), stored.updatedAt + 1),
-                )
-                database.writeRecord("notes", note.id) { noteDao.update(updated) }
-                updated.withLocalTimestamps()
+                database.writeRecord("notes", note.id) {
+                    val stored = checkNotNull(noteDao.getNoteById(note.id)) { "Cannot update a missing note" }
+                    val updated = stored.copy(
+                        title = note.title, content = note.content,
+                        isPinned = note.isPinned, isArchived = note.isArchived,
+                        tagIds = note.tagIds.distinct(),
+                        linkedNoteIds = note.linkedNoteIds.distinct().filter { it != note.id },
+                        isSynced = false,
+                        updatedAt = strictlyIncreasingUtcUpdatedAt(stored.updatedAt, note.updatedAt),
+                    )
+                    noteDao.update(updated)
+                    updated.withLocalTimestamps()
+                }
             }
             withSyncWarning(committed)
         }
@@ -90,13 +93,15 @@ class NoteRepositoryImpl(
         mutationGate.withExclusive {
             log.v { "Soft-deleting note" }
             val committed = withContext(ioDispatcher) {
-                val stored = checkNotNull(noteDao.getNoteById(note.id)) { "Cannot delete a missing note" }
-                val deleted = stored.copy(
-                    isDeleted = true, isSynced = false,
-                    updatedAt = maxOf(localToUtc(localNow()), localToUtc(note.updatedAt), stored.updatedAt + 1),
-                )
-                database.writeRecord("notes", note.id) { noteDao.update(deleted) }
-                deleted.withLocalTimestamps()
+                database.writeRecord("notes", note.id) {
+                    val stored = checkNotNull(noteDao.getNoteById(note.id)) { "Cannot delete a missing note" }
+                    val deleted = stored.copy(
+                        isDeleted = true, isSynced = false,
+                        updatedAt = strictlyIncreasingUtcUpdatedAt(stored.updatedAt, note.updatedAt),
+                    )
+                    noteDao.update(deleted)
+                    deleted.withLocalTimestamps()
+                }
             }
             withSyncWarning(committed)
         }

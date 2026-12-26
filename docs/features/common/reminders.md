@@ -1,42 +1,27 @@
-# Reminders
+[Engineering Guide](../../engineering/README.md) / [Settings](../settings.md)
 
-## Overview
+# Reminders and notification actions
 
-Reminders are shared scheduling behavior used by tasks and countdowns. The app stores reminder configuration in the feature entity and schedules platform notifications through domain actions.
+[Task reminders](../../user-guide/tasks.md) and [countdown reminders](../../user-guide/track.md) are stored with their records. Each device schedules its own notifications. Delivery depends on [permissions](../../user-guide/settings.md) and the operating system.
 
-## Task Reminders
+## Scheduling from saved data
 
-Tasks support deadline-based reminders. The task model includes legacy/simple reminder fields (`notifyBeforeValue`, `notifyBeforeUnit`) and richer reminder strings for duration-based and date-based reminder options.
+`ScheduleTaskRemindersAction` reads the task in UTC. An edit that leaves reminders untouched preserves the latest stored `dateReminders`, `durationReminders`, `notifyBeforeValue` and `notifyBeforeUnit`, including changes synced while the editor was open. An explicit selection or clear replaces them. Permission checks use the committed result.
 
-Saving an edit with reminder settings untouched preserves all four reminder fields exactly as currently stored, including changes synced while the editor was open. Selecting or clearing reminders replaces those settings. The post-save permission check uses the committed task's reminder settings.
+Date and duration offsets refer to the start. A duration offset of `-1` targets the end. The legacy value and unit apply when both newer fields are blank. A future deadline without a matching date alert can still produce an overdue notification. Completing or deleting a task, or removing its deadline, cancels its reminders.
 
-Task reminder scheduling is handled by `ScheduleTaskRemindersAction`. Broad rescheduling is handled by `RescheduleAllRemindersAction`, including app startup, sync/background flows, and platform events that require rebuilding alarms.
+`ScheduleCountdownRemindersAction` measures the countdown’s own reminder offsets from 09:00 local time on the occurrence date. A `ReminderIdentity` combines the event ID, occurrence UTC time, kind and ordinal. This keeps separate alerts for the same occurrence distinct.
 
-All-day task notifications can use ongoing notification behavior on Android so users can mark the task done or dismiss the notification.
+## Platform behavior
 
-## Countdown Reminders
+`RebuildReminderQueueAction` reconciles both types after startup, sync and maintenance. A failure after a committed change can leave reminders needing repair. The saved change still stands.
 
-Countdowns store reminder choices in the `reminders` field. `ScheduleCountdownRemindersAction` schedules countdown notifications, and `RescheduleAllCountdownRemindersAction` rebuilds them when needed.
+- **Android** schedules changes directly through `NotificationScheduler`. Without exact alarm access, it can fall back to inexact delivery. **Settings → Permissions → Exact reminder timing** opens system settings when access is needed. Boot, time and package receivers enqueue `ReminderRebuildWorker`. Alarm creation holds the active account boundary and requires a durable reminder key.
+- **iOS** rebuilds a shared queue of up to 60 pending requests. `selectFairReminderQueue` first tries to fit each event’s complete nearest occurrence, then fills remaining slots by trigger time.
+- **Desktop** saves reminder fields but delivers no notifications. **Notifications** and **Exact reminder timing** are disabled.
 
-Countdown reminders are independent from task reminders. Countdowns can also recur, which affects future scheduling.
+## Taps and stale events
 
-## Platform Behavior
+Task taps route to the Matrix home tab and a task sheet. **Edit** opens the task. **Mark Done** uses `MarkTaskNotificationDoneAction` and `TaskWriteIntent.NotificationMarkDone` to validate and complete the notified occurrence. **Got It** dismisses the ongoing all-day alert for today without completing the task or cancelling future reminders. Countdown taps open countdown detail.
 
-`NotificationScheduler` is an expect/actual platform abstraction.
-
-- Android schedules alarms and posts notifications through Android notification APIs.
-- iOS uses platform notification APIs.
-- JVM currently provides no-op notification behavior.
-
-Settings exposes notification permission status and exact reminder timing status. On Android versions that require exact alarm permission, Settings can route users to the platform exact reminder settings screen.
-
-## Related Docs
-
-- [Tasks](../tasks.md)
-- [Countdowns](../countdowns.md)
-- [Settings](../settings.md)
-- [Sync and Storage](sync-and-storage.md)
-
-## Current Limitations
-
-Reminder delivery depends on platform permission state and OS scheduling behavior. JVM desktop does not currently deliver notifications.
+Recheck the owner, epoch and occurrence before acting. A previous account’s notification must never modify the active library. See [task completion](../tasks.md#completion-logbook) and [account boundaries](sync-and-storage.md#ownership-and-activation).

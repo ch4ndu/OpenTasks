@@ -36,7 +36,10 @@ class MarkTaskNotificationDoneAction(
         if (validation !is ReminderCommandValidation.Accepted) {
             throw ReminderCommandRejectedException()
         }
-        val intent = TaskWriteIntent.NotificationMarkDone(occurrenceDeadlineUtcMillis?.let(::utcToLocal))
+        val intent = TaskWriteIntent.NotificationMarkDone(
+            expectedOccurrence = occurrenceDeadlineUtcMillis?.let(::utcToLocal),
+            expectedOccurrenceUtc = occurrenceDeadlineUtcMillis,
+        )
         return expectedBoundary?.let { boundary ->
             updateTaskAction.invokeWithinBoundary(boundary, taskId, intent)
         } ?: updateTaskAction(taskId, intent)

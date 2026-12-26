@@ -55,7 +55,6 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import com.udnahc.opentasks.data.model.TaskListFilter
 import com.udnahc.opentasks.ui.theme.OpenTasksTheme
-import com.udnahc.opentasks.ui.theme.PrimaryBlue
 import com.udnahc.opentasks.ui.theme.PriorityHigh
 import com.udnahc.opentasks.ui.theme.StarGold
 import com.udnahc.opentasks.viewmodel.CategoryCreationState
@@ -259,7 +258,14 @@ internal fun TaskOverviewContent(
                             }
                         }
                         items(shortlistState.toTackle, key = { "shortlisted:${it.task.id}" }, span = { GridItemSpan(maxLineSpan) }) { row ->
-                            Row(Modifier.fillMaxWidth().clickable(enabled = shortlistReady) { onTaskClick(row.task) }, verticalAlignment = Alignment.CenterVertically) {
+                            Row(
+                                Modifier
+                                    .fillMaxWidth()
+                                    .heightIn(min = dimens.minimumInteractiveTargetSize)
+                                    .clickable(enabled = shortlistReady) { onTaskClick(row.task) }
+                                    .padding(vertical = dimens.paddingSmall),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
                                 if (shortlistReady) TaskCheckboxButton(row.task.status == TaskStatus.DONE, MaterialTheme.colorScheme.primary, { onCompleteShortlistTask(row.task) })
                                 Column(Modifier.weight(1f)) {
                                     Text(row.task.title, style = MaterialTheme.typography.bodyLarge, maxLines = 2, overflow = TextOverflow.Ellipsis)
@@ -378,7 +384,7 @@ private fun ShortlistCard(
             Icon(
                 painter = painterResource(Res.drawable.ic_checklist),
                 contentDescription = null,
-                tint = if (isReimagined) MaterialTheme.colorScheme.primary else PrimaryBlue,
+                tint = MaterialTheme.colorScheme.primary,
                 modifier = Modifier.size(dimens.iconXLarge),
             )
             Spacer(Modifier.width(dimens.spacerXLarge))
@@ -427,11 +433,11 @@ private fun YourListsHeader(onNewListClick: () -> Unit) {
             Icon(
                 painter = painterResource(Res.drawable.ic_add),
                 contentDescription = null,
-                tint = if (isReimagined) MaterialTheme.colorScheme.primary else PrimaryBlue,
+                tint = MaterialTheme.colorScheme.primary,
                 modifier = Modifier.size(dimens.iconDefault),
             )
             Spacer(Modifier.width(dimens.spacerSmall))
-            Text(text = stringResource(Res.string.new_list), color = if (isReimagined) MaterialTheme.colorScheme.primary else PrimaryBlue)
+            Text(text = stringResource(Res.string.new_list), color = MaterialTheme.colorScheme.primary)
         }
     }
 }
@@ -527,7 +533,7 @@ private fun taskListFilterIcon(filter: TaskListFilter): DrawableResource = when 
 
 @Composable
 private fun taskListFilterTint(filter: TaskListFilter): Color = when (filter) {
-    TaskListFilter.Shortlist, TaskListFilter.Today, TaskListFilter.DueThisWeek -> if (isReimagined) MaterialTheme.colorScheme.primary else PrimaryBlue
+    TaskListFilter.Shortlist, TaskListFilter.Today, TaskListFilter.DueThisWeek -> MaterialTheme.colorScheme.primary
     TaskListFilter.Overdue, TaskListFilter.HighPriority -> PriorityHigh
     TaskListFilter.Starred -> StarGold
     is TaskListFilter.Category, TaskListFilter.NoDate -> MaterialTheme.colorScheme.onSurfaceVariant

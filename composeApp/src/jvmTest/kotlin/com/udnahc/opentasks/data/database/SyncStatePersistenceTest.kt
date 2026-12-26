@@ -63,7 +63,7 @@ class SyncStatePersistenceTest {
     }
 
     private fun open(file: File) = Room.databaseBuilder<AppDatabase>(name = file.absolutePath)
-        .setDriver(BundledSQLiteDriver()).addMigrations(MIGRATION_17_18).build()
+        .setDriver(BundledSQLiteDriver()).addMigrations(MIGRATION_17_18, MIGRATION_18_19).build()
 
     @Test
     fun migratedRowsStayUnclaimedAndOnlyTheExactPendingAttemptCanBeAcknowledgedAfterRestart() = runTest {

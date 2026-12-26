@@ -1,5 +1,6 @@
 package com.udnahc.opentasks.data.sync.adapters
 
+import com.udnahc.opentasks.data.sync.isPocketBase
 import com.udnahc.opentasks.data.auth.malformed
 import com.udnahc.opentasks.data.database.AppDatabase
 import com.udnahc.opentasks.data.model.RecordSyncState
@@ -33,7 +34,7 @@ internal class TaskTagSyncAdapter(database: AppDatabase) :
         if (row.isDeleted && (database.taskDao().findTaskByIdAnyState(row.taskId) == null ||
                 dao.findTagByIdAnyState(row.tagId) == null)) {
             val state = old ?: RecordSyncState(owner, collectionName, row.id)
-            check(states.replaceRecord(old, state.observed(remote.revision, snapshot(row))))
+            check(states.replaceRecord(old, state.observed(remote.revision, snapshot(row, owner.isPocketBase))))
             return
         }
         super.merge(owner, old, row, remote)

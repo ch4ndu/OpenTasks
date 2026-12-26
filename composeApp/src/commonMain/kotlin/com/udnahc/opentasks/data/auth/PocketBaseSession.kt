@@ -193,9 +193,10 @@ internal class PocketBaseSession(
     ): T {
         if (rejected) throw BackendException(BackendFailure.REJECTED)
         if (namespace.importId != importId) stalePocketBase()
-        // Each pass starts with state. A cold renewal already checks the destination before sending its token.
-        if (action == "state" && cached != null) auth.checkDestination(identity)
-        val token = cached ?: renew()
+        val current = cached?.takeIf { it.fresh() }
+        // Each pass starts with state. A cold or proactive renewal already checks the destination before sending its token.
+        if (action == "state" && current != null) auth.checkDestination(identity)
+        val token = current ?: renew()
         namespace.checkAccess(action, token.marker)
         val raw = token.encode(binding)
         return rejectIfCurrent(raw) {

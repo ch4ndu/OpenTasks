@@ -13,6 +13,7 @@ import com.udnahc.opentasks.data.model.TaskImageSummaryRow
 import com.udnahc.opentasks.data.model.withSyncState
 import com.udnahc.opentasks.data.auth.AccountMutationGate
 import com.udnahc.opentasks.data.sync.SyncTrigger
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.IO
@@ -65,32 +66,32 @@ class AttachmentRepositoryImpl(
             check(attachment.isDeleted || attachment.ownerType != ATTACHMENT_OWNER_TASK || dao.hasActiveTask(attachment.ownerId))
             dao.insert(attachment.withDefaultTimestamps().enforceSyncInvariant().withUtcTimestamps())
         }
-        syncTrigger.triggerSync()
+        triggerSyncAfterCommit()
         result
     }
 
-    override suspend fun update(attachment: Attachment) = mutationGate.withExclusive {
-        withContext(ioDispatcher) {
-            val stored = dao.findByIdAnyState(attachment.id) ?: return@withContext
-            if (stored.isDeleted) return@withContext
-            require(stored.ownerId == attachment.ownerId && stored.ownerType == attachment.ownerType && stored.kind == attachment.kind)
-            check(attachment.isDeleted || attachment.ownerType != ATTACHMENT_OWNER_TASK || dao.hasActiveTask(attachment.ownerId))
-            dao.update(attachment.enforceSyncInvariant().withUtcTimestamps().copy(createdAt = stored.createdAt))
-        }
-        syncTrigger.triggerSync()
-    }
-
     override suspend fun tombstone(id: String): Attachment? = mutationGate.withExclusive {
-        withContext(ioDispatcher) {
-            val stored = dao.findByIdAnyState(id) ?: return@withContext null
-            if (stored.isDeleted) return@withContext stored.withLocalTimestamps()
+        val result = withContext(ioDispatcher) {
+            val stored = dao.findByIdAnyState(id) ?: return@withContext null to false
+            if (stored.isDeleted) return@withContext stored.withLocalTimestamps() to false
             val deleted = stored.copy(
                 isDeleted = true,
                 updatedAt = maxOf(utcNow(), stored.updatedAt + 1),
             ).withSyncState(AttachmentSyncState.LOCAL_ONLY)
             dao.update(deleted)
+            deleted.withLocalTimestamps() to true
+        }
+        if (result.second) triggerSyncAfterCommit()
+        result.first
+    }
+
+    private suspend fun triggerSyncAfterCommit() {
+        try {
             syncTrigger.triggerSync()
-            deleted.withLocalTimestamps()
+        } catch (error: CancellationException) {
+            throw error
+        } catch (_: Exception) {
+            // Post-commit sync scheduling is best-effort; Room already committed the write.
         }
     }
 

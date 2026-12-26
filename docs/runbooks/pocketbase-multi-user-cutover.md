@@ -1,5 +1,7 @@
 # PocketBase multi-user ownership cutover
 
+> **Historical only · Legacy PocketBase migrations 011–012.** Stop before following these commands. The cutover and destructive replacement procedures below cannot upgrade an old library to the current service. Preserve the old clients, server and backups. See [current provider operations](../engineering/operations.md) and [fresh PocketBase setup](pocketbase-setup.md).
+
 Sections 1–8 are the operator contract for migration
 `011_add_account_ownership.js`. It converts the existing OpenTasks PocketBase
 data set from installation-global ownership to two pre-created authenticated

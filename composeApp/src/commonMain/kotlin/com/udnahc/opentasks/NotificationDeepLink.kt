@@ -10,6 +10,8 @@ import com.udnahc.opentasks.data.notification.validateReminderCommand
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.flow.updateAndGet
 
 const val NOTIFICATION_DEEP_LINK_EVENT_ID_KEY = "notification_event_id"
 const val NOTIFICATION_DEEP_LINK_OCCURRENCE_DEADLINE_UTC_KEY = "notification_occurrence_deadline_utc"
@@ -28,12 +30,10 @@ data class NotificationDeepLinkEvent(
     val deliverySequence: Long = nextNotificationDeepLinkDeliverySequence(),
 )
 
-private var notificationDeepLinkDeliverySequence = 0L
+private val notificationDeepLinkDeliverySequence = MutableStateFlow(0L)
 
-private fun nextNotificationDeepLinkDeliverySequence(): Long {
-    notificationDeepLinkDeliverySequence += 1
-    return notificationDeepLinkDeliverySequence
-}
+private fun nextNotificationDeepLinkDeliverySequence(): Long =
+    notificationDeepLinkDeliverySequence.updateAndGet { it + 1L }
 
 private val _notificationDeepLinkEvent = MutableStateFlow<NotificationDeepLinkEvent?>(null)
 val notificationDeepLinkEvent: StateFlow<NotificationDeepLinkEvent?> =
@@ -109,8 +109,9 @@ private fun sharedTapCommand(
 }
 
 fun clearNotificationDeepLinkEvent(event: NotificationDeepLinkEvent) {
-    _notificationDeepLinkEvent.value =
-        consumeNotificationDeepLinkEvent(_notificationDeepLinkEvent.value, event)
+    _notificationDeepLinkEvent.update { current ->
+        consumeNotificationDeepLinkEvent(current, event)
+    }
 }
 
 fun NotificationDeepLinkEvent.matches(binding: CacheBinding): Boolean =

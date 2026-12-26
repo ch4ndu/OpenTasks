@@ -57,6 +57,7 @@ class AppViewModel(
     val isRefreshing: StateFlow<Boolean> = _isRefreshing.asStateFlow()
     private val mutableSharedIcs = MutableStateFlow(SharedIcsState())
     val sharedIcs = mutableSharedIcs.asStateFlow()
+    private val sharedTaskReviewIds = mutableSetOf<Long>()
     private val sharedIcsPayloadIds = mutableSetOf<Long>()
     private val pendingSharedIcsConfirmations = ArrayDeque<PendingSharedIcs>()
     private val pendingSharedIcs = ArrayDeque<PendingSharedIcs>()
@@ -67,6 +68,17 @@ class AppViewModel(
     fun onIntent(intent: AppIntent) {
         when (intent) {
             AppIntent.TriggerSync -> triggerSync()
+            is AppIntent.TrackSharedTaskReview -> {
+                if (isEpochAlive) {
+                    sharedTaskReviewIds.add(intent.reviewId)
+                } else {
+                    completeSharedTaskReview(intent.reviewId)
+                }
+            }
+            is AppIntent.CompleteSharedTaskReview -> {
+                sharedTaskReviewIds.remove(intent.reviewId)
+                completeSharedTaskReview(intent.reviewId)
+            }
             is AppIntent.SharedIcs -> onIntent(intent)
         }
     }
@@ -183,6 +195,8 @@ class AppViewModel(
 
     override fun onCleared() {
         isEpochAlive = false
+        sharedTaskReviewIds.forEach(::completeSharedTaskReview)
+        sharedTaskReviewIds.clear()
         sharedIcsPayloadIds.forEach(::completeSharedTaskReview)
         pendingSharedIcsConfirmations.clear()
         pendingSharedIcs.clear()

@@ -1,9 +1,27 @@
+[Provider operations](../engineering/operations.md) / Upload recovery
+
 # Recover an interrupted local upload
 
-An upload reserves an empty Firebase or PocketBase account before writing the library. Other devices should wait while setup is in progress. A reservation can outlive the original device.
+Use this procedure for Firebase or PocketBase after **Upload and connect**. A reservation can outlive the device that created it. If another device shows **Setup in progress**, leave it waiting. See [recovery in the app](../user-guide/sync/recovery.md) for the screen-by-screen path.
 
-1. Keep the source installation, local files and stored credentials intact. Freeze other writes. Do not sign out, clear storage, reinstall or change the destination.
-2. On the originating device, restore connectivity, reopen OpenTasks and retry the pending setup. Use the same account. Normal sync must stay blocked until the upload is verified.
-3. If setup remains blocked, have the project owner compare the project ID, authenticated UID and operation ID with the importing document at `users/{uid}`. For PocketBase compare the full origin including the scheme, instance, user, import ID and source digest with the matching `ot_accounts` row. Check the expected local inventory against all eight collections, deletion markers and image objects. Protect account identifiers and file contents during diagnosis.
-4. Resume only the original operation with a matching source. A lost response after finalization requires the same identity and complete inventory before adoption.
-5. If the source was lost or anything differs, keep the reservation locked and preserve both copies. Use a separate fresh account for a new test. Never mark a partial account ready, remove a marker to allow a second upload, or treat elapsed time as proof of abandonment.
+1. Preserve the originating installation, local files and credentials. Pause other writes. Do not sign out, clear storage, reinstall or change the destination.
+2. Restore connectivity on that device. Reopen OpenTasks and retry the pending setup with the same account. The app must finish verification before normal sync resumes.
+3. If blocked, compare the pending transition with the provider state below. Inspect identifiers privately. Keep credentials, user data and file paths out of reports.
+4. Check the frozen source against the [ten-collection inventory](../features/common/sync-and-storage.md#collections-and-write-order), including tombstones, completion history, habits, checks and image bytes. Counts alone cannot establish a match.
+
+| Provider | Evidence to compare |
+| --- | --- |
+| Firebase | Original project, bucket and authenticated UID. Compare the transition’s import ID with `importId` and `state` in `users/{uid}`. The source digest stays on the device. |
+| PocketBase | Original origin including scheme, instance and user. Compare `phase`, `importId`, `digest` and the account sequence in `ot_accounts`. Stop if the sequence regressed. |
+
+## Interpret the reservation
+
+If setup returns to Local only before reservation, correct any reported attachment or size problem and review a fresh preview. Keep the source frozen throughout a pending upload.
+
+- **Claim pending** · The app retries the original claim. If another operation won, the losing library stays local. Do not start another upload to the occupied account.
+- **Importing** · Only the originating operation with the same frozen source may resume. `ServerSeedExecutor` verifies records and files, then records `verifiedImportId` locally before asking the server to finish.
+- **Ready after a lost reply** · The app checks the import ID and source digest. With durable verification for this import, it leaves later server edits for normal sync. Otherwise it verifies the full inventory and rechecks the marker. A ready marker never authorizes a second transfer.
+
+If the source is lost or the evidence differs, stop and preserve both stores. Leave the reservation locked. Never mark it ready by hand, delete the marker or infer abandonment from elapsed time. Use a separate fresh account for any new test.
+
+After recovery, confirm a task and its image on a second device using the [shared release checks](sync-provider-verification.md).

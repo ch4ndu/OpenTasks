@@ -83,4 +83,6 @@ private val SAFE_SYNC_COLLECTIONS = setOf(
     "notes",
     "countdowns",
     "task_completions",
+    "habits",
+    "habit_checks",
 )

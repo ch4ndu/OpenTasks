@@ -20,6 +20,8 @@ internal fun List<FirebaseSyncAdapter>.inDependencyOrder(): List<FirebaseSyncAda
     return firebaseCollections.map(byName::getValue)
 }
 
+private val habitCollections = setOf("habits", "habit_checks")
+
 internal data class UploadInventory(val counts: Map<String, Int>, val digest: String)
 
 internal fun requirePocketBaseSeedSize(payload: String) {
@@ -31,7 +33,7 @@ internal class ServerSeedExecutor(adapters: List<FirebaseSyncAdapter>) {
 
     suspend fun inventory(mode: CacheMode? = null): UploadInventory = withContext(Dispatchers.Default) {
         val counts = mutableMapOf<String, Int>()
-        val digests = ordered.map { adapter ->
+        val digests = ordered.associate { adapter ->
             val rows = try {
                 when {
                     mode != CacheMode.POCKETBASE_V1 -> adapter.localInventory()
@@ -50,9 +52,12 @@ internal class ServerSeedExecutor(adapters: List<FirebaseSyncAdapter>) {
             }
             counts[adapter.collectionName] = rows.size
             val entries = rows.entries.sortedBy { it.key }.associate { it.key to it.value }
-            sha256(Json.encodeToString(entries).encodeToByteArray()).toHexString()
+            adapter.collectionName to sha256(Json.encodeToString(entries).encodeToByteArray()).toHexString()
         }
-        UploadInventory(counts, sha256(digests.joinToString("").encodeToByteArray()).toHexString())
+        // An upload frozen before habits existed must keep its original digest after the app upgrade.
+        val hasHabits = habitCollections.any { (counts[it] ?: 0) > 0 }
+        val included = digests.filterKeys { hasHabits || it !in habitCollections }.values
+        UploadInventory(counts, sha256(included.joinToString("").encodeToByteArray()).toHexString())
     }
 
     suspend fun requireSource(digest: String, mode: CacheMode? = null) {

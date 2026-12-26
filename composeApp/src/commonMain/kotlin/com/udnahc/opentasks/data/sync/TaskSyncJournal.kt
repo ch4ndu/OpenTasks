@@ -5,7 +5,8 @@ import com.udnahc.opentasks.data.auth.FirebaseFailure
 import com.udnahc.opentasks.data.auth.malformed
 import com.udnahc.opentasks.data.dao.AttachmentDao
 import com.udnahc.opentasks.data.database.AppDatabase
-import com.udnahc.opentasks.data.extensions.localNow
+import com.udnahc.opentasks.data.extensions.localToUtc
+import com.udnahc.opentasks.data.extensions.utcNow
 import com.udnahc.opentasks.data.extensions.utcToLocal
 import com.udnahc.opentasks.data.extensions.uuid4
 import com.udnahc.opentasks.data.model.*
@@ -40,7 +41,7 @@ private fun TaskCompletion.withLabels(snapshot: TaskCompletion) = copy(
 internal fun TaskMerge.stored(head: TaskRecord?): Task {
     val local = checkNotNull(edit.storedMine)
     val server = head?.toTask() ?: local
-    val source = if (task.sameField(server.withLocalTimestamps(), ConflictField.SCHEDULE)) server else local
+    val source = utcSchedule ?: if (task.sameField(server.withLocalTimestamps(), ConflictField.SCHEDULE)) server else local
     return task.copy(
         deadline = source.deadline, endDeadline = source.endDeadline, completedAt = source.completedAt,
         createdAt = server.createdAt, updatedAt = maxOf(server.updatedAt, local.updatedAt), isSynced = false,
@@ -92,7 +93,8 @@ internal class TaskSyncJournal(private val db: AppDatabase) {
 
     suspend fun edit(
         owner: SyncOwner, previous: Task?, next: Task, event: TaskCompletion?, opening: Task? = null,
-        advanceFrom: Long? = null,
+        advanceFrom: Long? = null, openingRange: StoredTaskRange? = null,
+        openingCompletedAtUtc: Long? = null,
     ): Task {
         val old = states.record(owner, "tasks", next.id)
         val state = old ?: RecordSyncState(owner, "tasks", next.id)
@@ -106,7 +108,8 @@ internal class TaskSyncJournal(private val db: AppDatabase) {
             recurrenceInterval = if (event == null) next.recurrenceInterval else 0,
             recurrenceAnchorDay = next.recurrenceAnchorDay.takeIf { event == null },
         )
-        val changed = before.withLocalTimestamps().changedFields(next.withLocalTimestamps())
+        val changed = before.withLocalTimestamps().changedFields(next.withLocalTimestamps()).toMutableSet()
+        if (!before.sameField(next, ConflictField.SCHEDULE)) changed += ConflictField.SCHEDULE
         val review = activeReview(owner, next.id)
         if (review != null && changed.any { it in review.conflict.fields }) {
             throw TaskReviewRequiredException(next.id)
@@ -116,13 +119,14 @@ internal class TaskSyncJournal(private val db: AppDatabase) {
         if (next.isDeleted && review != null && pending != null && state.uncertainOperationId == null) {
             val server = checkNotNull(head).toTask()
             val mine = checkNotNull(pending.storedMine)
-            val schedule = pending.linkedCompletion()?.storedMine?.takeIf {
+            val schedule = pending.reviewLinkedCompletion()?.storedMine?.takeIf {
                 ConflictField.SCHEDULE in review.conflict.fields
             } ?: mine
             // Keep the comparison's key. The queued deletion owns the next generation.
             saveReview(owner, next.id, review.conflict.copy(
                 synced = next.withLocalTimestamps(), deleted = true, tagIds = links,
                 attachments = files, deadlineUtc = schedule.deadline, endDeadlineUtc = schedule.endDeadline,
+                completedAtUtc = schedule.completedAt,
             ))
             val deletion = TaskEdit(
                 head.version(owner, state.acknowledgedRevision).copy(tagIds = links, attachments = files),
@@ -156,8 +160,25 @@ internal class TaskSyncJournal(private val db: AppDatabase) {
             else combine?.base?.lifecycleId ?: prior?.nextLifecycle ?: head?.lifecycleId ?: next.id
         val rawBase = combine?.storedBase ?: head?.takeIf { next.isDeleted }?.toTask() ?: before
         val baseline = if (opening == null) rawBase else {
-            val submitted = changed - combine?.fields.orEmpty()
-            rawBase.withFields(opening.withUtcTimestamps(), submitted.intersect(opening.changedFields(before.withLocalTimestamps())))
+            val holdSnapshot = TaskEditorHold.find(db.attachmentDao(), owner, opening)?.snapshot
+            val effectiveRange = openingRange ?: holdSnapshot?.storedRange
+            val effectiveCompletedAtUtc = openingCompletedAtUtc ?: holdSnapshot?.completedAtUtc
+            val openingUtc = opening.withUtcTimestamps().let { utc ->
+                utc.copy(
+                    deadline = if (effectiveRange != null && opening.deadline != null) effectiveRange.startUtc else utc.deadline,
+                    endDeadline = if (effectiveRange != null && opening.endDeadline != null) effectiveRange.endUtc else utc.endDeadline,
+                    completedAt = if (effectiveCompletedAtUtc != null && opening.completedAt != null) effectiveCompletedAtUtc else utc.completedAt,
+                )
+            }
+            val priorFields = combine?.let {
+                val sb = it.storedBase
+                val sm = it.storedMine
+                if (sb != null && sm != null) sb.changedFields(sm) else it.fields
+            }.orEmpty()
+            val submitted = changed - priorFields
+            val diverged = opening.changedFields(before.withLocalTimestamps()).toMutableSet()
+            if (!openingUtc.sameField(before, ConflictField.SCHEDULE)) diverged += ConflictField.SCHEDULE
+            rawBase.withFields(openingUtc, submitted.intersect(diverged))
         }
         val base = TaskVersion(
             owner.ownerId, state.acknowledgedRevision, baseline.withLocalTimestamps(), lifecycle,
@@ -187,7 +208,7 @@ internal class TaskSyncJournal(private val db: AppDatabase) {
         val current = head?.version(owner, state.acknowledgedRevision)?.copy(
             tagIds = queued.base.tagIds, attachments = queued.base.attachments,
         ) ?: queued.base
-        val result = queued.merge(current)
+        val result = queued.merge(current, headUtc = head?.toTask() ?: queued.storedBase)
         val conflict = result.conflict
         if (state.uncertainOperationId == null || review == null) saveReview(owner, next.id, conflict)
         val heldFields = if (conflict?.deleted == false) conflict.fields else emptySet()
@@ -207,7 +228,8 @@ internal class TaskSyncJournal(private val db: AppDatabase) {
 
     suspend fun deletedEditor(owner: SyncOwner, deleted: Task, opening: Task, form: TaskFormData): Boolean {
         val normalizer = TaskWriteNormalizer()
-        val proposed = normalizer.normalize(opening, normalizer.overlayForm(opening, form), localNow())
+        val now = utcNow()
+        val proposed = normalizer.normalize(opening, normalizer.overlayForm(opening, form), utcToLocal(now))
         val fields = opening.changedFields(proposed)
         if (fields.isEmpty()) return false
         val old = states.record(owner, "tasks", deleted.id) ?: error("Missing task state")
@@ -217,18 +239,43 @@ internal class TaskSyncJournal(private val db: AppDatabase) {
         val deletion = (pending?.following?.lastOrNull() ?: pending)?.takeIf { it.mine.isDeleted }
         val links = editor?.tagIds ?: deletion?.tagIds ?: existing.lastOrNull()?.tagIds.orEmpty()
         val files = editor?.attachments ?: deletion?.attachments ?: existing.lastOrNull()?.attachments.orEmpty()
+        val range = form.openingRange ?: editor?.snapshot?.storedRange
+        val deadlineUtc = when {
+            proposed.deadline == null -> null
+            proposed.deadline == opening.deadline -> range?.startUtc
+                ?: deleted.deadline?.takeIf { utcToLocal(it) == proposed.deadline }
+                ?: localToUtc(proposed.deadline)
+            else -> localToUtc(proposed.deadline)
+        }
+        val endDeadlineUtc = when {
+            proposed.endDeadline == null -> null
+            proposed.endDeadline == opening.endDeadline -> range?.endUtc
+                ?: deleted.endDeadline?.takeIf { utcToLocal(it) == proposed.endDeadline }
+                ?: localToUtc(proposed.endDeadline)
+            else -> localToUtc(proposed.endDeadline)
+        }
+        val completedAtUtc = when {
+            proposed.completedAt == null -> null
+            proposed.completedAt == opening.completedAt -> form.openingCompletedAtUtc
+                ?: editor?.snapshot?.completedAtUtc
+                ?: deleted.completedAt?.takeIf { utcToLocal(it) == proposed.completedAt }
+                ?: localToUtc(proposed.completedAt)
+            else -> now
+        }
+        require(endDeadlineUtc == null || deadlineUtc != null && endDeadlineUtc >= deadlineUtc)
         val retained = existing.any {
             it.deleted && it.original == opening && it.mine.changedFields(proposed).isEmpty() &&
-                it.tagIds == links && it.attachments == files
+                it.deadlineUtc == deadlineUtc && it.endDeadlineUtc == endDeadlineUtc &&
+                it.completedAtUtc == completedAtUtc && it.tagIds == links && it.attachments == files
         }
         if (retained) return true
-        val range = editor?.snapshot?.storedRange
         val generation = old.generation + 1
         val draft = TaskConflict(
             owner.ownerId, generation, old.acknowledgedRevision, opening, proposed, deleted.withLocalTimestamps(),
             fields, true, links, files,
-            (range?.startUtc ?: deleted.deadline)?.takeIf { utcToLocal(it) == proposed.deadline },
-            (range?.endUtc ?: deleted.endDeadline)?.takeIf { utcToLocal(it) == proposed.endDeadline },
+            deadlineUtc = deadlineUtc,
+            endDeadlineUtc = endDeadlineUtc,
+            completedAtUtc = completedAtUtc,
         )
         // A pending deletion can still discover a different proposal. Reserve a separate review key for it.
         val next = pending?.let { old.withEdit(it.copy(generation = generation + 1)) }
@@ -238,17 +285,30 @@ internal class TaskSyncJournal(private val db: AppDatabase) {
         return true
     }
 
-    suspend fun activeReview(owner: SyncOwner, id: String) =
-        states.conflicts(owner, id).map { it.review() }.singleOrNull { !it.conflict.deleted }
+    private data class StoredReview(val row: SyncConflict, val review: TaskReview)
 
-    private suspend fun saveReview(owner: SyncOwner, id: String, conflict: TaskConflict?) {
-        val previous = activeReview(owner, id)
-        if (previous?.conflict == conflict) return
+    private suspend fun activeReviewEntry(owner: SyncOwner, id: String): StoredReview? =
+        states.conflicts(owner, id)
+            .map { StoredReview(it, it.review()) }
+            .singleOrNull { !it.review.conflict.deleted }
+
+    suspend fun activeReview(owner: SyncOwner, id: String) =
+        activeReviewEntry(owner, id)?.review
+
+    private suspend fun saveReview(
+        owner: SyncOwner,
+        id: String,
+        conflict: TaskConflict?,
+        choices: Map<ConflictField, ConflictChoice> = emptyMap(),
+    ) {
+        val previous = activeReviewEntry(owner, id)
         if (conflict == null) {
-            if (previous != null) check(states.removeConflict(previous.row()))
+            if (previous != null) check(states.removeConflict(previous.row))
         } else {
-            val existing = previous?.row() ?: states.conflict(owner, id, conflict.generation)
-            check(states.replaceConflict(existing, TaskReview(owner, conflict).row()))
+            val next = TaskReview(owner, conflict, choices)
+            if (previous?.review == next) return
+            val existing = previous?.row ?: states.conflict(owner, id, conflict.generation)
+            check(states.replaceConflict(existing, next.row()))
         }
     }
 
@@ -298,6 +358,7 @@ internal class TaskSyncJournal(private val db: AppDatabase) {
                     tagIds = deletion?.tagIds ?: comparison.tagIds,
                     attachments = deletion?.attachments ?: comparison.attachments,
                     deadlineUtc = raw?.deadline, endDeadlineUtc = raw?.endDeadline,
+                    completedAtUtc = raw?.completedAt,
                 )
                 check(states.replaceConflict(saved, TaskReview(owner, draft).row()))
             }
@@ -367,13 +428,19 @@ internal class TaskSyncJournal(private val db: AppDatabase) {
             ConflictField.SCHEDULE !in edit.underReview) return state
         val current = restore(edit)
         val grouped = current.combineFollowingFields()
+        val head = checkNotNull(state.taskHead())
         if (grouped === current) {
-            val linked = current.linkedCompletion() ?: return state
+            val linked = current.reviewLinkedCompletion() ?: return state
             val review = activeReview(state.owner, state.id) ?: return state
             if (review.conflict.mine.sameField(linked.mine, ConflictField.SCHEDULE) &&
                 review.conflict.pendingOccurrence == linked.completion?.occurrenceAt) return state
+            val headVersion = head.version(state.owner, state.acknowledgedRevision)
+                .copy(tagIds = current.base.tagIds, attachments = current.base.attachments)
+            val mergedConflict = current.merge(headVersion, headUtc = head.toTask()).conflict
+            if (mergedConflict != null && mergedConflict.sameReviewIgnoringCivilTimeZone(review.conflict)) {
+                return state
+            }
         }
-        val head = checkNotNull(state.taskHead())
         project(state, state.observed(state.acknowledgedRevision, checkNotNull(state.acknowledgedSnapshot)), grouped, head)
         return checkNotNull(states.record(state.owner, "tasks", state.id))
     }
@@ -436,7 +503,7 @@ internal class TaskSyncJournal(private val db: AppDatabase) {
         state: RecordSyncState, edit: TaskEdit, row: TaskRecord, revision: Long, credit: FirebaseRecord?,
     ): TaskEdit? {
         // Agreement on the open anchor must not release a completion the user rejected.
-        val linked = edit.linkedCompletion()
+        val linked = edit.reviewLinkedCompletion()
         if (linked != null && ConflictField.SCHEDULE in edit.underReview && row.lifecycleId == edit.base.lifecycleId &&
             row.toTask().sameField(checkNotNull(edit.storedMine), ConflictField.SCHEDULE) &&
             proposal(state).result.completion == CompletionDisposition.SUPERSEDED) {
@@ -521,8 +588,10 @@ internal class TaskSyncJournal(private val db: AppDatabase) {
         val previous = intermediate?.toTask() ?: prior ?: checkNotNull(edit.storedBase)
         val head = row.version(owner, observed.acknowledgedRevision)
         val server = row.toTask()
-        val reviews = states.conflicts(owner, row.id).map { it.review() }
-        val current = reviews.singleOrNull { !it.conflict.deleted }
+        val reviewEntries = states.conflicts(owner, row.id).map { StoredReview(it, it.review()) }
+        val reviews = reviewEntries.map { it.review }
+        val currentEntry = reviewEntries.singleOrNull { !it.review.conflict.deleted }
+        val current = currentEntry?.review
         val local = (if (current != null) edit.recoveryTask() else checkNotNull(deletion.storedMine)).copy(isDeleted = false)
         val baseline = if (intermediate == null) {
             checkNotNull(deletion.storedBase)
@@ -538,22 +607,23 @@ internal class TaskSyncJournal(private val db: AppDatabase) {
                 val saved = review.conflict
                 saved.deleted && saved.mine.changedFields(mine).isEmpty() &&
                     saved.deadlineUtc == raw.deadline && saved.endDeadlineUtc == raw.endDeadline &&
+                    saved.completedAtUtc == raw.completedAt &&
                     saved.tagIds == deletion.tagIds && saved.attachments == deletion.attachments
             }
             if (exists) return
             generation++
             val draft = TaskConflict(
-                owner.ownerId, generation, head.revision, original, mine, deletion.mine,
-                original.changedFields(mine), true, deletion.tagIds, deletion.attachments,
-                raw.deadline, raw.endDeadline,
+                owner.ownerId, generation, head.revision, original.withLocalTimestamps(), mine, deletion.mine,
+                original.changedFields(raw), true, deletion.tagIds, deletion.attachments,
+                deadlineUtc = raw.deadline, endDeadlineUtc = raw.endDeadline, completedAtUtc = raw.completedAt,
             )
             check(states.replaceConflict(null, TaskReview(owner, draft).row()))
         }
 
         val keepLocal = current != null || distinct.any { !baseline.sameField(local, it) }
-        if (keepLocal) retain(local, baseline.withLocalTimestamps())
-        if (distinct.isNotEmpty()) retain(server, previous.withLocalTimestamps())
-        if (current != null) check(states.removeConflict(current.row()))
+        if (keepLocal) retain(local, baseline)
+        if (distinct.isNotEmpty()) retain(server, previous)
+        if (currentEntry != null) check(states.removeConflict(currentEntry.row))
 
         // Settle the compared fields so another pull cannot recreate a discarded proposal
         // or mistake an unchanged deletion for an offline edit.
@@ -594,7 +664,7 @@ internal class TaskSyncJournal(private val db: AppDatabase) {
         }
         // The displayed row (or its queued deletion) includes edits made after Later.
         // A linked completion owns only the proposed schedule, not its older title or other fields.
-        val linked = linkedCompletion()
+        val linked = reviewLinkedCompletion()
         val latest = displayed ?: following.lastOrNull { it !== linked }?.storedMine?.copy(isDeleted = false) ?: local
         val proposal = linked?.storedMine?.let { local.withFields(it, setOf(ConflictField.SCHEDULE)) } ?: local
         val advanced = (advanceFrom ?: linked?.advanceFrom) != null && ConflictField.SCHEDULE in underReview
@@ -613,8 +683,8 @@ internal class TaskSyncJournal(private val db: AppDatabase) {
         val mine = raw.withLocalTimestamps()
         val draft = TaskConflict(
             owner.ownerId, state.generation, state.acknowledgedRevision, before, mine, row.toTask().withLocalTimestamps(),
-            before.changedFields(mine), true, tags(row.id), images(row.id),
-            raw.deadline, raw.endDeadline,
+            (edit?.storedBase ?: current).changedFields(raw), true, tags(row.id), images(row.id),
+            deadlineUtc = raw.deadline, endDeadlineUtc = raw.endDeadline, completedAtUtc = raw.completedAt,
         )
         saveReview(owner, row.id, draft)
     }
@@ -627,7 +697,7 @@ internal class TaskSyncJournal(private val db: AppDatabase) {
     private suspend fun restore(edit: TaskEdit): TaskEdit {
         val base = checkNotNull(edit.storedBase).withLocalTimestamps()
         val mine = checkNotNull(edit.storedMine).withLocalTimestamps()
-        val linked = edit.linkedCompletion()
+        val linked = edit.reviewLinkedCompletion()
         val credit = linked?.let { restore(it) }
         if (edit.base.task == base && edit.mine == mine && credit === linked) return edit
         val event = edit.completion?.let { checkNotNull(history.findTaskCompletionByIdAnyState(it.id)).civil().withLabels(it) }
@@ -721,60 +791,96 @@ internal class TaskSyncJournal(private val db: AppDatabase) {
         if (visible.isDeleted || following.lastOrNull()?.mine?.isDeleted == true) return this
         if (ConflictField.TITLE !in reviewed && ConflictField.CATEGORY !in reviewed) return this
         val event = completion
-        if (event == null) {
-            // A moved occurrence can have its labels settled on the prerequisite write.
-            val next = following.firstOrNull() ?: return this
-            if (next.completion == null || next.base.lifecycleId != base.lifecycleId) return this
-            val labels = reviewed.filterTo(mutableSetOf()) { mine.sameField(next.mine, it) }
-            val credit = restore(next).withVisibleLabels(visible, labels)
-            return copy(following = listOf(credit) + following.drop(1))
+        val updatedSelf = if (event == null) {
+            this
+        } else {
+            val stored = checkNotNull(history.findTaskCompletionByIdAnyState(event.id))
+            if (stored.isSynced) {
+                this
+            } else {
+                val original = stored.civil()
+                check(original.withLabels(event) == event)
+                val title = ConflictField.TITLE in reviewed && original.title == mine.title
+                val category = ConflictField.CATEGORY in reviewed && original.categoryId == mine.categoryId
+                val projected = event.copy(
+                    title = if (title) visible.title else event.title,
+                    categoryId = if (category) visible.categoryId else event.categoryId,
+                    categoryName = when {
+                        !category -> event.categoryName
+                        visible.categoryId == original.categoryId -> original.categoryName
+                        else -> db.categoryDao().getCategoryById(visible.categoryId)?.name.orEmpty()
+                    },
+                )
+                copy(completion = projected)
+            }
         }
-        val stored = checkNotNull(history.findTaskCompletionByIdAnyState(event.id))
-        if (stored.isSynced) return this
-        val original = stored.civil()
-        check(original.withLabels(event) == event)
-        val title = ConflictField.TITLE in reviewed && original.title == mine.title
-        val category = ConflictField.CATEGORY in reviewed && original.categoryId == mine.categoryId
-        val projected = event.copy(
-            title = if (title) visible.title else event.title,
-            categoryId = if (category) visible.categoryId else event.categoryId,
-            categoryName = when {
-                !category -> event.categoryName
-                visible.categoryId == original.categoryId -> original.categoryName
-                else -> db.categoryDao().getCategoryById(visible.categoryId)?.name.orEmpty()
-            },
-        )
-        return copy(completion = projected)
+        if (updatedSelf.following.isEmpty()) return updatedSelf
+        var expectedLifecycle = updatedSelf.nextLifecycle
+        var changed = false
+        val updatedFollowing = updatedSelf.following.map { step ->
+            if (step.mine.isDeleted || step.base.lifecycleId != expectedLifecycle) {
+                expectedLifecycle = ""
+                step
+            } else {
+                expectedLifecycle = step.nextLifecycle
+                // Compare each queued step directly against the front edit's disputed proposal
+                // so an earlier historical completion in another category/title never suppresses
+                // settling a later completion that actually carried the resolved proposal.
+                val carry = reviewed.filterTo(mutableSetOf()) { updatedSelf.mine.sameField(step.mine, it) }
+                if (carry.isEmpty()) {
+                    step
+                } else {
+                    val restored = restore(step)
+                    val updated = restored.withVisibleLabels(visible, carry)
+                    if (updated != step) changed = true
+                    updated
+                }
+            }
+        }
+        return if (changed) updatedSelf.copy(following = updatedFollowing) else updatedSelf
     }
 
     // Rebase untouched groups, retaining the earliest unresolved values of dirty groups.
     private suspend fun project(
         old: RecordSyncState?, state: RecordSyncState, edit: TaskEdit?, row: TaskRecord, intermediate: TaskRecord? = null,
+        forceSupersedeOccurrence: Boolean = false,
+        preserveUnchangedFrom: TaskReview? = null,
     ) {
         val owner = state.owner
         val head = row.version(owner, state.acknowledgedRevision)
+        val rowUtc = row.toTask()
         if (edit == null) {
             saveReview(owner, row.id, null)
-            tasks.upsert(row.toTask())
+            tasks.upsert(rowUtc)
             check(states.replaceRecord(old, state))
             return
         }
         val queued = edit.copy(generation = state.generation).combineFollowingFields()
         // Once competing proposals are retained, each prerequisite compares only what it will send.
-        val actual = if (queued.following.lastOrNull()?.mine?.isDeleted == true && queued.underReview.isEmpty()) {
+        val prepared = if (queued.following.lastOrNull()?.mine?.isDeleted == true && queued.underReview.isEmpty()) {
             val local = checkNotNull(queued.storedMine)
-            val step = row.toTask().withFields(local, lifecycleFields).copy(updatedAt = local.updatedAt)
+            val step = rowUtc.withFields(local, lifecycleFields).copy(updatedAt = local.updatedAt)
             queued.copy(mine = step.withLocalTimestamps(), storedMine = step)
         } else queued
+        val actual = if (isLinkedCompletionSupersededBySyncedCredit(prepared)) {
+            prepared.copy(following = prepared.following.drop(1))
+        } else prepared
         val reviewed = if (ConflictField.SCHEDULE in actual.underReview) old?.taskHead() else null
+        val frontCreditSuperseded = forceSupersedeOccurrence ||
+            isFrontCompletionSupersededBySyncedCredit(actual, row.deadline)
         val result = actual.merge(
             head.copy(tagIds = actual.base.tagIds, attachments = actual.base.attachments),
-            supersedeOccurrence = actual.completion?.occurrenceAt != null && actual.storedBase?.deadline != row.deadline,
+            supersedeOccurrence = frontCreditSuperseded ||
+                actual.completion?.occurrenceAt != null && actual.storedBase?.deadline != row.deadline,
             supersedeShortlist = reviewed != null && reviewed.recurrenceType != RecurrenceType.NONE &&
                 (reviewed.deadline != row.deadline || reviewed.recurrenceType != row.recurrenceType),
+            headUtc = rowUtc,
         )
         if (result.completion == CompletionDisposition.SUPERSEDED) dropEvent(actual)
-        val changed = result.task.changedFields(head.task)
+        val changed = result.task.changedFields(head.task).toMutableSet()
+        if (!actual.mine.isDeleted && !result.stored(row).sameField(rowUtc, ConflictField.SCHEDULE)) {
+            changed += ConflictField.SCHEDULE
+        }
         val disputed = result.conflict?.fields.orEmpty()
         if (changed.isEmpty() && !actual.mine.isDeleted && result.completion != CompletionDisposition.COMMIT_WITH_TASK) {
             if (disputed.isEmpty()) {
@@ -783,7 +889,7 @@ internal class TaskSyncJournal(private val db: AppDatabase) {
             }
             if (ConflictField.SCHEDULE !in disputed && actual.following.lastOrNull()?.mine?.isDeleted == false) {
                 val next = checkNotNull(actual.tail(intermediate)).withDeferredFields(actual, disputed)
-                project(old, state, next, row)
+                project(old, state, next, row, preserveUnchangedFrom = preserveUnchangedFrom)
                 return
             }
         }
@@ -791,14 +897,14 @@ internal class TaskSyncJournal(private val db: AppDatabase) {
         val original = checkNotNull(actual.storedBase)
         val base = if (actual.mine.isDeleted && actual.base.revision == head.revision) {
             original
-        } else row.toTask().withFields(original, pendingFields)
+        } else rowUtc.withFields(original, pendingFields)
         val stored = checkNotNull(actual.storedMine)
-        val mine = if (actual.mine.isDeleted) stored else row.toTask().withFields(stored, pendingFields).copy(
+        val mine = if (actual.mine.isDeleted) stored else rowUtc.withFields(stored, pendingFields).copy(
             updatedAt = stored.updatedAt, isSynced = false,
         )
         val lifecycle = if (ConflictField.SCHEDULE in pendingFields) actual.base.lifecycleId else row.lifecycleId
         // An independent field can keep this edit pending after the reviewed lifecycle ended.
-        val obsolete = if (reviewed != null && row.lifecycleId != actual.base.lifecycleId) actual.linkedCompletion() else null
+        val obsolete = if (reviewed != null && row.lifecycleId != actual.base.lifecycleId) actual.reviewLinkedCompletion() else null
         if (obsolete != null) dropEvent(obsolete)
         val rebased = actual.copy(
             base = actual.base.copy(task = base.withLocalTimestamps(), revision = head.revision, lifecycleId = lifecycle),
@@ -809,13 +915,25 @@ internal class TaskSyncJournal(private val db: AppDatabase) {
             nextLifecycle = if (ConflictField.SCHEDULE in pendingFields) actual.nextLifecycle else row.lifecycleId,
             following = if (obsolete == null) actual.following else actual.following.drop(1),
         )
-        val display = rebased.merge(head.copy(tagIds = rebased.base.tagIds, attachments = rebased.base.attachments))
+        val display = rebased.merge(head.copy(tagIds = rebased.base.tagIds, attachments = rebased.base.attachments), headUtc = rowUtc)
         val conflict = if (actual.mine.isDeleted) result.conflict?.copy(
             generation = state.generation + 1,
             tagIds = actual.tagIds, attachments = actual.attachments,
-            deadlineUtc = row.deadline, endDeadlineUtc = row.endDeadline,
+            deadlineUtc = row.deadline, endDeadlineUtc = row.endDeadline, completedAtUtc = row.completedAt,
         ) else display.conflict
-        saveReview(owner, row.id, conflict)
+        val preservedChoices = if (conflict != null && !conflict.deleted && preserveUnchangedFrom != null &&
+            preserveUnchangedFrom.owner == owner && !preserveUnchangedFrom.conflict.deleted &&
+            preserveUnchangedFrom.conflict.revision == conflict.revision
+        ) {
+            preserveUnchangedFrom.choices.filterKeys { field ->
+                field !in lifecycleFields &&
+                    field in conflict.fields &&
+                    preserveUnchangedFrom.conflict.original.sameField(conflict.original, field) &&
+                    preserveUnchangedFrom.conflict.mine.sameField(conflict.mine, field) &&
+                    preserveUnchangedFrom.conflict.synced.sameField(conflict.synced, field)
+            }
+        } else emptyMap()
+        saveReview(owner, row.id, conflict, preservedChoices)
         val heldCredit = ConflictField.SCHEDULE in rebased.underReview && rebased.nextLifecycle == rebased.base.lifecycleId &&
             rebased.following.singleOrNull()?.completion != null
         if (rebased.following.isEmpty() || heldCredit) {
@@ -860,7 +978,10 @@ internal class TaskSyncJournal(private val db: AppDatabase) {
         check(states.replaceRecord(state, retry.withEdit(sent.result.edit)))
     }
 
-    suspend fun proposal(state: RecordSyncState) = proposal(state, confirmedEventId = null)
+    suspend fun proposal(
+        state: RecordSyncState,
+        preflightFutureSteps: Boolean = false,
+    ) = proposal(state, confirmedEventId = null, preflightFutureSteps = preflightFutureSteps)
 
     private fun TaskRecord.hasRecurringAnchor() = recurrenceType != RecurrenceType.NONE && deadline != null
 
@@ -901,26 +1022,55 @@ internal class TaskSyncJournal(private val db: AppDatabase) {
         return null to occurrence
     }
 
-    private suspend fun proposal(state: RecordSyncState, confirmedEventId: String?): TaskProposal {
+    /**
+     * Reprojects an active stored review into the current device time zone from authoritative
+     * UTC snapshots on [state], returning `null` if the stored review no longer matches the
+     * current merge identity.
+     */
+    suspend fun currentConflictForReview(
+        state: RecordSyncState,
+        review: TaskReview,
+    ): Pair<TaskEdit, TaskConflict>? {
+        val rawEdit = state.taskEdit() ?: return null
+        val edit = restore(rawEdit)
+        val current = state.taskHead()
+        val head = current?.version(state.owner, state.acknowledgedRevision)?.copy(
+            tagIds = edit.base.tagIds, attachments = edit.base.attachments,
+        ) ?: edit.base
+        val mergedConflict = edit.merge(head, headUtc = current?.toTask() ?: edit.storedBase).conflict ?: return null
+        val expected = if (state.uncertainOperationId != null && state.uncertainGeneration == review.conflict.generation) {
+            review.conflict.copy(generation = edit.generation)
+        } else {
+            review.conflict
+        }
+        return if (mergedConflict.sameReviewIgnoringCivilTimeZone(expected)) edit to mergedConflict else null
+    }
+
+    private suspend fun proposal(
+        state: RecordSyncState,
+        confirmedEventId: String?,
+        preflightFutureSteps: Boolean = false,
+    ): TaskProposal {
         val pocketBase = state.owner.isPocketBase
         val edit = restore(checkNotNull(state.taskEdit()))
         val current = state.taskHead()
         val head = current?.version(state.owner, state.acknowledgedRevision)?.copy(
             tagIds = edit.base.tagIds, attachments = edit.base.attachments,
         ) ?: edit.base
-        val merged = edit.merge(head)
+        val merged = edit.merge(head, headUtc = current?.toTask() ?: edit.storedBase)
         val review = activeReview(state.owner, state.id)
         val requested = if (review == null) merged else {
             val expected = if (state.uncertainOperationId != null && state.uncertainGeneration == review.conflict.generation)
                 review.conflict.copy(generation = edit.generation) else review.conflict
-            merged.choose(expected, review.choices)
+            val currentConflict = merged.conflict?.takeIf { it.sameReviewIgnoringCivilTimeZone(expected) } ?: expected
+            merged.choose(currentConflict, review.choices)
         }
         val confirmingPair = confirmedEventId != null && confirmedEventId == edit.completion?.id
         val (event, creditedOccurrenceUtc) = completionForProposal(state, current, requested, confirmingPair)
         // Only a credit for the stored anchor can advance the schedule without a new event.
         val result = if (creditedOccurrenceUtc != null &&
             (requested.task.status == TaskStatus.DONE || creditedOccurrenceUtc != current?.deadline)) {
-            val stale = edit.merge(head, supersedeOccurrence = true)
+            val stale = edit.merge(head, supersedeOccurrence = true, headUtc = current?.toTask() ?: edit.storedBase)
             val conflict = stale.conflict
             if (conflict == null || review == null) stale else {
                 val resolved = conflict.fields - requested.conflict?.fields.orEmpty()
@@ -928,14 +1078,38 @@ internal class TaskSyncJournal(private val db: AppDatabase) {
             }
         } else if (state.uncertainOperationId == null && requested.conflict != merged.conflict &&
             (event != null || requested.completion == CompletionDisposition.HOLD_FOR_REVIEW ||
-                edit.following.firstOrNull()?.completion != null)) {
-            requested.copy(edit = edit.withVisibleLabels(requested.task, merged.task.changedFields(requested.task)))
+                edit.following.any { it.completion != null })) {
+            val resolvedFields = merged.conflict?.fields.orEmpty() - requested.conflict?.fields.orEmpty()
+            requested.copy(edit = edit.withVisibleLabels(requested.task, resolvedFields))
         } else requested
         // An ordinary event cannot be credited against a dated series. Keep the exact event
         // and choice in the journal until the checked open schedule has been acknowledged.
         if (event != null && event.occurrenceAt == null && current?.hasRecurringAnchor() == true) {
             val done = result.stored(current)
-            done.toTaskRecord(event.id, event.id).writeFields(TaskRecord.serializer(), pocketBase)
+            if (preflightFutureSteps && state.uncertainOperationId == null) {
+                val doneRecord = done.toTaskRecord(event.id, event.id)
+                doneRecord.writeFields(
+                    TaskRecord.serializer(),
+                    pocketBase,
+                    allowLegacySubtasks = current.subtasks == doneRecord.subtasks,
+                )
+                val hasQueuedDeletion = edit.following.lastOrNull()?.let {
+                    it.mine.isDeleted && it.completion == null &&
+                        it.generation <= (state.uncertainGeneration ?: state.generation)
+                } == true
+                if (!hasQueuedDeletion) {
+                    event.withLabels(checkNotNull(result.edit.completion))
+                        .toTaskCompletionRecord()
+                        .writeFields(TaskCompletionRecord.serializer(), pocketBase)
+                    preflightFollowingSteps(
+                        edit = result.edit,
+                        initialRecord = doneRecord,
+                        initialLifecycle = event.id,
+                        previousServerSubtasks = current.subtasks,
+                        pocketBase = pocketBase,
+                    )
+                }
+            }
             val open = done.copy(
                 status = current.status, completedAt = null, isShortlisted = current.isShortlisted,
                 recurrenceType = RecurrenceType.NONE, recurrenceInterval = 0, recurrenceAnchorDay = null,
@@ -964,7 +1138,7 @@ internal class TaskSyncJournal(private val db: AppDatabase) {
             val draft = result.conflict?.copy(
                 generation = edit.generation, deleted = true, synced = deleted,
                 tagIds = deletion.tagIds, attachments = deletion.attachments,
-                deadlineUtc = raw.deadline, endDeadlineUtc = raw.endDeadline,
+                deadlineUtc = raw.deadline, endDeadlineUtc = raw.endDeadline, completedAtUtc = raw.completedAt,
             )
             return TaskProposal(
                 result.copy(task = deleted, conflict = draft), record, event, true, review, pocketBase = pocketBase,
@@ -975,12 +1149,14 @@ internal class TaskSyncJournal(private val db: AppDatabase) {
         val active = if (deletion != null && current != null && result.conflict == null) {
             result.copy(task = head.task.withFields(result.task, lifecycleFields))
         } else result
+        val storedActive = active.stored(current)
+        val scheduleDiffersUtc = current != null && !storedActive.sameField(current.toTask(), ConflictField.SCHEDULE)
         val needsWrite = current == null || active.task.isDeleted != head.task.isDeleted ||
-            active.task.changedFields(head.task).isNotEmpty() || event != null
+            active.task.changedFields(head.task).isNotEmpty() || scheduleDiffersUtc || event != null
         val record = if (needsWrite) {
             val advanceFrom = if (event?.occurrenceAt != null && active.task.status != TaskStatus.DONE &&
                 active.task.recurrenceType != RecurrenceType.NONE) edit.advanceFrom ?: event.occurrenceAt else null
-            active.stored(current).toTaskRecord(lifecycle, event?.id, advanceFrom)
+            storedActive.toTaskRecord(lifecycle, event?.id, advanceFrom)
         } else checkNotNull(current)
         if (deletion != null && needsWrite && record.exceedsWriteLimit(TaskRecord.serializer(), pocketBase)) {
             val step = record.deletionPrerequisite(pocketBase)
@@ -989,9 +1165,186 @@ internal class TaskSyncJournal(private val db: AppDatabase) {
                 isDeletionPrerequisite = true, pocketBase = pocketBase,
             )
         }
+        if (preflightFutureSteps && state.uncertainOperationId == null && deletion == null &&
+            active.completion != CompletionDisposition.SUPERSEDED &&
+            ConflictField.SCHEDULE !in active.conflict?.fields.orEmpty()
+        ) {
+            val initialAliases = if (event == null && active.completion == CompletionDisposition.COMMIT_WITH_TASK) {
+                active.edit.completion?.id?.takeIf { it != lifecycle }?.let { mapOf(it to lifecycle) }.orEmpty()
+            } else {
+                emptyMap()
+            }
+            preflightFollowingSteps(
+                edit = active.edit,
+                initialRecord = record,
+                initialLifecycle = lifecycle,
+                previousServerSubtasks = current?.subtasks,
+                pocketBase = pocketBase,
+                initialLifecycleAliases = initialAliases,
+            )
+        }
         return TaskProposal(
             active, record, event, needsWrite, review, isDeletionPrerequisite = deletion != null, pocketBase = pocketBase,
         )
+    }
+
+    private suspend fun preflightFollowingSteps(
+        edit: TaskEdit,
+        initialRecord: TaskRecord,
+        initialLifecycle: String,
+        previousServerSubtasks: String?,
+        pocketBase: Boolean,
+        initialLifecycleAliases: Map<String, String> = emptyMap(),
+    ) {
+        var projectedRecord = initialRecord
+        var projectedLifecycle = initialLifecycle
+        var projectedTask = projectedRecord.toTask()
+        var currentSubtasks = previousServerSubtasks
+        val lifecycleAliases = initialLifecycleAliases.toMutableMap()
+        fun resolveLifecycle(id: String): String {
+            var currentId = id
+            val visited = mutableSetOf<String>()
+            while (currentId in lifecycleAliases && visited.add(currentId)) {
+                currentId = lifecycleAliases.getValue(currentId)
+            }
+            return currentId
+        }
+        for (rawStep in edit.following) {
+            if (rawStep.mine.isDeleted) break
+            if (rawStep.base.ownerId != edit.base.ownerId || rawStep.mine.id != edit.mine.id ||
+                rawStep.generation > edit.generation
+            ) {
+                break
+            }
+            val step = restore(rawStep)
+            val stepBase = step.storedBase ?: break
+            val stepRawMine = step.storedMine ?: break
+            val stepProvisional = step.completion
+            if (stepProvisional == null) {
+                if (resolveLifecycle(step.base.lifecycleId) != projectedLifecycle ||
+                    !projectedTask.sameField(stepBase, ConflictField.SCHEDULE)
+                ) {
+                    break
+                }
+                val nextTask = projectedTask.withFields(stepRawMine, stepBase.changedFields(stepRawMine))
+                val nextLifecycle = if (stepBase.status == TaskStatus.DONE && nextTask.status != TaskStatus.DONE) {
+                    step.nextLifecycle
+                } else {
+                    projectedLifecycle
+                }
+                val nextRecord = nextTask.toTaskRecord(nextLifecycle)
+                nextRecord.writeFields(
+                    TaskRecord.serializer(),
+                    pocketBase,
+                    allowLegacySubtasks = currentSubtasks != null && nextRecord.subtasks == currentSubtasks,
+                )
+                projectedRecord = nextRecord
+                projectedTask = nextRecord.toTask()
+                projectedLifecycle = nextLifecycle
+                currentSubtasks = nextRecord.subtasks
+                continue
+            }
+            if (resolveLifecycle(step.base.lifecycleId) != projectedLifecycle || step.nextLifecycle != stepProvisional.id ||
+                !projectedTask.sameField(stepBase, ConflictField.SCHEDULE)
+            ) {
+                break
+            }
+            val storedStep = history.findTaskCompletionByIdAnyState(stepProvisional.id) ?: break
+            val finalTask = projectedTask
+                .withFields(stepRawMine, stepBase.changedFields(stepRawMine))
+                .checkedTask(advanced = step.advanceFrom != null && stepRawMine.status != TaskStatus.DONE)
+            if (!storedStep.isSynced) {
+                storedStep.withLabels(stepProvisional)
+                    .toTaskCompletionRecord()
+                    .writeFields(TaskCompletionRecord.serializer(), pocketBase)
+                val stepAdvanceFrom = step.advanceFrom?.takeIf {
+                    finalTask.status != TaskStatus.DONE && finalTask.recurrenceType != RecurrenceType.NONE
+                }
+                val nextRecord = finalTask.toTaskRecord(stepProvisional.id, stepProvisional.id, stepAdvanceFrom)
+                nextRecord.writeFields(
+                    TaskRecord.serializer(),
+                    pocketBase,
+                    allowLegacySubtasks = currentSubtasks != null && nextRecord.subtasks == currentSubtasks,
+                )
+                projectedRecord = nextRecord
+                projectedTask = nextRecord.toTask()
+                projectedLifecycle = stepProvisional.id
+                currentSubtasks = nextRecord.subtasks
+            } else if (stepRawMine.status != TaskStatus.DONE && storedStep.occurrenceAt == projectedRecord.deadline) {
+                val nextRecord = finalTask.toTaskRecord(projectedLifecycle, null, null)
+                nextRecord.writeFields(
+                    TaskRecord.serializer(),
+                    pocketBase,
+                    allowLegacySubtasks = currentSubtasks != null && nextRecord.subtasks == currentSubtasks,
+                )
+                // Mirror accepted()'s retainLifecycle(): subsequent steps reference this provisional
+                // event ID as their base lifecycle, even though the server stayed on projectedLifecycle.
+                lifecycleAliases[stepProvisional.id] = projectedLifecycle
+                projectedRecord = nextRecord
+                projectedTask = nextRecord.toTask()
+                currentSubtasks = nextRecord.subtasks
+            } else {
+                break
+            }
+        }
+    }
+
+    private suspend fun isFrontCompletionSupersededBySyncedCredit(edit: TaskEdit, headDeadline: Long?): Boolean {
+        val eventId = edit.completion?.id ?: return false
+        val stored = history.findTaskCompletionByIdAnyState(eventId) ?: return false
+        if (!stored.isSynced) return false
+        val frontMine = edit.storedMine ?: return false
+        return frontMine.status == TaskStatus.DONE || stored.occurrenceAt != headDeadline
+    }
+
+    private suspend fun isLinkedCompletionSupersededBySyncedCredit(edit: TaskEdit): Boolean {
+        val linked = edit.reviewLinkedCompletion() ?: return false
+        val eventId = linked.completion?.id ?: return false
+        val stored = history.findTaskCompletionByIdAnyState(eventId) ?: return false
+        if (!stored.isSynced) return false
+        val linkedMine = linked.storedMine ?: return false
+        return linkedMine.status == TaskStatus.DONE || stored.occurrenceAt != edit.storedMine?.deadline
+    }
+
+    /**
+     * Reconciles a non-uncertain pending task state whose front or linked completion is already
+     * superseded by a confirmed immutable credit in `task_completions`, returning the reloaded
+     * state (which may have cleared its pending edit and obsolete DONE review).
+     */
+    suspend fun reconcileConfirmedCreditReview(state: RecordSyncState): RecordSyncState {
+        if (state.uncertainOperationId != null) return state
+        val pending = state.taskEdit()?.let { restore(it) } ?: return state
+        val head = state.taskHead() ?: return state
+        val frontInvalidated = isFrontCompletionSupersededBySyncedCredit(pending, head.deadline)
+        val linkedInvalidated = !frontInvalidated && isLinkedCompletionSupersededBySyncedCredit(pending)
+        if (!frontInvalidated && !linkedInvalidated) return state
+        val existingReview = activeReview(state.owner, state.id)
+        val observed = state.observed(state.acknowledgedRevision, checkNotNull(state.acknowledgedSnapshot))
+            .copy(generation = state.generation + 1L)
+        val updated = if (linkedInvalidated) {
+            pending.copy(generation = state.generation + 1L, following = pending.following.drop(1))
+        } else {
+            pending.copy(generation = state.generation + 1L)
+        }
+        project(
+            state,
+            observed,
+            updated,
+            head,
+            forceSupersedeOccurrence = frontInvalidated,
+            preserveUnchangedFrom = existingReview,
+        )
+        return checkNotNull(states.record(state.owner, "tasks", state.id))
+    }
+
+    /**
+     * When a history pull confirms an immutable credit that supersedes either a front completion
+     * (e.g. a direct CompleteSeries under schedule review) or a queued linked completion, retire
+     * that stale completion and re-project the task review so the user is never shown a stale DONE outcome.
+     */
+    suspend fun refreshLinkedReviewOnConfirmedCredit(owner: SyncOwner, taskId: String, credit: TaskCompletionRecord) {
+        val state = states.record(owner, "tasks", taskId) ?: return
+        reconcileConfirmedCreditReview(state)
     }
 
     // Only the intermediate wire copy is bounded. The pending deletion owns the full local payload.
@@ -1027,7 +1380,7 @@ internal class TaskSyncJournal(private val db: AppDatabase) {
         val ack = checkNotNull(edit.acknowledge(sent.result, confirmed, row.toTask()))
         val event = sent.event
         val rejected = if (sent.result.completion == CompletionDisposition.SUPERSEDED)
-            sent.result.edit.linkedCompletion() else null
+            sent.result.edit.reviewLinkedCompletion() else null
         if (event != null) {
             val snapshot = checkNotNull(sent.effectiveEvent)
             if (!event.isSynced && event != snapshot) {

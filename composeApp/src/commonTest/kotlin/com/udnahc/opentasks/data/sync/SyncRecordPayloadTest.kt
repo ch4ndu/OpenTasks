@@ -2,6 +2,14 @@ package com.udnahc.opentasks.data.sync
 
 import com.udnahc.opentasks.data.auth.FirebaseException
 import com.udnahc.opentasks.data.auth.FirebaseFailure
+import com.udnahc.opentasks.data.model.ATTACHMENT_KIND_IMAGE
+import com.udnahc.opentasks.data.model.ATTACHMENT_OWNER_TASK
+import com.udnahc.opentasks.data.model.SubtaskDecodeResult
+import com.udnahc.opentasks.data.model.SubtaskItem
+import com.udnahc.opentasks.data.model.decodeSubtaskItems
+import com.udnahc.opentasks.data.model.syncStateJson
+import com.udnahc.opentasks.data.model.toSubtasksJson
+import com.udnahc.opentasks.data.sync.records.AttachmentRecord
 import com.udnahc.opentasks.data.sync.records.CategoryRecord
 import com.udnahc.opentasks.data.sync.records.CountdownRecord
 import com.udnahc.opentasks.data.sync.records.NoteRecord
@@ -164,6 +172,124 @@ class SyncRecordPayloadTest {
             }
         }
         assertFailsWith<IllegalArgumentException> { testTaskTag(taskId = "a:b").toTaskTagRecord() }
+    }
+
+    @Test
+    fun attachmentRecordFilenameValidationMatchesUnicodeAndControlCharPolicy() {
+        fun buildRecord(fileName: String, deletedEmpty: Boolean = false) = AttachmentRecord(
+            id = "att-1",
+            ownerType = ATTACHMENT_OWNER_TASK,
+            ownerId = "task-1",
+            kind = ATTACHMENT_KIND_IMAGE,
+            version = if (deletedEmpty) "" else "v1",
+            generation = if (deletedEmpty) null else "1",
+            mimeType = if (deletedEmpty) "" else "image/jpeg",
+            fileName = fileName,
+            fileSizeBytes = if (deletedEmpty) 0L else 1024L,
+            width = if (deletedEmpty) 0 else 100,
+            height = if (deletedEmpty) 0 else 100,
+            sortOrder = 0,
+            isDeleted = deletedEmpty,
+            createdAt = 1L,
+            updatedAt = 2L,
+        )
+
+        assertEquals("фото.jpg", buildRecord("фото.jpg").fileName)
+        assertEquals("", buildRecord("", deletedEmpty = true).fileName)
+        for (bad in listOf("", "   ", "\u00A0\u00A0", "\uFEFF", "bad\nname.jpg", "bad\u0000.jpg", "bad\u0085.jpg")) {
+            assertFailsWith<IllegalArgumentException>("Expected '$bad' to be rejected") { buildRecord(bad) }
+        }
+    }
+
+    @Test
+    fun syncRecordDecodeAcceptsPreviouslyStoredValidNoncanonicalNestedJsonStrings() {
+        val task = testTask(id = "task-nested", title = "Nested", createdAt = 100L, updatedAt = 200L)
+            .copy(subtasks = """[{"id":"x","text":"Buy","isChecked":true}]""")
+        val noncanonicalTaskFields = task.toTaskRecord(lifecycleId = task.id).fields(TaskRecord.serializer()) + (
+            "subtasks" to JsonPrimitive("""[ { "text" : "Buy" , "isChecked" : true , "id" : "x" } ]""")
+        )
+        assertEquals(
+            """[{"id":"x","text":"Buy","isChecked":true}]""",
+            FirebaseRecord(task.id, "2026-04-01T00:00:00Z", 1L, "op-1", "2026-04-01T00:00:00Z", noncanonicalTaskFields)
+                .decode(TaskRecord.serializer()).subtasks,
+        )
+
+        val note = NoteRecord("note-nested", "Note", "Body", false, false, listOf("tag1"), listOf("note2"), false, 100L, 200L)
+        val noncanonicalNoteFields = note.fields(NoteRecord.serializer()) + mapOf(
+            "tagIds" to JsonPrimitive("""[ "tag1" ]"""),
+            "linkedNoteIds" to JsonPrimitive("""[ "note2" ]"""),
+        )
+        val decodedNote = FirebaseRecord(note.id, "2026-04-01T00:00:00Z", 1L, "op-2", "2026-04-01T00:00:00Z", noncanonicalNoteFields)
+            .decode(NoteRecord.serializer())
+        assertEquals(listOf("tag1"), decodedNote.tagIds)
+        assertEquals(listOf("note2"), decodedNote.linkedNoteIds)
+    }
+
+    @Test
+    fun syncRecordDecodeAcceptsOversizedServerTombstonesAndRejectsDuplicateNestedJsonKeys() {
+        val unicodeSubtask = """[{"id":"u1","text":"${"界".repeat(347_000)}","isChecked":false}]"""
+        val taskTombstone = testTask(id = "task-big-tombstone", title = "Deleted", createdAt = 100L, updatedAt = 200L)
+            .copy(subtasks = unicodeSubtask, isDeleted = true)
+            .toTaskRecord(lifecycleId = "task-big-tombstone")
+        val rawTaskFields = syncStateJson.encodeToJsonElement(TaskRecord.serializer(), taskTombstone)
+            .jsonObject.mapValues { it.value as JsonPrimitive }
+        assertTrue(rawTaskFields.values.sumOf { it.content.encodeToByteArray().size.toLong() } > 1_040_000L)
+        val decodedTask = FirebaseRecord(taskTombstone.id, "2026-04-01T00:00:00Z", 1L, "op-tomb-task", "2026-04-01T00:00:00Z", rawTaskFields)
+            .decode(TaskRecord.serializer())
+        assertTrue(decodedTask.isDeleted)
+        assertEquals(unicodeSubtask, decodedTask.subtasks)
+
+        val bigNoteBody = "n".repeat(1_041_000)
+        val noteTombstone = NoteRecord("note-big-tombstone", "Deleted Note", bigNoteBody, false, false, emptyList(), emptyList(), true, 100L, 200L)
+        val rawNoteFields = syncStateJson.encodeToJsonElement(NoteRecord.serializer(), noteTombstone)
+            .jsonObject.mapValues { it.value as JsonPrimitive }
+        val decodedNote = FirebaseRecord(noteTombstone.id, "2026-04-01T00:00:00Z", 1L, "op-tomb-note", "2026-04-01T00:00:00Z", rawNoteFields)
+            .decode(NoteRecord.serializer())
+        assertTrue(decodedNote.isDeleted)
+        assertEquals(bigNoteBody, decodedNote.content)
+
+        val dupSubtasks = """[{"id":"x","text":"first","text":"second","isChecked":false}]"""
+        val taskWithDup = testTask(id = "task-dup-key", title = "Dup", createdAt = 100L, updatedAt = 200L)
+            .toTaskRecord(lifecycleId = "task-dup-key")
+            .fields(TaskRecord.serializer()) + ("subtasks" to JsonPrimitive(dupSubtasks))
+        assertFailsWith<FirebaseException> {
+            FirebaseRecord("task-dup-key", "2026-04-01T00:00:00Z", 1L, "op-dup", "2026-04-01T00:00:00Z", taskWithDup)
+                .decode(TaskRecord.serializer())
+        }
+        assertTrue(dupSubtasks.decodeSubtaskItems() is SubtaskDecodeResult.Malformed)
+    }
+
+    @Test
+    fun pocketBaseSubtaskParityCoversLegacyPreservationDeletionAndUnicodeWhitespace() {
+        val duplicateIds = """[{"id":"dup","text":"First","isChecked":false},{"id":"dup","text":"Second","isChecked":true}]"""
+        val liveLegacyTask = testTask(id = "task-legacy-dup", title = "Title Edited")
+            .copy(subtasks = duplicateIds)
+            .toTaskRecord(lifecycleId = "task-legacy-dup")
+
+        assertFailsWith<FirebaseException> {
+            liveLegacyTask.writeFields(TaskRecord.serializer(), pocketBase = true, allowLegacySubtasks = false)
+        }
+        assertEquals(
+            JsonPrimitive(duplicateIds),
+            liveLegacyTask.writeFields(TaskRecord.serializer(), pocketBase = true, allowLegacySubtasks = true)["subtasks"],
+        )
+        assertEquals(
+            JsonPrimitive(duplicateIds),
+            liveLegacyTask.copy(isDeleted = true).writeFields(TaskRecord.serializer(), pocketBase = true, allowLegacySubtasks = false)["subtasks"],
+        )
+
+        assertEquals("", listOf(SubtaskItem(id = "s1", text = "\uFEFF", isChecked = false)).toSubtasksJson())
+        assertEquals("", listOf(SubtaskItem(id = "s1", text = "\u001C", isChecked = false)).toSubtasksJson())
+        for (badSubtask in listOf(
+            """[{"id":"s1","text":"\uFEFF","isChecked":false}]""",
+            """[{"id":"\uFEFF","text":"Buy","isChecked":false}]""",
+            """[{"id":"s1","text":"\u001C","isChecked":false}]""",
+            """[{"id":"\u001F","text":"Buy","isChecked":false}]""",
+        )) {
+            assertTrue(badSubtask.decodeSubtaskItems() is SubtaskDecodeResult.Malformed)
+            val badRecord = testTask(id = "task-bad-ws").copy(subtasks = badSubtask).toTaskRecord(lifecycleId = "task-bad-ws")
+            assertFailsWith<FirebaseException> { badRecord.writeFields(TaskRecord.serializer(), pocketBase = true) }
+        }
     }
 
     private fun assertComplete(encoded: String, expectedKeys: Set<String>) {

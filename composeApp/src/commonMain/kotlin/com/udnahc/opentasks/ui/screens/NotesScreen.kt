@@ -118,16 +118,10 @@ internal fun NotesContent(
             modifier = Modifier.fillMaxSize(),
         ) {
             if (notes.isEmpty() && loadState == NoteLoadState.READY) {
-                Box(
+                EmptyPlaceholder(
+                    text = stringResource(Res.string.empty_notes),
                     modifier = Modifier.fillMaxSize(),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Text(
-                        text = stringResource(Res.string.empty_notes),
-                        style = MaterialTheme.typography.bodyLarge,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                }
+                )
             } else {
                 LazyColumn(
                     modifier = Modifier.fillMaxSize(),
@@ -157,20 +151,12 @@ internal fun NotesContent(
 
 @Composable
 internal fun NoteReadStatus(state: NoteLoadState, onRetry: () -> Unit) {
-    if (state == NoteLoadState.READY) return
-    Row(
-        Modifier.fillMaxWidth().padding(horizontal = OpenTasksTheme.dimens.paddingMedium),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        Text(
-            stringResource(if (state == NoteLoadState.ERROR) Res.string.saved_items_load_failed else Res.string.loading),
-            style = MaterialTheme.typography.bodyMedium,
-            modifier = Modifier.weight(1f),
-        )
-        if (state == NoteLoadState.ERROR) {
-            TextButton(onClick = onRetry) { Text(stringResource(Res.string.retry)) }
-        }
-    }
+    InlineReadStatus(
+        isLoading = state == NoteLoadState.LOADING,
+        isError = state == NoteLoadState.ERROR,
+        onRetry = onRetry,
+        modifier = Modifier.padding(horizontal = OpenTasksTheme.dimens.paddingMedium),
+    )
 }
 
 @Composable
@@ -227,41 +213,3 @@ internal fun NoteCard(
         }
     }
 }
-
-// -- Previews ------------------------------------------------------------------
-
-internal val previewNotes = listOf(
-    NoteListItem(
-        note = Note(
-            id = "preview-note-1",
-            title = "Meeting Notes",
-            content = "Discussed roadmap priorities for Q2 and assigned owners",
-            createdAt = 1773619200000L,
-            updatedAt = 1773619200000L,
-        ),
-        previewText = "Discussed roadmap priorities for Q2 and assigned owners",
-        updatedAtText = "Mar 15 2026",
-    ),
-    NoteListItem(
-        note = Note(
-            id = "preview-note-2",
-            title = "Shopping List",
-            content = "Milk, eggs, bread, coffee beans",
-            createdAt = 1773532800000L,
-            updatedAt = 1773532800000L,
-        ),
-        previewText = "Milk, eggs, bread, coffee beans",
-        updatedAtText = "Mar 14 2026",
-    ),
-    NoteListItem(
-        note = Note(
-            id = "preview-note-3",
-            title = "",
-            content = "Quick thought: look into Kotlin Notebooks for data exploration",
-            createdAt = 1773446400000L,
-            updatedAt = 1773446400000L,
-        ),
-        previewText = "Quick thought: look into Kotlin Notebooks for data exploration",
-        updatedAtText = "Mar 13 2026",
-    ),
-)

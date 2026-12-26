@@ -21,7 +21,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import com.udnahc.opentasks.ui.theme.OpenTasksTheme
-import com.udnahc.opentasks.ui.theme.PrimaryBlue
+import com.udnahc.opentasks.ui.theme.minimumInteractiveTargetSize
 import opentasks.composeapp.generated.resources.Res
 import opentasks.composeapp.generated.resources.attendees_hint
 import opentasks.composeapp.generated.resources.event_status_hint
@@ -73,6 +73,7 @@ internal fun TaskDetailFields(
             modifier = Modifier
                 .fillMaxWidth()
                 .clickable(onClick = onToggleDetails)
+                .minimumInteractiveTargetSize()
                 .padding(vertical = dimens.paddingXLarge),
             verticalAlignment = Alignment.CenterVertically,
         ) {
@@ -124,7 +125,7 @@ internal fun TaskDetailFields(
                                 Icon(
                                     painter = painterResource(Res.drawable.ic_open_in_new),
                                     contentDescription = stringResource(Res.string.open_in_maps),
-                                    tint = PrimaryBlue,
+                                    tint = MaterialTheme.colorScheme.primary,
                                     modifier = Modifier.size(dimens.iconDefault),
                                 )
                             }

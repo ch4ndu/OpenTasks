@@ -5,9 +5,11 @@ import com.udnahc.opentasks.data.model.CalendarEventSourceKind
 import kotlinx.cinterop.ExperimentalForeignApi
 import kotlinx.cinterop.pointed
 import kotlinx.cinterop.value
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withContext
 import kotlinx.datetime.TimeZone
 import kotlinx.datetime.toLocalDateTime
 import platform.EventKit.EKEntityType
@@ -52,13 +54,13 @@ class IosCalendarProvider : CalendarProvider {
     override suspend fun fetchEvents(
         startUtcMillis: Long,
         endUtcMillis: Long,
-    ): List<CalendarEvent> {
+    ): List<CalendarEvent> = withContext(Dispatchers.Default) {
         if (checkPermission() != CalendarPermissionStatus.GRANTED) {
             throw CalendarProviderException(CalendarProviderFailure.ACCESS_DENIED)
         }
 
         val context = currentCoroutineContext()
-        return collectEventKitWindows(startUtcMillis, endUtcMillis, context) { start, endExclusive, visit ->
+        collectEventKitWindows(startUtcMillis, endUtcMillis, context) { start, endExclusive, visit ->
             val predicate = eventStore.predicateForEventsWithStartDate(
                 startDate = NSDate.dateWithTimeIntervalSince1970(start / 1000.0),
                 endDate = NSDate.dateWithTimeIntervalSince1970(endExclusive / 1000.0),

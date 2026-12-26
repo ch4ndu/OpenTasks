@@ -134,7 +134,7 @@ private fun FormattingToolbarButton(
         Icon(
             painter = painterResource(icon),
             contentDescription = contentDescription,
-            tint = if (isActive) PrimaryBlue else MaterialTheme.colorScheme.onSurfaceVariant,
+            tint = if (isActive) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
             modifier = Modifier.size(dimens.iconLarge),
         )
     }

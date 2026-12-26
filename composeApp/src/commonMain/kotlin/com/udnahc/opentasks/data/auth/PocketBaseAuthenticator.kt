@@ -1,29 +1,58 @@
 package com.udnahc.opentasks.data.auth
 
+import com.udnahc.opentasks.data.extensions.nowUtcMillis
 import com.udnahc.opentasks.data.settings.AccountStateStore
 import com.udnahc.opentasks.data.sync.FirebaseMarker
 import com.udnahc.opentasks.data.sync.pocketBaseMarker
+import kotlin.io.encoding.Base64
+import kotlin.io.encoding.ExperimentalEncodingApi
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
+import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.longOrNull
 
 // Keep the observed lower bound with this exact credential across process death and slot promotion.
 internal class PocketBaseToken(val token: String, val sequence: Long, val marker: FirebaseMarker? = null) {
+    private val expUtcMillis: Long? = parseJwtExpUtcMillis(token)
+
     init {
         if (token.isEmpty() || token.any { it.code !in 33..126 } || sequence < 0) malformed()
     }
 
+    fun fresh(nowMillis: Long = nowUtcMillis()): Boolean =
+        expUtcMillis == null || nowMillis + REFRESH_LEAD_MILLIS < expUtcMillis
+
     fun encode(binding: CacheBinding) = BackendCredential(binding.syncOwner(), "$sequence\n$token").encode()
 
     companion object {
+        private const val REFRESH_LEAD_MILLIS = 60_000L
+
         fun read(binding: CacheBinding, raw: String): PocketBaseToken {
             val stored = BackendCredential.decode(raw) ?: stalePocketBase()
             if (stored.owner != binding.syncOwner()) stalePocketBase()
             val value = stored.refreshToken
             if ('\n' !in value) stalePocketBase()
             return PocketBaseToken(value.substringAfter('\n'), decimal(value.substringBefore('\n')))
+        }
+
+        @OptIn(ExperimentalEncodingApi::class)
+        private fun parseJwtExpUtcMillis(token: String): Long? {
+            val parts = token.split('.')
+            if (parts.size != 3) return null
+            val expSeconds = try {
+                val decoded = Base64.UrlSafe.withPadding(Base64.PaddingOption.ABSENT_OPTIONAL)
+                    .decode(parts[1])
+                    .decodeToString()
+                val obj = Json.parseToJsonElement(decoded) as? JsonObject ?: return null
+                (obj["exp"] as? JsonPrimitive)?.longOrNull ?: return null
+            } catch (_: Exception) {
+                return null
+            }
+            if (expSeconds <= 0L || expSeconds > Long.MAX_VALUE / 1000L) return null
+            return expSeconds * 1000L
         }
     }
 }

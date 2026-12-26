@@ -16,9 +16,11 @@ import java.nio.file.attribute.AclEntry
 import java.nio.file.attribute.AclEntryPermission
 import java.nio.file.attribute.AclEntryType
 import java.nio.file.attribute.BasicFileAttributes
+import java.nio.file.attribute.FileTime
 import java.nio.file.attribute.PosixFileAttributeView
 import java.nio.file.attribute.PosixFilePermission
 import java.nio.file.attribute.PosixFilePermissions
+import java.nio.file.attribute.UserPrincipal
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
@@ -36,7 +38,7 @@ class JvmAuthTokenStore(
         OwnerOnlyFileAuthTokenStore(ioDispatcher)
     }
 
-    override val storageWarning: String?
+    override val storageWarning: TokenStorageWarning?
         get() = delegate.storageWarning
 
     override suspend fun readActiveToken(): String? = delegate.readActiveToken()
@@ -110,7 +112,7 @@ private class MacKeychainAuthTokenStore(
                     ?: throw SecureTokenStoreException("macOS Keychain returned an empty token")
             } catch (error: PasswordAccessException) {
                 if (error.isMissingCredential()) null
-                else throw SecureTokenStoreException("macOS Keychain read failed", error)
+                else throw SecureTokenStoreException("macOS Keychain read failed")
             }
         }
     }
@@ -119,8 +121,8 @@ private class MacKeychainAuthTokenStore(
         withKeyring { keyring ->
             try {
                 keyring.setPassword(SERVICE, account, token)
-            } catch (error: PasswordAccessException) {
-                throw SecureTokenStoreException("macOS Keychain write failed", error)
+            } catch (_: PasswordAccessException) {
+                throw SecureTokenStoreException("macOS Keychain write failed")
             }
         }
     }
@@ -131,7 +133,7 @@ private class MacKeychainAuthTokenStore(
                 keyring.deletePassword(SERVICE, account)
             } catch (error: PasswordAccessException) {
                 if (!error.isMissingCredential()) {
-                    throw SecureTokenStoreException("macOS Keychain cleanup failed", error)
+                    throw SecureTokenStoreException("macOS Keychain cleanup failed")
                 }
             }
         }
@@ -142,8 +144,8 @@ private class MacKeychainAuthTokenStore(
             return Keyring.create().use(block)
         } catch (error: SecureTokenStoreException) {
             throw error
-        } catch (error: Throwable) {
-            throw SecureTokenStoreException("macOS Keychain is unavailable", error)
+        } catch (_: Throwable) {
+            throw SecureTokenStoreException("macOS Keychain is unavailable")
         }
     }
 
@@ -158,11 +160,34 @@ private class MacKeychainAuthTokenStore(
     }
 }
 
-private class OwnerOnlyFileAuthTokenStore(
-    private val ioDispatcher: CoroutineDispatcher,
+internal interface TokenFileSecurityBackend {
+    fun fileKey(attributes: BasicFileAttributes): Any?
+    fun ownerForNullKeyFallback(path: Path): UserPrincipal?
+    fun createDirectory(path: Path)
+    fun applyOwnerOnly(path: Path, isDirectory: Boolean)
+    fun verifyOwnerOnly(path: Path, isDirectory: Boolean): Boolean
+    fun writeBytes(path: Path, bytes: ByteArray) {
+        Files.newByteChannel(
+            path,
+            setOf<OpenOption>(
+                StandardOpenOption.WRITE,
+                StandardOpenOption.TRUNCATE_EXISTING,
+                LinkOption.NOFOLLOW_LINKS,
+            ),
+        ).use { channel ->
+            Channels.newOutputStream(channel).use { output ->
+                output.write(bytes)
+            }
+        }
+    }
+}
+
+internal class OwnerOnlyFileAuthTokenStore(
+    private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
+    private val tokenDirectory: Path = resolveDefaultTokenDirectory(),
+    private val securityBackend: TokenFileSecurityBackend = NioTokenFileSecurityBackend,
 ) : AuthTokenStore {
     private val lock = Any()
-    private val tokenDirectory = resolveTokenDirectory()
     private val tokenFile = tokenDirectory.resolve(TOKEN_FILE_NAME)
     @OptIn(ExperimentalSerializationApi::class)
     private val json = Json {
@@ -171,8 +196,7 @@ private class OwnerOnlyFileAuthTokenStore(
         exceptionsWithDebugInfo = false
     }
 
-    override val storageWarning: String =
-        "Desktop sign-in uses an owner-only token file on this platform; native credential storage is unavailable."
+    override val storageWarning: TokenStorageWarning = TokenStorageWarning.OWNER_ONLY_FILE
 
     override suspend fun readActiveToken(): String? = readState().active
 
@@ -257,15 +281,16 @@ private class OwnerOnlyFileAuthTokenStore(
     private fun writeState(state: TokenFile) {
         ensureTokenDirectory(createIfMissing = true)
         var temporary: Path? = null
-        var temporaryIdentity: Any? = null
+        var temporaryIdentity: FileIdentity? = null
         var published = false
         try {
-            temporary = secureFileOperation(WRITE_FAILED) {
+            val tempPath = secureFileOperation(WRITE_FAILED) {
                 Files.createTempFile(tokenDirectory, TOKEN_FILE_NAME, ".tmp")
             }
-            val ownedIdentity = captureRegularFileIdentity(temporary, TEMPORARY_FILE_UNSAFE)
-            temporaryIdentity = ownedIdentity
-            secureNewOwnerOnlyFile(temporary, TEMPORARY_FILE_UNSAFE, ownedIdentity)
+            temporary = tempPath
+            val initialIdentity = captureRegularFileIdentity(tempPath, TEMPORARY_FILE_UNSAFE)
+            temporaryIdentity = initialIdentity
+            secureNewOwnerOnlyFile(tempPath, TEMPORARY_FILE_UNSAFE, initialIdentity)
 
             val encoded = try {
                 json.encodeToString(state)
@@ -274,28 +299,24 @@ private class OwnerOnlyFileAuthTokenStore(
             } catch (_: Exception) {
                 throw SecureTokenStoreException(WRITE_FAILED)
             }
-            validateOwnerOnlyFile(temporary, TEMPORARY_FILE_UNSAFE, ownedIdentity)
+            val encodedBytes = encoded.toByteArray(Charsets.UTF_8)
+            validateOwnerOnlyFile(tempPath, TEMPORARY_FILE_UNSAFE, initialIdentity)
             secureFileOperation(WRITE_FAILED) {
-                Files.newByteChannel(
-                    temporary,
-                    setOf<OpenOption>(
-                        StandardOpenOption.WRITE,
-                        StandardOpenOption.TRUNCATE_EXISTING,
-                        LinkOption.NOFOLLOW_LINKS,
-                    ),
-                ).use { channel ->
-                    Channels.newOutputStream(channel)
-                        .bufferedWriter(Charsets.UTF_8)
-                        .use { writer -> writer.write(encoded) }
-                }
+                securityBackend.writeBytes(tempPath, encodedBytes)
             }
-            validateOwnerOnlyFile(temporary, TEMPORARY_FILE_UNSAFE, ownedIdentity)
+            val writtenIdentity = verifyWrittenFileIdentity(
+                path = tempPath,
+                initialIdentity = initialIdentity,
+                expectedSize = encodedBytes.size.toLong(),
+            )
+            temporaryIdentity = writtenIdentity
+            validateOwnerOnlyFile(tempPath, TEMPORARY_FILE_UNSAFE, writtenIdentity)
             validateTokenFileIfPresent()
-            validateOwnerOnlyFile(temporary, TEMPORARY_FILE_UNSAFE, ownedIdentity)
-            moveIntoPlace(temporary)
+            validateOwnerOnlyFile(tempPath, TEMPORARY_FILE_UNSAFE, writtenIdentity)
+            moveIntoPlace(tempPath)
             published = true
             temporary = null
-            validateOwnerOnlyFile(tokenFile, TOKEN_FILE_UNSAFE, ownedIdentity)
+            validateOwnerOnlyFile(tokenFile, TOKEN_FILE_UNSAFE, writtenIdentity)
         } catch (error: CancellationException) {
             cleanupFailedWrite(temporary, temporaryIdentity, published, preserveCancellation = true)
             throw error
@@ -325,7 +346,7 @@ private class OwnerOnlyFileAuthTokenStore(
 
     private fun cleanupFailedWrite(
         temporary: Path?,
-        temporaryIdentity: Any?,
+        temporaryIdentity: FileIdentity?,
         published: Boolean,
         preserveCancellation: Boolean,
     ) {
@@ -333,12 +354,22 @@ private class OwnerOnlyFileAuthTokenStore(
             if (published) {
                 val expectedIdentity = temporaryIdentity
                     ?: throw SecureTokenStoreException(CLEANUP_FAILED)
-                deleteOwnedPathIfPresent(tokenFile, expectedIdentity)
+                deleteOwnedPathIfPresent(
+                    path = tokenFile,
+                    expectedIdentity = expectedIdentity,
+                    allowMutatedContent = false,
+                    reestablishOwnerOnly = true,
+                )
             }
             if (temporary != null) {
                 val expectedIdentity = temporaryIdentity
                     ?: throw SecureTokenStoreException(CLEANUP_FAILED)
-                deleteOwnedPathIfPresent(temporary, expectedIdentity)
+                deleteOwnedPathIfPresent(
+                    path = temporary,
+                    expectedIdentity = expectedIdentity,
+                    allowMutatedContent = true,
+                    reestablishOwnerOnly = true,
+                )
             }
         } catch (error: CancellationException) {
             throw error
@@ -353,20 +384,51 @@ private class OwnerOnlyFileAuthTokenStore(
         deleteOwnedPathIfPresent(tokenFile, identity)
     }
 
-    private fun deleteOwnedPathIfPresent(path: Path, expectedIdentity: Any) {
+    private fun deleteOwnedPathIfPresent(
+        path: Path,
+        expectedIdentity: FileIdentity,
+        allowMutatedContent: Boolean = false,
+        reestablishOwnerOnly: Boolean = false,
+    ) {
         ensureTokenDirectory(createIfMissing = false)
         val attributes = readAttributesOrNull(path, CLEANUP_FAILED) ?: return
         if (!attributes.isRegularFile || attributes.isSymbolicLink) {
             throw SecureTokenStoreException(CLEANUP_UNSAFE)
         }
-        validateOwnerOnlyFile(path, CLEANUP_UNSAFE, expectedIdentity)
+        val actualIdentity = captureRegularFileIdentity(path, CLEANUP_UNSAFE)
+        if (!expectedIdentity.matchesForCleanup(actualIdentity, allowMutatedContent)) {
+            throw SecureTokenStoreException(CLEANUP_UNSAFE)
+        }
+        val verifiedOwnerOnly = try {
+            securityBackend.verifyOwnerOnly(path, isDirectory = false)
+        } catch (error: CancellationException) {
+            throw error
+        } catch (_: Exception) {
+            false
+        }
+        if (!verifiedOwnerOnly) {
+            if (!reestablishOwnerOnly) {
+                throw SecureTokenStoreException(CLEANUP_UNSAFE)
+            }
+            try {
+                securityBackend.applyOwnerOnly(path, isDirectory = false)
+            } catch (error: CancellationException) {
+                throw error
+            } catch (_: Exception) {
+                // Keep validating stable identity before deleting our own credential file.
+            }
+        }
+        val recheckedIdentity = captureRegularFileIdentity(path, CLEANUP_UNSAFE)
+        if (!expectedIdentity.matchesForCleanup(recheckedIdentity, allowMutatedContent)) {
+            throw SecureTokenStoreException(CLEANUP_UNSAFE)
+        }
         secureFileOperation(CLEANUP_FAILED) { Files.delete(path) }
         if (readAttributesOrNull(path, CLEANUP_FAILED) != null) {
             throw SecureTokenStoreException(CLEANUP_FAILED)
         }
     }
 
-    private fun validateTokenFileIfPresent(): Any? {
+    private fun validateTokenFileIfPresent(): FileIdentity? {
         val attributes = readAttributesOrNull(tokenFile, READ_FAILED) ?: return null
         if (!attributes.isRegularFile || attributes.isSymbolicLink) {
             throw SecureTokenStoreException(TOKEN_FILE_UNSAFE)
@@ -379,21 +441,10 @@ private class OwnerOnlyFileAuthTokenStore(
         if (attributes == null) {
             if (!createIfMissing) return false
             secureFileOperation(DIRECTORY_FAILED) {
-                val parent = tokenDirectory.parent
-                    ?: throw SecureTokenStoreException(DIRECTORY_FAILED)
-                val posixView = Files.getFileAttributeView(
-                    parent,
-                    PosixFileAttributeView::class.java,
-                    LinkOption.NOFOLLOW_LINKS,
-                )
-                if (posixView != null) {
-                    Files.createDirectory(
-                        tokenDirectory,
-                        PosixFilePermissions.asFileAttribute(DIRECTORY_PERMISSIONS),
-                    )
-                } else {
-                    Files.createDirectory(tokenDirectory)
+                if (tokenDirectory.parent == null) {
+                    throw SecureTokenStoreException(DIRECTORY_FAILED)
                 }
+                securityBackend.createDirectory(tokenDirectory)
             }
             attributes = readAttributesOrNull(tokenDirectory, DIRECTORY_FAILED)
                 ?: throw SecureTokenStoreException(DIRECTORY_FAILED)
@@ -408,7 +459,7 @@ private class OwnerOnlyFileAuthTokenStore(
     private fun secureNewOwnerOnlyFile(
         path: Path,
         failureMessage: String,
-        expectedIdentity: Any,
+        expectedIdentity: FileIdentity,
     ) {
         if (captureRegularFileIdentity(path, failureMessage) != expectedIdentity) {
             throw SecureTokenStoreException(failureMessage)
@@ -420,33 +471,80 @@ private class OwnerOnlyFileAuthTokenStore(
     private fun validateOwnerOnlyFile(
         path: Path,
         failureMessage: String,
-        expectedIdentity: Any? = null,
-    ): Any {
+        expectedIdentity: FileIdentity? = null,
+    ): FileIdentity {
         val identity = captureRegularFileIdentity(path, failureMessage)
         if (expectedIdentity != null && identity != expectedIdentity) {
             throw SecureTokenStoreException(failureMessage)
         }
         verifyOwnerOnly(path, isDirectory = false, failureMessage)
-        val verifiedAttributes = readAttributesOrNull(path, failureMessage)
-            ?: throw SecureTokenStoreException(failureMessage)
-        if (
-            !verifiedAttributes.isRegularFile ||
-            verifiedAttributes.isSymbolicLink ||
-            verifiedAttributes.fileKey() != identity
-        ) {
+        val verifiedIdentity = captureRegularFileIdentity(path, failureMessage)
+        if (verifiedIdentity != identity) {
             throw SecureTokenStoreException(failureMessage)
         }
         return identity
     }
 
-    private fun captureRegularFileIdentity(path: Path, failureMessage: String): Any {
+    private fun captureRegularFileIdentity(path: Path, failureMessage: String): FileIdentity {
         val attributes = readAttributesOrNull(path, failureMessage)
             ?: throw SecureTokenStoreException(failureMessage)
         if (!attributes.isRegularFile || attributes.isSymbolicLink) {
             throw SecureTokenStoreException(failureMessage)
         }
-        return attributes.fileKey()
-            ?: throw SecureTokenStoreException(failureMessage)
+        val fileKey = securityBackend.fileKey(attributes)
+        if (fileKey != null) return FileIdentity.Key(fileKey)
+        // Windows NTFS can return null from BasicFileAttributes.fileKey(). Require ACL-backed
+        // non-POSIX storage and track rename-invariant metadata (owner, creation time, mtime, size).
+        val owner = secureFileOperation(failureMessage) {
+            securityBackend.ownerForNullKeyFallback(path)
+        } ?: throw SecureTokenStoreException(failureMessage)
+        return FileIdentity.Metadata(
+            owner = owner,
+            creationTime = attributes.creationTime(),
+            lastModifiedTime = attributes.lastModifiedTime(),
+            size = attributes.size(),
+        )
+    }
+
+    private fun verifyWrittenFileIdentity(
+        path: Path,
+        initialIdentity: FileIdentity,
+        expectedSize: Long,
+    ): FileIdentity {
+        val written = captureRegularFileIdentity(path, TEMPORARY_FILE_UNSAFE)
+        val sameUnderlyingFile = when (initialIdentity) {
+            is FileIdentity.Key -> written == initialIdentity
+            is FileIdentity.Metadata -> written is FileIdentity.Metadata &&
+                written.owner == initialIdentity.owner &&
+                written.creationTime == initialIdentity.creationTime &&
+                written.size == expectedSize
+        }
+        if (!sameUnderlyingFile) {
+            throw SecureTokenStoreException(TEMPORARY_FILE_UNSAFE)
+        }
+        return written
+    }
+
+    private sealed interface FileIdentity {
+        fun matchesForCleanup(actual: FileIdentity, allowMutatedContent: Boolean): Boolean
+
+        data class Key(val key: Any) : FileIdentity {
+            override fun matchesForCleanup(actual: FileIdentity, allowMutatedContent: Boolean): Boolean =
+                actual == this
+        }
+
+        data class Metadata(
+            val owner: UserPrincipal,
+            val creationTime: FileTime,
+            val lastModifiedTime: FileTime,
+            val size: Long,
+        ) : FileIdentity {
+            override fun matchesForCleanup(actual: FileIdentity, allowMutatedContent: Boolean): Boolean {
+                if (actual !is Metadata) return false
+                if (!allowMutatedContent) return actual == this
+                return actual.owner == owner && actual.creationTime == creationTime
+            }
+        }
     }
 
     private fun applyAndVerifyOwnerOnly(
@@ -455,27 +553,7 @@ private class OwnerOnlyFileAuthTokenStore(
         failureMessage: String,
     ) {
         secureFileOperation(failureMessage) {
-            val posixView = Files.getFileAttributeView(
-                path,
-                PosixFileAttributeView::class.java,
-                LinkOption.NOFOLLOW_LINKS,
-            )
-            if (posixView != null) {
-                posixView.setPermissions(if (isDirectory) DIRECTORY_PERMISSIONS else FILE_PERMISSIONS)
-            } else {
-                val aclView = Files.getFileAttributeView(
-                    path,
-                    AclFileAttributeView::class.java,
-                    LinkOption.NOFOLLOW_LINKS,
-                ) ?: throw SecureTokenStoreException(failureMessage)
-                val owner = aclView.owner
-                val entry = AclEntry.newBuilder()
-                    .setType(AclEntryType.ALLOW)
-                    .setPrincipal(owner)
-                    .setPermissions(if (isDirectory) DIRECTORY_ACL_PERMISSIONS else FILE_ACL_PERMISSIONS)
-                    .build()
-                aclView.setAcl(listOf(entry))
-            }
+            securityBackend.applyOwnerOnly(path, isDirectory)
             verifyOwnerOnly(path, isDirectory, failureMessage)
         }
     }
@@ -486,35 +564,7 @@ private class OwnerOnlyFileAuthTokenStore(
         failureMessage: String,
     ) {
         secureFileOperation(failureMessage) {
-            val posixView = Files.getFileAttributeView(
-                path,
-                PosixFileAttributeView::class.java,
-                LinkOption.NOFOLLOW_LINKS,
-            )
-            if (posixView != null) {
-                val expected = if (isDirectory) DIRECTORY_PERMISSIONS else FILE_PERMISSIONS
-                if (posixView.readAttributes().permissions() != expected) {
-                    throw SecureTokenStoreException(failureMessage)
-                }
-                return@secureFileOperation
-            }
-
-            val aclView = Files.getFileAttributeView(
-                path,
-                AclFileAttributeView::class.java,
-                LinkOption.NOFOLLOW_LINKS,
-            ) ?: throw SecureTokenStoreException(failureMessage)
-            val expectedPermissions = if (isDirectory) DIRECTORY_ACL_PERMISSIONS else FILE_ACL_PERMISSIONS
-            val owner = aclView.owner
-            val entries = aclView.acl
-            val entry = entries.singleOrNull()
-            if (
-                entry == null ||
-                entry.type() != AclEntryType.ALLOW ||
-                entry.principal() != owner ||
-                entry.flags().isNotEmpty() ||
-                entry.permissions() != expectedPermissions
-            ) {
+            if (!securityBackend.verifyOwnerOnly(path, isDirectory)) {
                 throw SecureTokenStoreException(failureMessage)
             }
         }
@@ -529,21 +579,6 @@ private class OwnerOnlyFileAuthTokenStore(
             throw error
         } catch (_: Exception) {
             throw SecureTokenStoreException(failureMessage)
-        }
-    }
-
-    private fun resolveTokenDirectory(): Path {
-        return try {
-            val userHome = System.getProperty("user.home")
-                ?.takeIf { it.isNotBlank() }
-                ?: throw SecureTokenStoreException(DIRECTORY_FAILED)
-            Path.of(userHome, DIRECTORY_NAME)
-        } catch (error: CancellationException) {
-            throw error
-        } catch (error: SecureTokenStoreException) {
-            throw error
-        } catch (_: Exception) {
-            throw SecureTokenStoreException(DIRECTORY_FAILED)
         }
     }
 
@@ -606,5 +641,104 @@ private class OwnerOnlyFileAuthTokenStore(
             AclEntryPermission.EXECUTE,
             AclEntryPermission.DELETE_CHILD,
         )
+
+        private object NioTokenFileSecurityBackend : TokenFileSecurityBackend {
+            override fun fileKey(attributes: BasicFileAttributes): Any? = attributes.fileKey()
+
+            override fun ownerForNullKeyFallback(path: Path): UserPrincipal? {
+                val posixView = Files.getFileAttributeView(
+                    path,
+                    PosixFileAttributeView::class.java,
+                    LinkOption.NOFOLLOW_LINKS,
+                )
+                val aclView = Files.getFileAttributeView(
+                    path,
+                    AclFileAttributeView::class.java,
+                    LinkOption.NOFOLLOW_LINKS,
+                )
+                if (posixView != null || aclView == null) return null
+                return aclView.owner
+            }
+
+            override fun createDirectory(path: Path) {
+                val parent = path.parent ?: error("Missing parent directory")
+                val posixView = Files.getFileAttributeView(
+                    parent,
+                    PosixFileAttributeView::class.java,
+                    LinkOption.NOFOLLOW_LINKS,
+                )
+                if (posixView != null) {
+                    Files.createDirectory(
+                        path,
+                        PosixFilePermissions.asFileAttribute(DIRECTORY_PERMISSIONS),
+                    )
+                } else {
+                    Files.createDirectory(path)
+                }
+            }
+
+            override fun applyOwnerOnly(path: Path, isDirectory: Boolean) {
+                val posixView = Files.getFileAttributeView(
+                    path,
+                    PosixFileAttributeView::class.java,
+                    LinkOption.NOFOLLOW_LINKS,
+                )
+                if (posixView != null) {
+                    posixView.setPermissions(if (isDirectory) DIRECTORY_PERMISSIONS else FILE_PERMISSIONS)
+                    return
+                }
+                val aclView = Files.getFileAttributeView(
+                    path,
+                    AclFileAttributeView::class.java,
+                    LinkOption.NOFOLLOW_LINKS,
+                ) ?: throw SecureTokenStoreException(DIRECTORY_SECURITY_FAILED)
+                val owner = aclView.owner
+                val entry = AclEntry.newBuilder()
+                    .setType(AclEntryType.ALLOW)
+                    .setPrincipal(owner)
+                    .setPermissions(if (isDirectory) DIRECTORY_ACL_PERMISSIONS else FILE_ACL_PERMISSIONS)
+                    .build()
+                aclView.setAcl(listOf(entry))
+            }
+
+            override fun verifyOwnerOnly(path: Path, isDirectory: Boolean): Boolean {
+                val posixView = Files.getFileAttributeView(
+                    path,
+                    PosixFileAttributeView::class.java,
+                    LinkOption.NOFOLLOW_LINKS,
+                )
+                if (posixView != null) {
+                    val expected = if (isDirectory) DIRECTORY_PERMISSIONS else FILE_PERMISSIONS
+                    return posixView.readAttributes().permissions() == expected
+                }
+                val aclView = Files.getFileAttributeView(
+                    path,
+                    AclFileAttributeView::class.java,
+                    LinkOption.NOFOLLOW_LINKS,
+                ) ?: return false
+                val expectedPermissions = if (isDirectory) DIRECTORY_ACL_PERMISSIONS else FILE_ACL_PERMISSIONS
+                val owner = aclView.owner
+                val entry = aclView.acl.singleOrNull() ?: return false
+                return entry.type() == AclEntryType.ALLOW &&
+                    entry.principal() == owner &&
+                    entry.flags().isEmpty() &&
+                    entry.permissions() == expectedPermissions
+            }
+        }
+
+        private fun resolveDefaultTokenDirectory(): Path {
+            return try {
+                val userHome = System.getProperty("user.home")
+                    ?.takeIf { it.isNotBlank() }
+                    ?: throw SecureTokenStoreException(DIRECTORY_FAILED)
+                Path.of(userHome, DIRECTORY_NAME)
+            } catch (error: CancellationException) {
+                throw error
+            } catch (error: SecureTokenStoreException) {
+                throw error
+            } catch (_: Exception) {
+                throw SecureTokenStoreException(DIRECTORY_FAILED)
+            }
+        }
     }
 }

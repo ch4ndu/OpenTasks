@@ -188,11 +188,18 @@ fun CalendarScreen(
     val state by viewModel.state.collectAsState()
     val reimagined = isReimagined
     val categories = if (state.loadState == CalendarLoadState.READY &&
-        calendarUsesCategoryNames(state.render.viewPreference, reimagined)
+        calendarUsesCategoryNames(
+            state.render.viewPreference,
+            reimagined,
+            state.render.listDisplayModePreference,
+        )
     ) viewModel.categories.collectAsState().value else null
     val loadState = calendarLoadStateForView(
-        state.loadState, categories?.loadState ?: CalendarLoadState.READY,
-        state.render.viewPreference, reimagined,
+        state.loadState,
+        categories?.loadState ?: CalendarLoadState.READY,
+        state.render.viewPreference,
+        reimagined,
+        state.render.listDisplayModePreference,
     )
     val taskPendingSeriesChoice by viewModel.taskPendingSeriesChoice.collectAsState()
     var isContentModalBusy by remember { mutableStateOf(false) }
@@ -624,7 +631,13 @@ private fun CalendarContent(
         }
     }
 
-    androidx.compose.runtime.CompositionLocalProvider(LocalCalendarModalBusy provides { owner, busy -> if (busy) contentModalOwners[owner] = true else contentModalOwners.remove(owner); Unit }, LocalCalendarCategoryNames provides categoryNames) {
+    val reportCalendarModalBusy = remember(contentModalOwners) {
+        { owner: Any, busy: Boolean ->
+            if (busy) contentModalOwners[owner] = true else contentModalOwners.remove(owner)
+            Unit
+        }
+    }
+    androidx.compose.runtime.CompositionLocalProvider(LocalCalendarModalBusy provides reportCalendarModalBusy, LocalCalendarCategoryNames provides categoryNames) {
     val body: @Composable () -> Unit = {
     Box(modifier = Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background)) {
         // ── Body ─────────────────────────────────────────────────────

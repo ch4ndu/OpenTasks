@@ -12,6 +12,7 @@ import com.udnahc.opentasks.testutil.testTask
 import kotlin.time.Instant
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertNotNull
 import kotlin.test.assertTrue
 
 class ImportExportParsersTest {
@@ -187,5 +188,24 @@ class ImportExportParsersTest {
         assertTrue("UID:skip" !in ics)
         assertTrue("SUMMARY:Title\\, with comma" in ics)
         assertTrue("DESCRIPTION:Line\\nTwo" in ics)
+    }
+
+    @Test
+    fun icsParserPreservesLegacyHistoricalIdentityForEscapedBackslashNewline() {
+        val ics = """
+            BEGIN:VCALENDAR
+            VERSION:2.0
+            BEGIN:VEVENT
+            DTSTART:20260401T100000Z
+            DTEND:20260401T110000Z
+            SUMMARY:Path\\new
+            END:VEVENT
+            END:VCALENDAR
+        """.trimIndent()
+
+        val event = IcsParser.parse(ics).single()
+        assertEquals("Path\\new", event.title)
+        val historical = assertNotNull(event.icsIdentity?.historicalEvent)
+        assertEquals("Path\\\new", historical.title)
     }
 }

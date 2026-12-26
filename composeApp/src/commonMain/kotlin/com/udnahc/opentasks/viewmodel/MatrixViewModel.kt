@@ -163,15 +163,50 @@ class MatrixViewModel(
         }
     }
 
+    private var activeSurface: MatrixSurface? = null
+
+    private fun isSurfaceReadReady(surface: MatrixSurface?, priority: TaskPriority?, taskId: String): Boolean {
+        // Inactive projections retain their last ready value during the subscription timeout.
+        if (surface != activeSurface) return false
+        return when (surface) {
+            MatrixSurface.CLASSIC_OVERVIEW, MatrixSurface.REIMAGINED_OVERVIEW -> {
+                val state = if (surface == MatrixSurface.CLASSIC_OVERVIEW) classicState.value else reimaginedState.value
+                state.loadState == MatrixLoadState.READY &&
+                    state.projections.values.any { group -> group.visibleTasks.any { it.id == taskId } }
+            }
+            MatrixSurface.CLASSIC_DETAIL, MatrixSurface.REIMAGINED_DETAIL -> {
+                val classic = surface == MatrixSurface.CLASSIC_DETAIL
+                val state = if (classic) classicDetailState.value else reimaginedDetailState.value
+                state.loadState == MatrixLoadState.READY && priority == selectedPriority.value &&
+                    state.priority == priority && (!classic || state.viewMode == viewMode.value) &&
+                    state.tasks.any { it.id == taskId }
+            }
+            null -> false
+        }
+    }
+
     fun onIntent(intent: MatrixIntent): Boolean {
         when (intent) {
+            is MatrixIntent.SetActiveSurface -> activeSurface = intent.surface
             MatrixIntent.Retry -> readGeneration.update { it + 1 }
             is MatrixIntent.SelectPriority -> selectedPriority.value = intent.priority
             is MatrixIntent.SetViewMode -> viewMode.value = intent.mode
-            is MatrixIntent.ToggleComplete -> toggleComplete(intent.task)
-            is MatrixIntent.ToggleStar -> toggleStar(intent.task)
-            is MatrixIntent.MoveToStatus -> moveTaskToStatus(intent.task, intent.status)
-            is MatrixIntent.ResolveSeries -> completionHandler.resolve(intent.response)
+            is MatrixIntent.ToggleComplete -> {
+                if (isSurfaceReadReady(intent.surface, intent.priority, intent.task.id)) toggleComplete(intent.task)
+            }
+            is MatrixIntent.ToggleStar -> {
+                if (isSurfaceReadReady(intent.surface, intent.priority, intent.task.id)) toggleStar(intent.task)
+            }
+            is MatrixIntent.MoveToStatus -> {
+                if (isSurfaceReadReady(intent.surface, intent.priority, intent.task.id)) moveTaskToStatus(intent.task, intent.status)
+            }
+            is MatrixIntent.ResolveSeries -> {
+                if (intent.response.decision == TaskSeriesResponse.Decision.DISMISS ||
+                    isSurfaceReadReady(intent.surface, intent.priority, intent.response.choice.taskId)
+                ) {
+                    completionHandler.resolve(intent.response)
+                }
+            }
             is MatrixIntent.ConsumeFailure -> return taskMutationFailureEvents.consume(intent.event)
         }
         return true

@@ -65,9 +65,9 @@ import com.udnahc.opentasks.ui.screens.OpenTasksCloseButton
 import com.udnahc.opentasks.ui.screens.OpenTasksTopBar
 import com.udnahc.opentasks.ui.screens.OpenTasksTopBarContainerStyle
 import com.udnahc.opentasks.ui.screens.SelectedOptionRow
+import com.udnahc.opentasks.ui.screens.SingleChoicePickerDialog
 import com.udnahc.opentasks.ui.screens.monthNameShort
 import com.udnahc.opentasks.ui.theme.OpenTasksTheme
-import com.udnahc.opentasks.ui.theme.PrimaryBlue
 import opentasks.composeapp.generated.resources.Res
 import opentasks.composeapp.generated.resources.countdown_name_required
 import opentasks.composeapp.generated.resources.countdown_new
@@ -296,7 +296,7 @@ internal fun CreateCountdownContent(
 ) {
     val dimens = OpenTasksTheme.dimens
     val reimagined = isReimagined
-    val accent = if (reimagined) MaterialTheme.colorScheme.primary else PrimaryBlue
+    val accent = MaterialTheme.colorScheme.primary
     val stateKey = editCountdown?.id ?: ""
     var draft by rememberSaveable(stateKey, stateSaver = countdownDraftSaver) {
         mutableStateOf(
@@ -328,7 +328,7 @@ internal fun CreateCountdownContent(
         if (!draft.nameError) onSave(draft.toCountdown(editCountdown))
     }
 
-    Column(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background).then(if (reimagined) Modifier.navigationBarsPadding().imePadding() else Modifier)) {
+    Column(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background).navigationBarsPadding().imePadding()) {
         if (reimagined) ReimaginedScreenHeader(stringResource(if (editCountdown != null) Res.string.edit else Res.string.countdown_new), { if (!isSaving) onBack() }) {
             TextButton(onClick = ::saveCountdown, enabled = saveEnabled) { Text(stringResource(Res.string.save)) }
         }
@@ -344,7 +344,7 @@ internal fun CreateCountdownContent(
         ) {
             // Top bar
             if (!reimagined) OpenTasksTopBar(
-                title = stringResource(if (editCountdown != null) Res.string.edit else if (reimagined) Res.string.countdown_new else Res.string.add),
+                title = stringResource(if (editCountdown != null) Res.string.edit else Res.string.add),
                 containerStyle = OpenTasksTopBarContainerStyle.Transparent,
                 navigationIcon = {
                     OpenTasksCloseButton(onClick = { if (!isSaving) onBack() })
@@ -372,7 +372,7 @@ internal fun CreateCountdownContent(
             ) {
                 Box(
                     modifier = Modifier
-                        .size(dimens.calendarEmptyPadding)
+                        .size(dimens.touchTargetLarge * 2)
                         .clip(CircleShape)
                         .background(typeColor.copy(alpha = 0.2f)),
                     contentAlignment = Alignment.Center,
@@ -575,27 +575,16 @@ private fun CountdownRepeatPickerDialog(
     onSelected: (RecurrenceType) -> Unit,
     onDismiss: () -> Unit,
 ) {
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        title = { Text(stringResource(Res.string.repeat), fontWeight = FontWeight.Bold) },
-        text = {
-            Column {
-                RecurrenceType.entries.forEach { option ->
-                    SelectedOptionRow(
-                        label = stringResource(recurrenceLabelRes(option)),
-                        isSelected = option == selected,
-                        onClick = {
-                            onSelected(option)
-                            onDismiss()
-                        }
-                    )
-                }
-            }
+    SingleChoicePickerDialog(
+        title = stringResource(Res.string.repeat),
+        options = RecurrenceType.entries,
+        selected = selected,
+        label = { stringResource(recurrenceLabelRes(it)) },
+        onSelect = {
+            onSelected(it)
+            onDismiss()
         },
-        dismissButton = {
-            DialogCancelTextButton(onClick = onDismiss)
-        },
-        confirmButton = {},
+        onDismiss = onDismiss,
     )
 }
 
@@ -608,43 +597,32 @@ private fun CountdownTypePickerDialog(
     onDismiss: () -> Unit,
 ) {
     val dimens = OpenTasksTheme.dimens
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        title = { Text(stringResource(Res.string.countdown_type), fontWeight = FontWeight.Bold) },
-        text = {
-            Column {
-                CountdownType.entries.forEach { option ->
-                    SelectedOptionRow(
-                        label = stringResource(countdownTypeLabelRes(option)),
-                        isSelected = option == selected,
-                        onClick = {
-                            onSelected(option)
-                            onDismiss()
-                        },
-                        leadingContent = {
-                            Box(
-                                modifier = Modifier
-                                    .size(dimens.touchTargetSmall)
-                                    .clip(CircleShape)
-                                    .background(countdownTypeColor(option).copy(alpha = 0.2f)),
-                                contentAlignment = Alignment.Center,
-                            ) {
-                                Text(
-                                    text = countdownTypeInitial(option),
-                                    style = MaterialTheme.typography.labelSmall,
-                                    fontWeight = FontWeight.Bold,
-                                    color = countdownTypeColor(option),
-                                )
-                            }
-                        }
-                    )
-                }
+    SingleChoicePickerDialog(
+        title = stringResource(Res.string.countdown_type),
+        options = CountdownType.entries,
+        selected = selected,
+        label = { stringResource(countdownTypeLabelRes(it)) },
+        onSelect = {
+            onSelected(it)
+            onDismiss()
+        },
+        onDismiss = onDismiss,
+        leadingContent = { option ->
+            Box(
+                modifier = Modifier
+                    .size(dimens.touchTargetSmall)
+                    .clip(CircleShape)
+                    .background(countdownTypeColor(option).copy(alpha = 0.2f)),
+                contentAlignment = Alignment.Center,
+            ) {
+                Text(
+                    text = countdownTypeInitial(option),
+                    style = MaterialTheme.typography.labelSmall,
+                    fontWeight = FontWeight.Bold,
+                    color = countdownTypeColor(option),
+                )
             }
         },
-        dismissButton = {
-            DialogCancelTextButton(onClick = onDismiss)
-        },
-        confirmButton = {},
     )
 }
 
@@ -656,32 +634,16 @@ private fun CountingModePickerDialog(
     onSelected: (CountingMode) -> Unit,
     onDismiss: () -> Unit,
 ) {
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        title = {
-            Text(
-                stringResource(Res.string.countdown_counting_mode),
-                fontWeight = FontWeight.Bold
-            )
+    SingleChoicePickerDialog(
+        title = stringResource(Res.string.countdown_counting_mode),
+        options = CountingMode.entries,
+        selected = selected,
+        label = { stringResource(countingModeLabelRes(it)) },
+        onSelect = {
+            onSelected(it)
+            onDismiss()
         },
-        text = {
-            Column {
-                CountingMode.entries.forEach { option ->
-                    SelectedOptionRow(
-                        label = stringResource(countingModeLabelRes(option)),
-                        isSelected = option == selected,
-                        onClick = {
-                            onSelected(option)
-                            onDismiss()
-                        }
-                    )
-                }
-            }
-        },
-        dismissButton = {
-            DialogCancelTextButton(onClick = onDismiss)
-        },
-        confirmButton = {},
+        onDismiss = onDismiss,
     )
 }
 
@@ -693,31 +655,15 @@ private fun SmartListPickerDialog(
     onSelected: (SmartListVisibility) -> Unit,
     onDismiss: () -> Unit,
 ) {
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        title = {
-            Text(
-                stringResource(Res.string.countdown_smart_list),
-                fontWeight = FontWeight.Bold
-            )
+    SingleChoicePickerDialog(
+        title = stringResource(Res.string.countdown_smart_list),
+        options = SmartListVisibility.entries,
+        selected = selected,
+        label = { stringResource(smartListLabelRes(it)) },
+        onSelect = {
+            onSelected(it)
+            onDismiss()
         },
-        text = {
-            Column {
-                SmartListVisibility.entries.forEach { option ->
-                    SelectedOptionRow(
-                        label = stringResource(smartListLabelRes(option)),
-                        isSelected = option == selected,
-                        onClick = {
-                            onSelected(option)
-                            onDismiss()
-                        }
-                    )
-                }
-            }
-        },
-        dismissButton = {
-            DialogCancelTextButton(onClick = onDismiss)
-        },
-        confirmButton = {},
+        onDismiss = onDismiss,
     )
 }

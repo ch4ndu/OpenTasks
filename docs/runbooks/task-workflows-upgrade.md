@@ -1,5 +1,7 @@
 # Task workflows upgrade
 
+> **Historical only · Legacy PocketBase migration 014.** The replacement and completion rules below belong to the old server. Do not run this procedure on a current installation. Keep the original clients, server and backups intact. See [current provider operations](../engineering/operations.md) and [task history today](../features/tasks.md#completion-logbook).
+
 This change adds Room schema 16, `tasks.sourceNoteId`, and the independent owner-scoped `task_completions` PocketBase collection. It does not deploy the server migration automatically.
 
 ## Rollout

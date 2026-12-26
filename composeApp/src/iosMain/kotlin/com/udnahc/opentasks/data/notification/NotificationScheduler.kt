@@ -8,6 +8,7 @@ import com.udnahc.opentasks.NOTIFICATION_DEEP_LINK_ACCOUNT_ID_KEY
 import com.udnahc.opentasks.NOTIFICATION_DEEP_LINK_BOUNDARY_EPOCH_KEY
 import com.udnahc.opentasks.data.auth.AccountBoundary
 import com.udnahc.opentasks.data.auth.AccountBoundaryGuard
+import com.udnahc.opentasks.data.auth.AccountMutationGate
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.currentCoroutineContext
@@ -46,6 +47,7 @@ private data class RemovedRequestState(
 
 actual class NotificationScheduler(
     private val boundaryGuard: AccountBoundaryGuard,
+    private val mutationGate: AccountMutationGate,
 ) : ReminderScheduler {
 
     private val center = UNUserNotificationCenter.currentNotificationCenter()
@@ -55,10 +57,13 @@ actual class NotificationScheduler(
     private val desiredRequests = mutableMapOf<String, DesiredRequestState>()
     private var generationCounter = 0L
 
-    actual override suspend fun schedule(request: ReminderRequest) = withMutationLock {
-        val boundary = boundaryGuard.activeBoundary()
-            ?: throw IllegalStateException("Cannot schedule a reminder without an active account boundary")
-        scheduleLocked(request, boundary)
+    actual override suspend fun schedule(request: ReminderRequest) = withHeldReminderBoundary(
+        mutationGate = mutationGate,
+        activeBoundary = boundaryGuard::activeBoundary,
+    ) { boundary ->
+        withMutationLock {
+            scheduleLocked(request, boundary)
+        }
     }
 
     actual override suspend fun cancel(semanticKey: String) = withMutationLock {
@@ -107,10 +112,13 @@ actual class NotificationScheduler(
         )
     }
 
-    actual override suspend fun replacePendingReminders(requests: List<ReminderRequest>) = withMutationLock {
-        val boundary = boundaryGuard.activeBoundary()
-            ?: throw IllegalStateException("Cannot schedule reminders without an active account boundary")
-        replacePendingRemindersLocked(requests, boundary)
+    actual override suspend fun replacePendingReminders(requests: List<ReminderRequest>) = withHeldReminderBoundary(
+        mutationGate = mutationGate,
+        activeBoundary = boundaryGuard::activeBoundary,
+    ) { boundary ->
+        withMutationLock {
+            replacePendingRemindersLocked(requests, boundary)
+        }
     }
 
     private suspend fun scheduleLocked(
@@ -144,6 +152,7 @@ actual class NotificationScheduler(
             restoreAfterFailure(
                 previousOwned = previousOwned.filterKeys { it == identifier },
                 affectedIds = affectedIds,
+                failure = error,
             )
             throw error
         }
@@ -228,7 +237,7 @@ actual class NotificationScheduler(
         } catch (error: CancellationException) {
             restoreAfterCancellation(previousOwned, affectedIds, error)
         } catch (error: Exception) {
-            restoreAfterFailure(previousOwned, affectedIds)
+            restoreAfterFailure(previousOwned, affectedIds, error)
             throw error
         }
     }
@@ -244,8 +253,12 @@ actual class NotificationScheduler(
         desired.values
             .filter { it.identifier in previousOwned }
             .forEach { request ->
-                addRequestLocked(request, generationFor(request.identifier, generations))
-        }
+                addFreshRequestLocked(
+                    identifier = request.identifier,
+                    request = request,
+                    retireIfElapsed = true,
+                )
+            }
 
         val newRequests = desired.values.filter { it.identifier !in previousOwned }
         val availableSlots = minOf(
@@ -254,7 +267,11 @@ actual class NotificationScheduler(
         )
         val requestsWithoutEviction = newRequests.take(availableSlots)
         requestsWithoutEviction.forEach { request ->
-            addRequestLocked(request, generationFor(request.identifier, generations))
+            addFreshRequestLocked(
+                identifier = request.identifier,
+                request = request,
+                retireIfElapsed = false,
+            )
         }
 
         val requestsNeedingEviction = newRequests.drop(requestsWithoutEviction.size)
@@ -268,7 +285,11 @@ actual class NotificationScheduler(
             generations = generations,
         )
         requestsNeedingEviction.forEach { request ->
-            addRequestLocked(request, generationFor(request.identifier, generations))
+            addFreshRequestLocked(
+                identifier = request.identifier,
+                request = request,
+                retireIfElapsed = false,
+            )
         }
 
         removeRequestsLocked(
@@ -300,14 +321,14 @@ actual class NotificationScheduler(
     private suspend fun restoreAfterFailure(
         previousOwned: Map<String, UNNotificationRequest>,
         affectedIds: Set<String>,
+        failure: Exception,
     ) {
         try {
             withContext(NonCancellable) {
                 restoreOwnedSnapshotLocked(previousOwned, affectedIds)
             }
         } catch (_: Exception) {
-            currentCoroutineContext().ensureActive()
-            throw IllegalStateException(ROLLBACK_FAILURE_MESSAGE)
+            failure.addSuppressed(IllegalStateException(ROLLBACK_FAILURE_MESSAGE))
         }
         currentCoroutineContext().ensureActive()
     }
@@ -316,9 +337,18 @@ actual class NotificationScheduler(
         previousOwned: Map<String, UNNotificationRequest>,
         affectedIds: Set<String>,
     ) {
-        val introducedIds = affectedIds - previousOwned.keys
+        val deliveredIds = deliveredReminderIdsBarrier().toSet()
+        val nowUtcMillis = (NSDate().timeIntervalSince1970 * 1000).toLong()
+        val rebuiltOwned = buildMap {
+            previousOwned.forEach { (identifier, request) ->
+                if (identifier in deliveredIds) return@forEach
+                val rebuilt = rebuildRequestFromUtcTrigger(request, nowUtcMillis) ?: return@forEach
+                put(identifier, rebuilt)
+            }
+        }
+        val introducedIds = affectedIds - rebuiltOwned.keys
         val generations = stageDesiredRequests(
-            pending = previousOwned,
+            pending = rebuiltOwned,
             removed = introducedIds,
         )
         removeRequestsLocked(
@@ -327,9 +357,13 @@ actual class NotificationScheduler(
             generations = generations,
         )
         var restoreFailed = false
-        previousOwned.forEach { (identifier, request) ->
+        rebuiltOwned.forEach { (identifier, request) ->
             try {
-                addRequestLocked(request, generationFor(identifier, generations))
+                addFreshRequestLocked(
+                    identifier = identifier,
+                    request = request,
+                    retireIfElapsed = true,
+                )
             } catch (_: Exception) {
                 restoreFailed = true
             }
@@ -337,6 +371,46 @@ actual class NotificationScheduler(
         if (restoreFailed) {
             throw IllegalStateException(ROLLBACK_FAILURE_MESSAGE)
         }
+    }
+
+    private suspend fun addFreshRequestLocked(
+        identifier: String,
+        request: UNNotificationRequest,
+        retireIfElapsed: Boolean,
+    ) {
+        val freshNowUtcMillis = (NSDate().timeIntervalSince1970 * 1000).toLong()
+        val freshRequest = rebuildRequestFromUtcTrigger(request, freshNowUtcMillis)
+        if (freshRequest == null) {
+            val retireGeneration = nextGeneration()
+            desiredRequests[identifier] = RemovedRequestState(retireGeneration)
+            if (retireIfElapsed) {
+                removeRequestsLocked(
+                    pendingIds = setOf(identifier),
+                    deliveredIds = emptySet(),
+                    generations = mapOf(identifier to retireGeneration),
+                )
+            }
+            return
+        }
+        val freshGeneration = nextGeneration()
+        desiredRequests[identifier] = PendingRequestState(freshRequest, freshGeneration)
+        addRequestLocked(freshRequest, freshGeneration)
+    }
+
+    private fun rebuildRequestFromUtcTrigger(
+        request: UNNotificationRequest,
+        nowUtcMillis: Long,
+    ): UNNotificationRequest? {
+        val triggerUtcMillis = (request.content.userInfo[NOTIFICATION_DEEP_LINK_NOTIFICATION_AT_UTC_KEY] as? String)
+            ?.toLongOrNull()
+            ?: return null
+        if (triggerUtcMillis <= nowUtcMillis) return null
+        val intervalSeconds = ((triggerUtcMillis - nowUtcMillis) / 1000.0).coerceAtLeast(1.0)
+        val trigger = UNTimeIntervalNotificationTrigger.triggerWithTimeInterval(
+            timeInterval = intervalSeconds,
+            repeats = false,
+        )
+        return UNNotificationRequest.requestWithIdentifier(request.identifier, request.content, trigger)
     }
 
     private suspend fun addRequestLocked(

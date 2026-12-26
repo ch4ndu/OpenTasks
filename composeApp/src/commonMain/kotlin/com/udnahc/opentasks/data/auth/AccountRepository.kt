@@ -1,5 +1,7 @@
 package com.udnahc.opentasks.data.auth
 
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.flow.StateFlow
 
 data class LocalUploadPreview(
@@ -11,6 +13,13 @@ data class LocalUploadPreview(
 
 interface AccountRepository {
     val sessionState: StateFlow<AccountSessionState>
+
+    /**
+     * Synchronously captures the active boundary if already established, or returns a one-shot
+     * replayable deferred bound to the single in-flight cold-start restoration attempt.
+     */
+    fun captureOrAwaitInitialRestoreBoundary(): Deferred<AccountBoundary?> =
+        CompletableDeferred(sessionState.value.activeBindingOrNull()?.asAccountBoundary())
 
     suspend fun restoreSession(): AccountSessionState
     suspend fun restoreForBoundary(expected: AccountBoundary): AccountSessionState? =

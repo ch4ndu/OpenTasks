@@ -17,7 +17,9 @@ import com.udnahc.opentasks.domain.action.task.DismissTaskNotificationAction
 import com.udnahc.opentasks.domain.action.task.MarkTaskNotificationDoneAction
 import com.udnahc.opentasks.domain.action.task.TaskWriteResult
 import com.udnahc.opentasks.domain.time.DateTimeTextFormatter
-import com.udnahc.opentasks.domain.time.EnglishDateTimeFormatter
+import com.udnahc.opentasks.domain.time.LocalDaySignal
+import kotlinx.coroutines.flow.catch
+import kotlinx.coroutines.flow.update
 import com.udnahc.opentasks.domain.usecase.task.ObserveTaskByIdUseCase
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
@@ -49,6 +51,7 @@ data class TaskNotificationUiState(
     val dueText: String = "",
     val isBusy: Boolean = false,
     val hasActionError: Boolean = false,
+    val hasReadError: Boolean = false,
     val isLoading: Boolean = false,
     val outcome: TaskNotificationOutcome? = null,
 )
@@ -95,27 +98,42 @@ class TaskNotificationViewModel(
     private val dismissTaskNotificationAction: DismissTaskNotificationAction,
     private val accountBoundaryExecutor: AccountBoundaryExecutor? = null,
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
-    private val dateTimeFormatter: DateTimeTextFormatter = EnglishDateTimeFormatter,
+    private val dateTimeFormatter: DateTimeTextFormatter = com.udnahc.opentasks.domain.time.EnglishDateTimeFormatter,
+    private val localDaySignal: LocalDaySignal? = null,
 ) : ViewModel() {
 
     private val session = MutableStateFlow(NotificationSession())
+    private val readGeneration = MutableStateFlow(0L)
+
+    private val formattingContexts = localDaySignal
+        ?.formattingContexts {
+            "${dateTimeFormatter.formattingContextKey}|${kotlinx.datetime.TimeZone.currentSystemDefault().id}"
+        }
+        ?: flowOf("${dateTimeFormatter.formattingContextKey}|${kotlinx.datetime.TimeZone.currentSystemDefault().id}")
 
     @OptIn(ExperimentalCoroutinesApi::class)
-    private val details = session.map { it.event }.distinctUntilChanged()
-        .flatMapLatest { event ->
+    private val details = combine(
+        session.map { it.event }.distinctUntilChanged(),
+        readGeneration,
+        formattingContexts,
+    ) { event, generation, context -> Triple(event, generation, context) }
+        .flatMapLatest { (event, _, _) ->
             if (event == null) return@flatMapLatest flowOf(TaskNotificationUiState())
-            val notified = event.notificationAtUtcMillis.formatUtcDateTime()
-            observeTaskById(event.eventId)
-                .map { task ->
-                    TaskNotificationUiState(
-                        event = event,
-                        task = task,
-                        taskTitle = task?.title.orEmpty(),
-                        notificationTimeText = notified,
-                        dueText = task.formatDueText(),
-                    )
-                }
+            observeTaskById(event.eventId).map { task ->
+                TaskNotificationUiState(
+                    event = event,
+                    task = task,
+                    taskTitle = task?.title.orEmpty(),
+                    notificationTimeText = event.notificationAtUtcMillis.formatUtcDateTime(),
+                    dueText = task.formatDueText(),
+                )
+            }
                 .onStart { emit(TaskNotificationUiState(event = event, isLoading = true)) }
+                .catch { error ->
+                    if (error is CancellationException) throw error
+                    log.e { "Failed to load notification task details" }
+                    emit(TaskNotificationUiState(event = event, isLoading = false, hasReadError = true))
+                }
         }
         .flowOn(Dispatchers.Default)
 
@@ -131,7 +149,8 @@ class TaskNotificationViewModel(
 
     fun onIntent(intent: TaskNotificationIntent.Action) {
         when (intent) {
-            is TaskNotificationIntent.Show -> session.value = session.value.show(intent.event)
+            is TaskNotificationIntent.Show -> session.update { it.show(intent.event) }
+            TaskNotificationIntent.RetryLoad -> readGeneration.update { it + 1 }
             is TaskNotificationIntent.MarkDone -> markDone(intent.event, intent.onTaskUpdated)
             is TaskNotificationIntent.GotIt -> gotIt(intent.event)
         }
@@ -139,7 +158,7 @@ class TaskNotificationViewModel(
 
     fun onIntent(intent: TaskNotificationIntent.Clear): Boolean {
         val current = session.value
-        if (current.event != intent.event) return false
+        if (current.event != intent.event || current.busy) return false
         return session.compareAndSet(current, current.show(null))
     }
 
@@ -229,10 +248,10 @@ class TaskNotificationViewModel(
         if (!current.canAct(event)) return
         val expectedBoundary = accountBoundaryExecutor?.captureForegroundBoundary()
         if (accountBoundaryExecutor != null && expectedBoundary == null) {
-            session.value = current.copy(failed = true)
+            session.update { it.copy(failed = true) }
             return
         }
-        session.value = current.copy(busy = true, failed = false)
+        if (!session.compareAndSet(current, current.copy(busy = true, failed = false))) return
         viewModelScope.launch {
             var outcome: TaskNotificationOutcome? = null
             var failed = false
@@ -250,7 +269,7 @@ class TaskNotificationViewModel(
                 failed = true
                 log.e { "Notification action failed before a committed result" }
             } finally {
-                session.value = session.value.finish(event, outcome, failed)
+                session.update { it.finish(event, outcome, failed) }
             }
         }
     }

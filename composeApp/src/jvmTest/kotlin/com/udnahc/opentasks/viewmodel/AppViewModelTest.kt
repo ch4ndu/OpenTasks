@@ -1,14 +1,21 @@
 package com.udnahc.opentasks.viewmodel
 
+import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.ViewModelStore
+import androidx.lifecycle.viewmodel.initializer
+import androidx.lifecycle.viewmodel.viewModelFactory
 import com.udnahc.opentasks.SharedTaskPayload
 import com.udnahc.opentasks.claimSharedIcsPayload
 import com.udnahc.opentasks.claimSharedIcsPayloadForReview
+import com.udnahc.opentasks.claimSharedTaskPayloadForReview
 import com.udnahc.opentasks.clearSharedTaskPayload
 import com.udnahc.opentasks.completeSharedTaskReview
 import com.udnahc.opentasks.deactivateSharedTaskIntake
+import com.udnahc.opentasks.detachSharedTaskIntakeHost
+import com.udnahc.opentasks.nextSharedTaskIntakeHostId
 import com.udnahc.opentasks.publishSharedTaskPayload
 import com.udnahc.opentasks.sharedTaskIntakeStatus
+import com.udnahc.opentasks.updateSharedTaskIntakeAppActive
 import com.udnahc.opentasks.updateSharedTaskIntakeReadiness
 import com.udnahc.opentasks.data.auth.AccountSessionFreshness
 import com.udnahc.opentasks.data.auth.AccountBoundaryExecutor
@@ -320,6 +327,50 @@ class AppViewModelTest : MainDispatcherRule() {
         } finally {
             store?.clear()
             clearSharedTaskPayload(payloadId)
+        }
+    }
+
+    @Test
+    fun terminalActivityDestructionReleasesClaimedTextReviewForNextShareOnSameAccount() {
+        val host1 = nextSharedTaskIntakeHostId()
+        val host2 = nextSharedTaskIntakeHostId()
+        val store = ViewModelStore()
+        val firstId = 92_506L
+        val secondId = 92_507L
+        try {
+            val appVm = ViewModelProvider.create(
+                store = store,
+                factory = viewModelFactory {
+                    initializer { fixture(FakeTaskRepository()).viewModel }
+                },
+            )[AppViewModel::class]
+
+            updateSharedTaskIntakeAppActive(true)
+            updateSharedTaskIntakeReadiness("account-a", 1L, isMounted = true, isUiBusy = false, hostId = host1)
+            publishSharedTaskPayload(firstId, description = "First text share", accountId = "account-a", boundaryEpoch = 1L)
+            val claimed = assertNotNull(claimSharedTaskPayloadForReview(firstId, "account-a", 1L, hostId = host1))
+            appVm.onIntent(AppIntent.TrackSharedTaskReview(claimed.id))
+            assertEquals(firstId, sharedTaskIntakeStatus.value.activeReviewId)
+
+            // Permanent Activity destruction detaches host1 AND clears its retained ViewModelStore.
+            detachSharedTaskIntakeHost(host1, "account-a", 1L)
+            store.clear()
+            assertNull(sharedTaskIntakeStatus.value.activeReviewId)
+
+            // Replacement Activity on the same account can immediately claim the next share.
+            updateSharedTaskIntakeReadiness("account-a", 1L, isMounted = true, isUiBusy = false, hostId = host2)
+            publishSharedTaskPayload(secondId, description = "Second text share", accountId = "account-a", boundaryEpoch = 1L)
+            val nextClaimed = assertNotNull(claimSharedTaskPayloadForReview(secondId, "account-a", 1L, hostId = host2))
+            assertEquals(secondId, nextClaimed.id)
+            assertTrue(completeSharedTaskReview(secondId))
+        } finally {
+            store.clear()
+            completeSharedTaskReview(firstId)
+            completeSharedTaskReview(secondId)
+            clearSharedTaskPayload(firstId)
+            clearSharedTaskPayload(secondId)
+            deactivateSharedTaskIntake("account-a", 1L)
+            updateSharedTaskIntakeAppActive(true)
         }
     }
 

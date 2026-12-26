@@ -1,5 +1,6 @@
 package com.udnahc.opentasks
 
+import android.content.ContentResolver
 import android.content.Intent
 import android.net.Uri
 import android.os.Bundle
@@ -14,15 +15,21 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.tooling.preview.Preview
 import androidx.core.view.WindowCompat
+import androidx.lifecycle.SavedStateHandle
 import androidx.lifecycle.lifecycleScope
+import androidx.lifecycle.viewModelScope
 import androidx.work.ExistingPeriodicWorkPolicy
 import androidx.work.PeriodicWorkRequestBuilder
 import androidx.work.WorkManager
 import androidx.work.workDataOf
-import com.udnahc.opentasks.data.auth.CacheBinding
 import com.udnahc.opentasks.data.auth.AccountBoundary
 import com.udnahc.opentasks.data.auth.AccountBoundaryRejectedException
+import com.udnahc.opentasks.data.auth.AccountRepository
+import com.udnahc.opentasks.data.auth.AccountSessionState
+import com.udnahc.opentasks.data.auth.CacheBinding
 import com.udnahc.opentasks.data.auth.WidgetAccountGate
+import com.udnahc.opentasks.data.auth.activeBindingOrNull
+import com.udnahc.opentasks.data.auth.asAccountBoundary
 import com.udnahc.opentasks.data.model.COUNTDOWN_ID_PREFIX
 import com.udnahc.opentasks.data.notification.ReminderCommand
 import com.udnahc.opentasks.data.notification.NotificationScheduler
@@ -40,7 +47,9 @@ import java.nio.charset.CharacterCodingException
 import java.nio.charset.CodingErrorAction
 import kotlin.coroutines.coroutineContext
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.currentCoroutineContext
@@ -53,16 +62,123 @@ import org.koin.core.component.inject
 import org.lighthousegames.logging.logging
 
 private val log = logging("MainActivity")
+private val androidSharePayloadIdCounter = java.util.concurrent.atomic.AtomicLong(System.currentTimeMillis())
+private val activeHostInstances = mutableSetOf<MainActivity>()
+
+private const val KEY_PENDING_NOTIF_EVENT_ID = "pending_notif_event_id"
+private const val KEY_PENDING_NOTIF_OCCURRENCE_UTC = "pending_notif_occurrence_utc"
+private const val KEY_PENDING_NOTIF_AT_UTC = "pending_notif_at_utc"
+private const val KEY_PENDING_NOTIF_SEMANTIC_KEY = "pending_notif_semantic_key"
+private const val KEY_PENDING_NOTIF_ACCOUNT_ID = "pending_notif_account_id"
+private const val KEY_PENDING_NOTIF_BOUNDARY_EPOCH = "pending_notif_boundary_epoch"
+private const val KEY_PENDING_NOTIF_DELIVERY_SEQ = "pending_notif_delivery_seq"
+
+internal class AndroidShareIntakeViewModel(
+    private val savedStateHandle: SavedStateHandle,
+) : androidx.lifecycle.ViewModel() {
+    var shareParseGeneration = 0L
+    var shareParseJob: Job? = null
+    val widgetNavigationEventPublisher = WidgetNavigationEventPublisher()
+    var pendingWidgetEvent by mutableStateOf<WidgetNavigationEvent?>(null)
+
+    fun consumePendingWidgetEvent(event: WidgetNavigationEvent) {
+        if (pendingWidgetEvent == event) pendingWidgetEvent = null
+    }
+
+    var pendingNotificationEvent by mutableStateOf(restoreNotificationEvent(savedStateHandle))
+        private set
+
+    fun updatePendingNotificationEvent(event: NotificationDeepLinkEvent?) {
+        pendingNotificationEvent = event
+        persistNotificationEvent(savedStateHandle, event)
+    }
+
+    fun consumePendingNotificationEvent(consumed: NotificationDeepLinkEvent) {
+        val next = consumeNotificationDeepLinkEvent(pendingNotificationEvent, consumed)
+        if (next != pendingNotificationEvent) {
+            pendingNotificationEvent = next
+            persistNotificationEvent(savedStateHandle, next)
+        }
+    }
+
+    private companion object {
+        fun restoreNotificationEvent(handle: SavedStateHandle): NotificationDeepLinkEvent? {
+            val eventId = handle.get<String>(KEY_PENDING_NOTIF_EVENT_ID) ?: return null
+            val boundaryEpoch = handle.get<Long>(KEY_PENDING_NOTIF_BOUNDARY_EPOCH) ?: return null
+            val deliverySequence = handle.get<Long>(KEY_PENDING_NOTIF_DELIVERY_SEQ) ?: return null
+            return NotificationDeepLinkEvent(
+                eventId = eventId,
+                occurrenceDeadlineUtcMillis = handle.get<Long>(KEY_PENDING_NOTIF_OCCURRENCE_UTC),
+                notificationAtUtcMillis = handle.get<Long>(KEY_PENDING_NOTIF_AT_UTC),
+                semanticKey = handle.get<String>(KEY_PENDING_NOTIF_SEMANTIC_KEY),
+                accountId = handle.get<String>(KEY_PENDING_NOTIF_ACCOUNT_ID),
+                boundaryEpoch = boundaryEpoch,
+                deliverySequence = deliverySequence,
+            )
+        }
+
+        fun persistNotificationEvent(handle: SavedStateHandle, event: NotificationDeepLinkEvent?) {
+            if (event == null) {
+                handle.remove<String>(KEY_PENDING_NOTIF_EVENT_ID)
+                handle.remove<Long>(KEY_PENDING_NOTIF_OCCURRENCE_UTC)
+                handle.remove<Long>(KEY_PENDING_NOTIF_AT_UTC)
+                handle.remove<String>(KEY_PENDING_NOTIF_SEMANTIC_KEY)
+                handle.remove<String>(KEY_PENDING_NOTIF_ACCOUNT_ID)
+                handle.remove<Long>(KEY_PENDING_NOTIF_BOUNDARY_EPOCH)
+                handle.remove<Long>(KEY_PENDING_NOTIF_DELIVERY_SEQ)
+            } else {
+                handle[KEY_PENDING_NOTIF_EVENT_ID] = event.eventId
+                handle[KEY_PENDING_NOTIF_OCCURRENCE_UTC] = event.occurrenceDeadlineUtcMillis
+                handle[KEY_PENDING_NOTIF_AT_UTC] = event.notificationAtUtcMillis
+                handle[KEY_PENDING_NOTIF_SEMANTIC_KEY] = event.semanticKey
+                handle[KEY_PENDING_NOTIF_ACCOUNT_ID] = event.accountId
+                handle[KEY_PENDING_NOTIF_BOUNDARY_EPOCH] = event.boundaryEpoch
+                handle[KEY_PENDING_NOTIF_DELIVERY_SEQ] = event.deliverySequence
+            }
+        }
+    }
+}
+
+internal fun captureAndroidShareOriginatingBoundary(
+    foregroundBoundary: AccountBoundary?,
+    captureOrAwaitInitialRestore: () -> Deferred<AccountBoundary?>,
+): Deferred<AccountBoundary?> =
+    foregroundBoundary?.let(::CompletableDeferred) ?: captureOrAwaitInitialRestore()
+
+internal fun resolvePublishableAndroidShareBoundary(
+    originatingBoundary: AccountBoundary?,
+    captureCurrentBoundary: () -> AccountBoundary?,
+): AccountBoundary? {
+    val bound = originatingBoundary ?: return null
+    if (bound.accountId.isBlank() || bound.boundaryEpoch <= 0L) return null
+    return bound.takeIf { captureCurrentBoundary() == bound }
+}
 
 class MainActivity : ComponentActivity(), KoinComponent {
 
-    private var deepLinkNotificationEvent by mutableStateOf<NotificationDeepLinkEvent?>(null)
-    private var widgetNavigationEvent by mutableStateOf<WidgetNavigationEvent?>(null)
-    private val widgetNavigationEventPublisher = WidgetNavigationEventPublisher()
     private val widgetAccountGate: WidgetAccountGate by inject()
-    private var shareParseGeneration = 0L
-    private var shareParseJob: Job? = null
-    private var nextSharePayloadId = System.currentTimeMillis()
+    private val accountRepository: AccountRepository by inject()
+    private val shareIntakeModel: AndroidShareIntakeViewModel by lazy {
+        androidx.lifecycle.ViewModelProvider(this)[AndroidShareIntakeViewModel::class.java]
+    }
+
+    override fun onResume() {
+        super.onResume()
+        activeHostInstances.add(this)
+        updateSharedTaskIntakeAppActive(true)
+    }
+
+    override fun onPause() {
+        activeHostInstances.remove(this)
+        updateSharedTaskIntakeAppActive(activeHostInstances.isNotEmpty())
+        super.onPause()
+    }
+
+    override fun onDestroy() {
+        activeHostInstances.remove(this)
+        updateSharedTaskIntakeAppActive(activeHostInstances.isNotEmpty())
+        super.onDestroy()
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         enableEdgeToEdge(
@@ -85,11 +201,11 @@ class MainActivity : ComponentActivity(), KoinComponent {
 
         setContent {
             App(
-                deepLinkNotificationEvent = deepLinkNotificationEvent,
-                widgetNavigationEvent = widgetNavigationEvent,
+                deepLinkNotificationEvent = shareIntakeModel.pendingNotificationEvent,
+                widgetNavigationEvent = shareIntakeModel.pendingWidgetEvent,
+                onWidgetNavigationEventConsumed = shareIntakeModel::consumePendingWidgetEvent,
                 onNotificationDeepLinkEventConsumed = { event ->
-                    deepLinkNotificationEvent =
-                        consumeNotificationDeepLinkEvent(deepLinkNotificationEvent, event)
+                    shareIntakeModel.consumePendingNotificationEvent(event)
                 },
                 onAccountBoundaryChanged = { binding ->
                     refreshWidgetsAndScheduleSync(binding)
@@ -189,9 +305,13 @@ class MainActivity : ComponentActivity(), KoinComponent {
         if (incomingIntent.action != Intent.ACTION_SEND &&
             incomingIntent.action != Intent.ACTION_SEND_MULTIPLE
         ) return
-        val generation = ++shareParseGeneration
-        val payloadId = ++nextSharePayloadId
-        shareParseJob?.cancel()
+        val generation = ++shareIntakeModel.shareParseGeneration
+        val payloadId = androidSharePayloadIdCounter.incrementAndGet()
+        val originatingBoundaryDeferred = captureAndroidShareOriginatingBoundary(
+            foregroundBoundary = widgetAccountGate.captureForegroundBoundary(),
+            captureOrAwaitInitialRestore = accountRepository::captureOrAwaitInitialRestoreBoundary,
+        )
+        shareIntakeModel.shareParseJob?.cancel()
         val unreadableShareRequest = AndroidShareRequest(
             mimeType = "",
             text = "",
@@ -205,27 +325,33 @@ class MainActivity : ComponentActivity(), KoinComponent {
             unreadableShareRequest
         } ?: unreadableShareRequest
 
-        val job = lifecycleScope.launch(
+        val appContext = applicationContext
+        val job = shareIntakeModel.viewModelScope.launch(
             context = Dispatchers.IO,
             start = CoroutineStart.LAZY,
         ) {
             val originatingJob = coroutineContext[Job]
             val result = try {
-                shareRequest.parse()
+                parseAndroidShareRequest(shareRequest, appContext.contentResolver)
             } catch (e: CancellationException) {
                 throw e
             } catch (_: Exception) {
                 AndroidShareParseResult.Rejected(ExternalInputFailure.UNREADABLE)
             }
+            val boundBoundary = originatingBoundaryDeferred.await()
             withContext(Dispatchers.Main.immediate) {
                 currentCoroutineContext().ensureActive()
-                if (shareParseGeneration != generation ||
-                    shareParseJob !== originatingJob ||
+                if (shareIntakeModel.shareParseGeneration != generation ||
+                    shareIntakeModel.shareParseJob !== originatingJob ||
                     originatingJob == null ||
                     !originatingJob.isActive
                 ) {
                     return@withContext
                 }
+                val publishBoundary = resolvePublishableAndroidShareBoundary(
+                    originatingBoundary = boundBoundary,
+                    captureCurrentBoundary = widgetAccountGate::captureForegroundBoundary,
+                ) ?: return@withContext
                 when (result) {
                     is AndroidShareParseResult.Accepted -> publishSharedTaskPayload(
                         id = payloadId,
@@ -233,15 +359,22 @@ class MainActivity : ComponentActivity(), KoinComponent {
                         url = result.payload.url,
                         icsContent = result.payload.icsContent,
                         icsFileName = result.payload.icsFileName,
+                        accountId = publishBoundary.accountId,
+                        boundaryEpoch = publishBoundary.boundaryEpoch,
                     )
                     is AndroidShareParseResult.Rejected -> {
-                        publishSharedTaskPayloadRejection(payloadId, result.reason)
+                        publishSharedTaskPayloadRejection(
+                            id = payloadId,
+                            reason = result.reason,
+                            accountId = publishBoundary.accountId,
+                            boundaryEpoch = publishBoundary.boundaryEpoch,
+                        )
                     }
                     AndroidShareParseResult.Ignored -> Unit
                 }
             }
         }
-        shareParseJob = job
+        shareIntakeModel.shareParseJob = job
         job.start()
     }
 
@@ -267,7 +400,10 @@ class MainActivity : ComponentActivity(), KoinComponent {
         )
     }
 
-    private suspend fun AndroidShareRequest.parse(): AndroidShareParseResult {
+    private suspend fun parseAndroidShareRequest(
+        request: AndroidShareRequest,
+        resolver: ContentResolver,
+    ): AndroidShareParseResult = with(request) {
         itemFailure?.let { return AndroidShareParseResult.Rejected(it) }
 
         if (text.isIcsContent()) {
@@ -292,7 +428,7 @@ class MainActivity : ComponentActivity(), KoinComponent {
                     if (remaining == 0) return AndroidShareParseResult.Rejected(ExternalInputFailure.TOO_LARGE)
                     remaining--
                 }
-                when (val result = readTextFromUri(uri, remaining)) {
+                when (val result = readTextFromUri(resolver, uri, remaining)) {
                     is AndroidTextReadResult.Success -> {
                         val byteCount = ExternalInputPolicy.utf8ByteCountUpTo(result.content, remaining)
                         if (byteCount > remaining) {
@@ -327,15 +463,21 @@ class MainActivity : ComponentActivity(), KoinComponent {
         ) {
             return AndroidShareParseResult.Rejected(ExternalInputFailure.TOO_LARGE)
         }
+        val extractedUrl = description.firstUrl().orEmpty()
+        val dedupedDescription = if (extractedUrl.isNotEmpty() && description.trim() == extractedUrl) "" else description
         return AndroidSharedTaskPayload(
-            description = description,
-            url = description.firstUrl().orEmpty(),
+            description = dedupedDescription,
+            url = extractedUrl,
         ).asParseResult()
     }
 
-    private suspend fun readTextFromUri(uri: Uri, maxBytes: Int): AndroidTextReadResult {
+    private suspend fun readTextFromUri(
+        resolver: ContentResolver,
+        uri: Uri,
+        maxBytes: Int,
+    ): AndroidTextReadResult {
         val input = try {
-            contentResolver.openInputStream(uri)
+            resolver.openInputStream(uri)
         } catch (_: Exception) {
             null
         } ?: return AndroidTextReadResult.Unreadable
@@ -384,7 +526,7 @@ class MainActivity : ComponentActivity(), KoinComponent {
 
     private fun handleDeepLinkIntent(intent: Intent?) {
         intent.toNotificationDeepLinkEvent()?.let { event ->
-            deepLinkNotificationEvent = event
+            shareIntakeModel.updatePendingNotificationEvent(event)
         }
     }
 
@@ -407,7 +549,7 @@ class MainActivity : ComponentActivity(), KoinComponent {
         } else {
             null
         }
-        widgetNavigationEvent = widgetNavigationEventPublisher.publish(
+        shareIntakeModel.pendingWidgetEvent = shareIntakeModel.widgetNavigationEventPublisher.publish(
             action = navigationAction,
             taskId = taskId,
             calendarDate = calendarDate,
@@ -587,9 +729,3 @@ private fun String.isIcsContent(): Boolean =
 
 private fun String.firstUrl(): String? =
     Regex("""https?://\S+""").find(this)?.value?.trimEnd('.', ',', ')', ']')
-
-@Preview
-@Composable
-fun AppAndroidPreview() {
-    App()
-}

@@ -6,9 +6,9 @@ import platform.Foundation.NSURL
 import platform.UIKit.UIApplication
 import platform.UIKit.UIApplicationOpenSettingsURLString
 import platform.UserNotifications.UNAuthorizationStatusAuthorized
+import platform.UserNotifications.UNAuthorizationStatusProvisional
 import platform.UserNotifications.UNUserNotificationCenter
 import kotlin.coroutines.resume
-import kotlin.coroutines.suspendCoroutine
 import org.lighthousegames.logging.logging
 
 private val log = logging("NotificationPermissionChecker")
@@ -16,9 +16,11 @@ private val log = logging("NotificationPermissionChecker")
 actual class NotificationPermissionChecker {
     actual val capability: NotificationCapability = NotificationCapability.SUPPORTED
 
-    actual suspend fun isGranted(): Boolean = suspendCoroutine { cont ->
+    actual suspend fun isGranted(): Boolean = suspendCancellableCoroutine { cont ->
         UNUserNotificationCenter.currentNotificationCenter().getNotificationSettingsWithCompletionHandler { settings ->
-            cont.resume(settings?.authorizationStatus == UNAuthorizationStatusAuthorized)
+            if (!cont.isActive) return@getNotificationSettingsWithCompletionHandler
+            val status = settings?.authorizationStatus
+            cont.resume(status == UNAuthorizationStatusAuthorized || status == UNAuthorizationStatusProvisional)
         }
     }
 

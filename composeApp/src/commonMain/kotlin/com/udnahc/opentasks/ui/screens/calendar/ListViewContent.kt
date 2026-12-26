@@ -11,10 +11,12 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.PagerState
 import androidx.compose.foundation.shape.CircleShape
@@ -38,7 +40,6 @@ import androidx.compose.material3.FilterChip
 import opentasks.composeapp.generated.resources.show_card_view
 import opentasks.composeapp.generated.resources.show_timeline_view
 import com.udnahc.opentasks.ui.theme.OpenTasksTheme
-import com.udnahc.opentasks.ui.theme.PrimaryBlue
 import opentasks.composeapp.generated.resources.Res
 import opentasks.composeapp.generated.resources.fri
 import opentasks.composeapp.generated.resources.inbox
@@ -105,8 +106,9 @@ internal fun ListViewContent(
 
         if (isReimagined) {
             Row(Modifier.fillMaxWidth().padding(horizontal = OpenTasksTheme.dimens.paddingLarge), horizontalArrangement = Arrangement.spacedBy(OpenTasksTheme.dimens.spacerLarge)) {
-                FilterChip(displayMode == ListDisplayMode.TIMELINE, { onDisplayModeChanged(ListDisplayMode.TIMELINE) }, label = { Text(stringResource(Res.string.show_timeline_view)) })
-                FilterChip(displayMode == ListDisplayMode.CARD, { onDisplayModeChanged(ListDisplayMode.CARD) }, label = { Text(stringResource(Res.string.show_card_view)) })
+                val chipModifier = Modifier.heightIn(min = OpenTasksTheme.dimens.minimumInteractiveTargetSize)
+                FilterChip(displayMode == ListDisplayMode.TIMELINE, { onDisplayModeChanged(ListDisplayMode.TIMELINE) }, label = { Text(stringResource(Res.string.show_timeline_view)) }, modifier = chipModifier)
+                FilterChip(displayMode == ListDisplayMode.CARD, { onDisplayModeChanged(ListDisplayMode.CARD) }, label = { Text(stringResource(Res.string.show_card_view)) }, modifier = chipModifier)
             }
             val weekStart = todayWeekSunMillis + (weekPagerState.currentPage - weekPagerCentre) * 7 * MILLIS_PER_DAY
             val days = remember(weekStart) { List(7) { weekStart + it * MILLIS_PER_DAY } }
@@ -144,11 +146,11 @@ private fun TimelineTaskList(
         modifier = Modifier.fillMaxSize(),
         contentPadding = PaddingValues(bottom = navBarHeight + dimens.fabAreaBottom + dimens.paddingXLarge),
     ) {
-        items(dayRows, key = { it.task.id }) { row ->
+        itemsIndexed(dayRows, key = { _, row -> row.task.id }) { index, row ->
             TimelineTaskRow(
                 row = row,
-                isFirst = dayRows.first() == row,
-                isLast = dayRows.last() == row,
+                isFirst = index == 0,
+                isLast = index == dayRows.lastIndex,
                 onToggleComplete = { onToggleComplete(row.task) },
                 onClick = { onTaskClick(row.task) },
             )
@@ -254,7 +256,7 @@ internal fun WeekStripPage(
                 Text(
                     text = dayLabels[index],
                     style = MaterialTheme.typography.labelSmall,
-                    color = if (isSelected || isToday) (if (isReimagined) MaterialTheme.colorScheme.primary else PrimaryBlue)
+                    color = if (isSelected || isToday) MaterialTheme.colorScheme.primary
                     else MaterialTheme.colorScheme.onSurfaceVariant,
                 )
                 Spacer(Modifier.height(dimens.spacerSmall))
@@ -263,7 +265,7 @@ internal fun WeekStripPage(
                         .size(dimens.calendarDaySize)
                         .then(
                             when {
-                                isSelected -> Modifier.background((if (isReimagined) MaterialTheme.colorScheme.primary else PrimaryBlue), CircleShape)
+                                isSelected -> Modifier.background(MaterialTheme.colorScheme.primary, CircleShape)
                                 isToday -> Modifier.background(
                                     MaterialTheme.colorScheme.surfaceVariant,
                                     CircleShape
@@ -280,7 +282,7 @@ internal fun WeekStripPage(
                         fontWeight = if (isToday || isSelected) FontWeight.Bold else FontWeight.Normal,
                         color = when {
                             isSelected -> if (isReimagined) MaterialTheme.colorScheme.onPrimary else Color.White
-                            isToday -> (if (isReimagined) MaterialTheme.colorScheme.primary else PrimaryBlue)
+                            isToday -> MaterialTheme.colorScheme.primary
                             else -> MaterialTheme.colorScheme.onBackground
                         },
                     )
@@ -290,7 +292,7 @@ internal fun WeekStripPage(
                     Box(
                         modifier = Modifier
                             .size(dimens.calendarDotSize)
-                            .background((if (isReimagined) MaterialTheme.colorScheme.primary else PrimaryBlue), CircleShape),
+                            .background(MaterialTheme.colorScheme.primary, CircleShape),
                     )
                 } else {
                     Spacer(Modifier.height(dimens.spacerMedium))

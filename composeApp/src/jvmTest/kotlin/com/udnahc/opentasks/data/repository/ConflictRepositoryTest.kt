@@ -2,6 +2,8 @@ package com.udnahc.opentasks.data.repository
 
 import com.udnahc.opentasks.data.attachment.AttachmentFileLeaseRecorder
 import com.udnahc.opentasks.data.attachment.AttachmentTombstoneFileCleanup
+import com.udnahc.opentasks.data.auth.CacheBinding
+import com.udnahc.opentasks.data.auth.CacheMode
 import com.udnahc.opentasks.data.auth.MutexAccountMutationGate
 import com.udnahc.opentasks.data.auth.firebaseTestClient
 import com.udnahc.opentasks.data.auth.testSession
@@ -10,14 +12,22 @@ import com.udnahc.opentasks.data.extensions.computeLocalMillis
 import com.udnahc.opentasks.data.extensions.localToUtc
 import com.udnahc.opentasks.data.model.*
 import com.udnahc.opentasks.data.settings.RoomAccountStateStore
+import com.udnahc.opentasks.data.sync.FirebaseRecord
 import com.udnahc.opentasks.data.sync.SyncPassContext
 import com.udnahc.opentasks.data.sync.TaskSyncJournal
 import com.udnahc.opentasks.data.sync.adapters.*
 import com.udnahc.opentasks.data.sync.attempt
+import com.udnahc.opentasks.data.sync.decode
+import com.udnahc.opentasks.data.sync.fields
 import com.udnahc.opentasks.data.sync.markerDocument
+import com.udnahc.opentasks.data.sync.recordOwner
 import com.udnahc.opentasks.data.sync.recordTransaction
+import com.udnahc.opentasks.data.sync.records.TaskRecord
 import com.udnahc.opentasks.data.sync.records.toAttachmentRecord
 import com.udnahc.opentasks.data.sync.records.toTaskRecord
+import com.udnahc.opentasks.data.sync.syncRecordJson
+import com.udnahc.opentasks.data.sync.version
+import kotlinx.serialization.json.JsonPrimitive
 import com.udnahc.opentasks.domain.action.task.*
 import com.udnahc.opentasks.testutil.*
 import com.udnahc.opentasks.ui.screens.toTaskFormData
@@ -543,7 +553,205 @@ class ConflictRepositoryTest {
             db.receiveTask(task.copy(isDeleted = true).toTaskRecord(), 2)
             AttachmentTombstoneFileCleanup(db.attachmentDao(), files).retryAllRetainingRows()
             assertFalse(files.exists(image.localPath) || files.exists(image.thumbnailPath))
-            assertEquals(0, db.syncStateDao().reviewCount(recordOwner))
+        assertEquals(0, db.syncStateDao().reviewCount(recordOwner))
+        }
+    }
+
+    @Test
+    fun conflictDiscardSucceedsWhenStoredSnapshotContainsUnknownJsonField() = runTest {
+        withRecords { db ->
+            val base = testTask(id = "task-unknown-key", title = "Original")
+            val review = TaskReview(
+                recordOwner,
+                TaskConflict(recordOwner.ownerId, 1L, 2L, base, base.copy(title = "Mine"), base.copy(isDeleted = true), emptySet(), deleted = true),
+            )
+            val canonicalRow = review.row()
+            db.syncStateDao().replaceConflict(null, canonicalRow.copy(snapshot = canonicalRow.snapshot.replaceFirst("{", """{"futureSchemaHint":"v99",""")))
+
+            val repo = reviews(db)
+            val observed = repo.observe().first().single()
+            assertEquals(review, observed)
+            assertTrue(repo.discard(observed))
+            assertNull(db.syncStateDao().conflict(recordOwner, base.id, 1L))
+        }
+    }
+
+    @Test
+    fun deletedTaskRecoverySaveCopyHandlesBlankSubtaskAndStrictlyRejectsUnknownProperties() = runTest {
+        withRecords { db ->
+            db.categoryDao().insert(Category(id = "inbox", name = "Inbox"))
+            val repo = reviews(db)
+
+            val base = testTask(id = "task-blank-subtask", title = "Draft", categoryId = "inbox")
+            val mine = base.copy(
+                title = "Draft Edited",
+                subtasks = """[{"id":"blank","text":" ","isChecked":false},{"id":"keep","text":"Keep me","isChecked":true}]""",
+            )
+            val blankReview = TaskReview(
+                recordOwner,
+                TaskConflict(recordOwner.ownerId, 1L, 2L, base, mine, base.copy(isDeleted = true), setOf(ConflictField.TITLE, ConflictField.SUBTASKS), deleted = true),
+            )
+            assertTrue(db.syncStateDao().replaceConflict(null, blankReview.row()))
+            val copy = assertNotNull(repo.prepareCopy(blankReview))
+            val surviving = copy.task.subtasks.toSubtaskItems().single()
+            assertEquals("Keep me", surviving.text)
+            assertTrue(surviving.isChecked && surviving.id.isNotBlank() && surviving.id != "keep" && surviving.id != "blank")
+            assertEquals("Draft Edited", assertNotNull(repo.saveCopy(blankReview, copy, copy.task.toTaskFormData())).title)
+            assertNull(db.syncStateDao().conflict(recordOwner, base.id, 1L))
+
+            val unknownBase = testTask(id = "task-unknown-subtask", title = "Draft", categoryId = "inbox")
+            val unknownMine = unknownBase.copy(title = "Draft Edited", subtasks = """[{"id":"keep","text":"Keep me","isChecked":false,"future":1}]""")
+            val unknownReview = TaskReview(
+                recordOwner,
+                TaskConflict(recordOwner.ownerId, 1L, 2L, unknownBase, unknownMine, unknownBase.copy(isDeleted = true), setOf(ConflictField.TITLE, ConflictField.SUBTASKS), deleted = true),
+            )
+            assertTrue(db.syncStateDao().replaceConflict(null, unknownReview.row()))
+            assertFailsWith<IllegalArgumentException> { repo.prepareCopy(unknownReview) }
+            assertNotNull(db.syncStateDao().conflict(recordOwner, unknownBase.id, 1L))
+        }
+    }
+
+    @Test
+    fun decideAllowsMineAndSyncedOnUnchangedLegacyDuplicateSubtaskIds() = runTest {
+        withRecords { db ->
+            val stateStore = RoomAccountStateStore(db)
+            stateStore.writeCacheBinding(
+                CacheBinding("https://pb.example.com", "12345678901234567890123456789012", "pbuser123456789", 1, 16L, CacheMode.POCKETBASE_V1),
+            )
+            val owner = assertNotNull(stateStore.recordOwner())
+            db.categoryDao().insert(Category(id = "inbox", name = "Inbox"))
+
+            val canonicalDup = """[{"id":"dup","text":"First","isChecked":false},{"id":"dup","text":"Second","isChecked":true}]"""
+            val noncanonicalDup = """[ { "text" : "First" , "id" : "dup" , "isChecked" : false } , { "id" : "dup" , "isChecked" : true , "text" : "Second" } ]"""
+            val baseTask = testTask(id = "task-conflict-legacy-dup", title = "Base", categoryId = "inbox", createdAt = 100L, updatedAt = 100L)
+                .copy(subtasks = canonicalDup)
+            val serverFields = baseTask.copy(title = "Remote Title", updatedAt = 200L)
+                .toTaskRecord(lifecycleId = baseTask.id).fields(TaskRecord.serializer()) + ("subtasks" to JsonPrimitive(noncanonicalDup))
+            val decodedServer = FirebaseRecord(baseTask.id, "2026-04-01T00:00:00Z", 2L, "op-legacy-dup", "2026-04-01T00:00:00Z", serverFields)
+                .decode(TaskRecord.serializer())
+            assertEquals(canonicalDup, decodedServer.subtasks)
+
+            val mine = baseTask.copy(title = "Local Title", updatedAt = 210L)
+            db.taskDao().insert(mine)
+            val edit = TaskEdit(
+                TaskVersion(owner.ownerId, 1L, baseTask.withLocalTimestamps(), baseTask.id), 2L, mine.withLocalTimestamps(),
+                underReview = setOf(ConflictField.TITLE), storedBase = baseTask, storedMine = mine, nextLifecycle = baseTask.id,
+            )
+            assertTrue(
+                db.syncStateDao().replaceRecord(
+                    null,
+                    RecordSyncState(owner, "tasks", baseTask.id, 2L, syncRecordJson.encodeToString(decodedServer, pocketBase = true), generation = 2L).withEdit(edit),
+                ),
+            )
+            val conflict = assertNotNull(edit.merge(decodedServer.version(owner, 2L)).conflict)
+            val review = TaskReview(owner, conflict)
+            assertTrue(db.syncStateDao().replaceConflict(null, review.row()))
+
+            val repo = reviews(db)
+            assertTrue(repo.decide(review, ConflictDecision(conflict, ConflictField.TITLE, ConflictChoice.MINE)))
+            assertEquals(ConflictChoice.MINE, assertNotNull(db.syncStateDao().conflict(owner, baseTask.id, 2L)?.review()).choices[ConflictField.TITLE])
+
+            assertTrue(db.syncStateDao().replaceConflict(db.syncStateDao().conflict(owner, baseTask.id, 2L), review.row()))
+            assertTrue(repo.decide(review, ConflictDecision(conflict, ConflictField.TITLE, ConflictChoice.SYNCED)))
+            assertEquals(ConflictChoice.SYNCED, assertNotNull(db.syncStateDao().conflict(owner, baseTask.id, 2L)?.review()).choices[ConflictField.TITLE])
+        }
+    }
+
+    @Test
+    fun deletedDraftAfterTimeZoneChangeMatchesAcrossReviewRecoveryEditorAndSave() = runTest {
+        val originalTimeZone = java.util.TimeZone.getDefault()
+        try {
+            val t1500Z = java.time.Instant.parse("2026-07-01T15:00:00Z").toEpochMilli()
+            val t1600Z = java.time.Instant.parse("2026-07-01T16:00:00Z").toEpochMilli()
+            val t1630Z = java.time.Instant.parse("2026-07-01T16:30:00Z").toEpochMilli()
+            val t1700Z = java.time.Instant.parse("2026-07-01T17:00:00Z").toEpochMilli()
+            val t1800Z = java.time.Instant.parse("2026-07-01T18:00:00Z").toEpochMilli()
+
+            java.util.TimeZone.setDefault(java.util.TimeZone.getTimeZone("UTC"))
+            withRecords { db ->
+                db.categoryDao().insert(Category(id = "inbox", name = "Inbox"))
+                val repo = reviews(db)
+                val journal = TaskSyncJournal(db)
+
+                // 1) Partially edited endpoints (start changed 15:00Z -> 16:00Z, end unchanged 17:00Z) + completed draft:
+                val base = testTask(
+                    id = "task-deleted-tz-partial",
+                    title = "Original",
+                    categoryId = "inbox",
+                    deadline = t1500Z,
+                    endDeadline = t1700Z,
+                    status = TaskStatus.DONE,
+                    createdAt = 100L,
+                    updatedAt = 100L,
+                ).copy(completedAt = t1630Z)
+                val deleted = base.copy(isDeleted = true, updatedAt = 200L)
+                db.receiveTask(base.toTaskRecord(), 1)
+                db.receiveTask(deleted.toTaskRecord(), 2)
+
+                val opening = base.withLocalTimestamps()
+                val formPartial = opening.toTaskFormData().copy(
+                    title = "Partial Edit",
+                    deadline = t1600Z, // 4:00 PM UTC
+                    endDeadline = t1700Z, // unchanged 5:00 PM UTC
+                    openingTask = opening,
+                    openingRange = StoredTaskRange(t1500Z, t1700Z),
+                )
+                assertTrue(db.recordTransaction { journal.deletedEditor(recordOwner, deleted, opening, formPartial) })
+                val partialReview = repo.observe().first().single { it.conflict.mine.id == base.id }
+                assertEquals(t1600Z, partialReview.conflict.deadlineUtc)
+                assertEquals(t1700Z, partialReview.conflict.endDeadlineUtc)
+                assertEquals(t1630Z, partialReview.conflict.completedAtUtc)
+
+                // Switch to America/Chicago (UTC-5 in July: 16:00Z -> 11:00 AM, 17:00Z -> 12:00 PM, 16:30Z -> 11:30 AM):
+                java.util.TimeZone.setDefault(java.util.TimeZone.getTimeZone("America/Chicago"))
+                val expected1100 = com.udnahc.opentasks.data.extensions.utcToLocal(t1600Z)
+                val expected1130 = com.udnahc.opentasks.data.extensions.utcToLocal(t1630Z)
+                val expected1200 = com.udnahc.opentasks.data.extensions.utcToLocal(t1700Z)
+                val expected1300 = com.udnahc.opentasks.data.extensions.utcToLocal(t1800Z)
+
+                val displayed = repo.displayConflict(partialReview)
+                assertEquals(expected1100, displayed.mine.deadline)
+                assertEquals(expected1200, displayed.mine.endDeadline)
+                assertEquals(expected1130, displayed.mine.completedAt)
+
+                // Save as new seeds the same current-zone projection (11:00 AM..12:00 PM) while preserving copy.draft:
+                val copyUnchanged = assertNotNull(repo.prepareCopy(partialReview))
+                assertEquals(partialReview.conflict, copyUnchanged.draft)
+                assertEquals(expected1100, copyUnchanged.task.deadline)
+                assertEquals(expected1200, copyUnchanged.task.endDeadline)
+
+                val savedUnchanged = assertNotNull(repo.saveCopy(partialReview, copyUnchanged, copyUnchanged.task.toTaskFormData()))
+                val storedUnchanged = assertNotNull(db.taskDao().getTaskById(savedUnchanged.id))
+                assertEquals(t1600Z, storedUnchanged.deadline)
+                assertEquals(t1700Z, storedUnchanged.endDeadline)
+
+                // 2) Explicitly edited Save as new in America/Chicago persists the new Chicago-chosen UTC endpoints:
+                java.util.TimeZone.setDefault(java.util.TimeZone.getTimeZone("UTC"))
+                val base2 = base.copy(id = "task-deleted-tz-edited")
+                val deleted2 = base2.copy(isDeleted = true, updatedAt = 200L)
+                db.receiveTask(base2.toTaskRecord(), 1)
+                db.receiveTask(deleted2.toTaskRecord(), 2)
+                val opening2 = base2.withLocalTimestamps()
+                val form2 = opening2.toTaskFormData().copy(
+                    title = "Title Only",
+                    openingTask = opening2,
+                    openingRange = StoredTaskRange(t1500Z, t1700Z),
+                )
+                assertTrue(db.recordTransaction { journal.deletedEditor(recordOwner, deleted2, opening2, form2) })
+                val review2 = repo.observe().first().single { it.conflict.mine.id == base2.id }
+
+                java.util.TimeZone.setDefault(java.util.TimeZone.getTimeZone("America/Chicago"))
+                val copy2 = assertNotNull(repo.prepareCopy(review2))
+                assertEquals(com.udnahc.opentasks.data.extensions.utcToLocal(t1500Z), copy2.task.deadline)
+                assertEquals(expected1200, copy2.task.endDeadline)
+                val editedForm = copy2.task.toTaskFormData().copy(deadline = expected1100, endDeadline = expected1300)
+                val savedEdited = assertNotNull(repo.saveCopy(review2, copy2, editedForm))
+                val storedEdited = assertNotNull(db.taskDao().getTaskById(savedEdited.id))
+                assertEquals(t1600Z, storedEdited.deadline)
+                assertEquals(t1800Z, storedEdited.endDeadline)
+            }
+        } finally {
+            java.util.TimeZone.setDefault(originalTimeZone)
         }
     }
 }

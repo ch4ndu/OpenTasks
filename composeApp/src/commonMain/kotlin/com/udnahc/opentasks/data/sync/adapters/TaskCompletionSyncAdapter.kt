@@ -1,5 +1,6 @@
 package com.udnahc.opentasks.data.sync.adapters
 
+import com.udnahc.opentasks.data.sync.isPocketBase
 import com.udnahc.opentasks.data.auth.malformed
 import com.udnahc.opentasks.data.database.AppDatabase
 import com.udnahc.opentasks.data.model.RecordSyncState
@@ -7,6 +8,7 @@ import com.udnahc.opentasks.data.model.SyncOwner
 import com.udnahc.opentasks.data.sync.BaseSyncAdapter
 import com.udnahc.opentasks.data.sync.FirebaseRecord
 import com.udnahc.opentasks.data.sync.SyncPassContext
+import com.udnahc.opentasks.data.sync.TaskSyncJournal
 import com.udnahc.opentasks.data.sync.records.TaskCompletionRecord
 import com.udnahc.opentasks.data.sync.records.toTaskCompletion
 import com.udnahc.opentasks.data.sync.records.toTaskCompletionRecord
@@ -31,7 +33,8 @@ internal class TaskCompletionSyncAdapter(database: AppDatabase) :
                 local.isDeleted != row.isDeleted || local.isSynced && local.toTaskCompletionRecord() != row) malformed()
         }
         if (local?.isSynced != true) store(row, true)
-        check(states.replaceRecord(null, RecordSyncState(owner, collectionName, row.id, 1, snapshot(row))))
+        check(states.replaceRecord(null, RecordSyncState(owner, collectionName, row.id, 1, snapshot(row, owner.isPocketBase))))
+        TaskSyncJournal(database).refreshLinkedReviewOnConfirmedCredit(owner, row.taskId, row)
     }
 
     // Unconfirmed history belongs exclusively to the corresponding task transaction.

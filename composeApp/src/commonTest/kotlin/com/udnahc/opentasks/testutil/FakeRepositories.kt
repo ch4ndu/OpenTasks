@@ -290,11 +290,6 @@ class FakeAttachmentRepository(initialAttachments: List<Attachment> = emptyList(
         return inserted.size.toLong()
     }
 
-    override suspend fun update(attachment: Attachment) {
-        updated.add(attachment)
-        attachmentsFlow.update { attachments -> attachments.filterNot { it.id == attachment.id } + attachment }
-    }
-
     override suspend fun tombstone(id: String): Attachment? {
         val stored = getByIdAnyState(id) ?: return null
         if (stored.isDeleted) return stored
@@ -304,7 +299,8 @@ class FakeAttachmentRepository(initialAttachments: List<Attachment> = emptyList(
             syncState = AttachmentSyncState.LOCAL_ONLY,
             updatedAt = maxOf(localNow(), stored.updatedAt + 1),
         )
-        update(deleted)
+        updated.add(deleted)
+        attachmentsFlow.update { attachments -> attachments.map { if (it.id == deleted.id) deleted else it } }
         return deleted
     }
 

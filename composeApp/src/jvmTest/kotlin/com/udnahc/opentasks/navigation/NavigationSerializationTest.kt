@@ -49,7 +49,7 @@ class NavigationSerializationTest {
             ),
             Screen.EditTask(taskId = "task-id"),
             Screen.Settings,
-            Screen.Countdown,
+            Screen.Track,
             Screen.CreateCountdown(typeOrdinal = 1),
             Screen.CountdownDetail(countdownId = "countdown-id"),
             Screen.EditCountdown(countdownId = "other-countdown-id"),

@@ -15,7 +15,9 @@ import kotlinx.coroutines.test.runTest
 import kotlin.test.Test
 import kotlin.test.assertContains
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
 import kotlin.test.assertNotSame
+import kotlin.test.assertSame
 import kotlin.test.assertTrue
 
 @OptIn(ExperimentalCoroutinesApi::class)
@@ -38,6 +40,39 @@ class AccountEpochViewModelStoreOwnerTest : MainDispatcherRule() {
         assertTrue(accountAViewModel.wasCancelled)
         assertNotSame(accountAViewModel, accountBViewModel)
         accountBOwner.clear()
+    }
+
+    @Test
+    fun registryReusesSameEpochClearsOnChangeAndRetiresImmediatelyOnLogout() = runTest(dispatcher) {
+        val factory = viewModelFactory { initializer { ProbeViewModel() } }
+        val registry = AccountEpochStoreRegistry()
+
+        val ownerA = registry.ownerFor(7L)
+        val sameOwnerA = registry.ownerFor(7L)
+        assertSame(ownerA, sameOwnerA)
+
+        val vmA = ViewModelProvider.create(ownerA, factory)[ProbeViewModel::class]
+        vmA.startWork()
+        runCurrent()
+        assertFalse(vmA.wasCancelled)
+
+        // Terminal logout retires the retained epoch store immediately without waiting for next login.
+        registry.retireUnlessEpoch(null)
+        runCurrent()
+        assertTrue(vmA.wasCancelled)
+
+        val ownerB = registry.ownerFor(8L)
+        val vmB = ViewModelProvider.create(ownerB, factory)[ProbeViewModel::class]
+        vmB.startWork()
+        runCurrent()
+        assertFalse(vmB.wasCancelled)
+
+        // Switching directly to a newer epoch clears the previous owner.
+        val ownerC = registry.ownerFor(9L)
+        runCurrent()
+        assertTrue(vmB.wasCancelled)
+        assertNotSame(ownerB, ownerC)
+        registry.retireUnlessEpoch(null)
     }
 
     @Test

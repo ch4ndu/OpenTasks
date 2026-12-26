@@ -11,6 +11,8 @@ import com.udnahc.opentasks.data.auth.stalePocketBase
 import com.udnahc.opentasks.data.auth.wireString
 import com.udnahc.opentasks.data.sync.records.CategoryRecord
 import com.udnahc.opentasks.data.sync.records.CountdownRecord
+import com.udnahc.opentasks.data.sync.records.HabitCheckRecord
+import com.udnahc.opentasks.data.sync.records.HabitRecord
 import com.udnahc.opentasks.data.sync.records.NoteRecord
 import com.udnahc.opentasks.data.sync.records.TagRecord
 import com.udnahc.opentasks.data.sync.records.TaskCompletionRecord
@@ -116,6 +118,8 @@ internal class PocketBaseRecordGateway(
                 "notes" -> record.decode(NoteRecord.serializer())
                 "countdowns" -> record.decode(CountdownRecord.serializer())
                 "task_completions" -> record.decode(TaskCompletionRecord.serializer())
+                "habits" -> record.decode(HabitRecord.serializer())
+                "habit_checks" -> record.decode(HabitCheckRecord.serializer())
                 else -> malformed()
             }
             record

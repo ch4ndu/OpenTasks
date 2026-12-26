@@ -1,7 +1,6 @@
 package com.udnahc.opentasks.widget
 
 import androidx.compose.foundation.background
-import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -11,26 +10,20 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.Card
-import androidx.compose.material3.CardDefaults
-import androidx.compose.material3.CenterAlignedTopAppBar
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
-import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
-import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -41,11 +34,9 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
-import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.udnahc.opentasks.data.model.Category
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.withContext
+import com.udnahc.opentasks.ui.theme.OpenTasksTheme
 import opentasks.composeapp.generated.resources.Res
 import opentasks.composeapp.generated.resources.widget_click_go_to_list
 import opentasks.composeapp.generated.resources.widget_click_open_task
@@ -53,9 +44,10 @@ import opentasks.composeapp.generated.resources.widget_filter_all
 import opentasks.composeapp.generated.resources.widget_filter_next_7_days
 import opentasks.composeapp.generated.resources.widget_filter_today
 import opentasks.composeapp.generated.resources.widget_filter_tomorrow
-import opentasks.composeapp.generated.resources.widget_font_size_large
-import opentasks.composeapp.generated.resources.widget_font_size_normal
-import opentasks.composeapp.generated.resources.widget_font_size_small
+import opentasks.composeapp.generated.resources.widget_preview_date_sample
+import opentasks.composeapp.generated.resources.widget_preview_task_1
+import opentasks.composeapp.generated.resources.widget_preview_task_2
+import opentasks.composeapp.generated.resources.widget_preview_task_3
 import opentasks.composeapp.generated.resources.widget_setting_font_size
 import opentasks.composeapp.generated.resources.widget_setting_hide_due_date
 import opentasks.composeapp.generated.resources.widget_setting_hide_due_date_description
@@ -70,92 +62,66 @@ import opentasks.composeapp.generated.resources.widget_settings_title
 import opentasks.composeapp.generated.resources.widget_sort_by_date
 import opentasks.composeapp.generated.resources.widget_sort_by_name
 import opentasks.composeapp.generated.resources.widget_sort_by_priority
-import opentasks.composeapp.generated.resources.widget_theme_dark
-import opentasks.composeapp.generated.resources.widget_theme_light
-import opentasks.composeapp.generated.resources.widget_theme_system
 import org.jetbrains.compose.resources.stringResource
 
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun WidgetSettingsContent(
-    initialPreferences: WidgetPreferences,
-    onSave: (WidgetPreferences) -> Unit,
+    preferences: WidgetPreferences,
+    categories: List<Category>,
+    onThemeChange: (WidgetTheme) -> Unit,
+    onFontSizeChange: (WidgetFontSize) -> Unit,
+    onFilterChange: (WidgetFilterType, String?) -> Unit,
+    onSortByChange: (WidgetSortBy) -> Unit,
+    onHideDueDateChange: (Boolean) -> Unit,
+    onClickActionChange: (WidgetClickAction) -> Unit,
+    onSave: () -> Unit,
     onCancel: () -> Unit,
+    enabled: Boolean = true,
+    categoryNamesById: Map<String, String> = remember(categories) { categories.associate { it.id to it.name } },
+    saveFailed: Boolean = false,
 ) {
-    var theme by remember { mutableStateOf(initialPreferences.theme) }
-    var fontSize by remember { mutableStateOf(initialPreferences.fontSize) }
-    var filterType by remember { mutableStateOf(initialPreferences.filterType) }
-    var filterCategoryId by remember { mutableStateOf(initialPreferences.filterCategoryId) }
-    var sortBy by remember { mutableStateOf(initialPreferences.sortBy) }
-    var hideDueDate by remember { mutableStateOf(initialPreferences.hideDueDate) }
-    var onClickAction by remember { mutableStateOf(initialPreferences.onClickAction) }
+    val dimens = OpenTasksTheme.dimens
+    val theme = preferences.theme
+    val fontSize = preferences.fontSize
+    val filterType = preferences.filterType
+    val filterCategoryId = preferences.filterCategoryId
+    val sortBy = preferences.sortBy
+    val hideDueDate = preferences.hideDueDate
+    val onClickAction = preferences.onClickAction
 
-    var categories by remember { mutableStateOf(emptyList<Category>()) }
-
-    LaunchedEffect(Unit) {
-        val loadedCategories = withContext(Dispatchers.IO) {
-            WidgetDataProvider().getCategories()
-        }
-        categories = loadedCategories
-        if (filterType == WidgetFilterType.CATEGORY &&
-            loadedCategories.none { it.id == filterCategoryId }
-        ) {
-            filterType = WidgetFilterType.ALL
-            filterCategoryId = null
-        }
+    val themeOptions = rememberWidgetThemeOptions()
+    val fontSizeOptions = rememberWidgetFontSizeOptions()
+    val sortDateLabel = WidgetSortBy.DATE.displayName()
+    val sortPriorityLabel = WidgetSortBy.PRIORITY.displayName()
+    val sortNameLabel = WidgetSortBy.NAME.displayName()
+    val sortByOptions = remember(sortDateLabel, sortPriorityLabel, sortNameLabel) {
+        listOf(
+            WidgetSortBy.DATE.name to sortDateLabel,
+            WidgetSortBy.PRIORITY.name to sortPriorityLabel,
+            WidgetSortBy.NAME.name to sortNameLabel,
+        )
+    }
+    val clickOpenTaskLabel = WidgetClickAction.OPEN_TASK.displayName()
+    val clickGoToListLabel = WidgetClickAction.GO_TO_LIST.displayName()
+    val clickActionOptions = remember(clickOpenTaskLabel, clickGoToListLabel) {
+        listOf(
+            WidgetClickAction.OPEN_TASK.name to clickOpenTaskLabel,
+            WidgetClickAction.GO_TO_LIST.name to clickGoToListLabel,
+        )
     }
 
-    val accentColor = Color(0xFF4D9EFF)
-    val surfaceColor = Color(0xFF1E1E1E)
-    val cardColor = Color(0xFF2A2A2A)
-
     Scaffold(
-        containerColor = surfaceColor,
+        containerColor = MaterialTheme.colorScheme.background,
         topBar = {
-            CenterAlignedTopAppBar(
-                title = {
-                    Text(
-                        text = stringResource(Res.string.widget_settings_title),
-                        style = MaterialTheme.typography.titleMedium,
-                        color = Color.White,
-                    )
-                },
-                navigationIcon = {
-                    IconButton(onClick = onCancel) {
-                        Text(
-                            text = "\u2715",
-                            color = Color.White,
-                            fontSize = 20.sp,
-                        )
-                    }
-                },
-                actions = {
-                    IconButton(onClick = {
-                        onSave(
-                            WidgetPreferences(
-                                widgetId = initialPreferences.widgetId,
-                                theme = theme,
-                                fontSize = fontSize,
-                                filterType = filterType,
-                                filterCategoryId = filterCategoryId,
-                                sortBy = sortBy,
-                                hideDueDate = hideDueDate,
-                                onClickAction = onClickAction,
-                            )
-                        )
-                    }) {
-                        Text(
-                            text = "\u2713",
-                            color = accentColor,
-                            fontSize = 22.sp,
-                            fontWeight = FontWeight.Bold,
-                        )
-                    }
-                },
-                colors = TopAppBarDefaults.centerAlignedTopAppBarColors(
-                    containerColor = surfaceColor,
-                ),
-            )
+            Column {
+                WidgetSettingsTopBar(
+                    title = stringResource(Res.string.widget_settings_title),
+                    onCancel = onCancel,
+                    onSave = onSave,
+                    enabled = enabled,
+                )
+                if (saveFailed) WidgetSaveError()
+            }
         },
     ) { paddingValues ->
         Column(
@@ -163,93 +129,85 @@ fun WidgetSettingsContent(
                 .fillMaxSize()
                 .padding(paddingValues)
                 .verticalScroll(rememberScrollState())
-                .padding(horizontal = 16.dp),
+                .padding(horizontal = dimens.paddingXLarge),
         ) {
-            // Widget Preview
             WidgetPreviewSection(
                 theme = theme,
                 fontSize = fontSize,
                 filterType = filterType,
                 filterCategoryId = filterCategoryId,
                 hideDueDate = hideDueDate,
-                categories = categories,
+                categoryNamesById = categoryNamesById,
             )
 
-            Spacer(modifier = Modifier.height(16.dp))
+            Spacer(modifier = Modifier.height(dimens.spacerXLarge))
 
-            // Appearance Section
-            SectionHeader(title = stringResource(Res.string.widget_settings_section_appearance))
-            SettingsCard(cardColor = cardColor) {
-                DropdownSettingRow(
+            WidgetSettingsSectionHeader(title = stringResource(Res.string.widget_settings_section_appearance))
+            WidgetSettingsCard {
+                WidgetDropdownSettingRow(
                     label = stringResource(Res.string.widget_setting_theme),
                     currentValue = theme.displayName(),
-                    options = WidgetTheme.entries.map { it.name to it.displayName() },
-                    onSelect = { theme = WidgetTheme.valueOf(it) },
-                    accentColor = accentColor,
+                    options = themeOptions,
+                    onSelect = { onThemeChange(WidgetTheme.valueOf(it)) },
+                    enabled = enabled,
                 )
-                SettingsDivider()
-                DropdownSettingRow(
+                WidgetSettingsDivider()
+                WidgetDropdownSettingRow(
                     label = stringResource(Res.string.widget_setting_font_size),
                     currentValue = fontSize.displayName(),
-                    options = WidgetFontSize.entries.map { it.name to it.displayName() },
-                    onSelect = { fontSize = WidgetFontSize.valueOf(it) },
-                    accentColor = accentColor,
+                    options = fontSizeOptions,
+                    onSelect = { onFontSizeChange(WidgetFontSize.valueOf(it)) },
+                    enabled = enabled,
                 )
             }
 
-            Spacer(modifier = Modifier.height(16.dp))
+            Spacer(modifier = Modifier.height(dimens.spacerXLarge))
 
-            // Content Section
-            SectionHeader(title = stringResource(Res.string.widget_settings_section_content))
-            SettingsCard(cardColor = cardColor) {
+            WidgetSettingsSectionHeader(title = stringResource(Res.string.widget_settings_section_content))
+            WidgetSettingsCard {
                 FilterRow(
                     filterType = filterType,
                     filterCategoryId = filterCategoryId,
                     categories = categories,
-                    onFilterSelected = { type, catId ->
-                        filterType = type
-                        filterCategoryId = catId
-                    },
-                    accentColor = accentColor,
+                    categoryNamesById = categoryNamesById,
+                    onFilterSelected = onFilterChange,
+                    enabled = enabled,
                 )
-                SettingsDivider()
-                DropdownSettingRow(
+                WidgetSettingsDivider()
+                WidgetDropdownSettingRow(
                     label = stringResource(Res.string.widget_setting_sort_by),
                     currentValue = sortBy.displayName(),
-                    options = WidgetSortBy.entries.map { it.name to it.displayName() },
-                    onSelect = { sortBy = WidgetSortBy.valueOf(it) },
-                    accentColor = accentColor,
+                    options = sortByOptions,
+                    onSelect = { onSortByChange(WidgetSortBy.valueOf(it)) },
+                    enabled = enabled,
                 )
-                SettingsDivider()
+                WidgetSettingsDivider()
                 SwitchSettingRow(
                     label = stringResource(Res.string.widget_setting_hide_due_date),
                     description = stringResource(Res.string.widget_setting_hide_due_date_description),
                     checked = hideDueDate,
-                    onCheckedChange = { hideDueDate = it },
-                    accentColor = accentColor,
+                    onCheckedChange = onHideDueDateChange,
+                    enabled = enabled,
                 )
             }
 
-            Spacer(modifier = Modifier.height(16.dp))
+            Spacer(modifier = Modifier.height(dimens.spacerXLarge))
 
-            // Behavior Section
-            SectionHeader(title = stringResource(Res.string.widget_settings_section_behavior))
-            SettingsCard(cardColor = cardColor) {
-                DropdownSettingRow(
+            WidgetSettingsSectionHeader(title = stringResource(Res.string.widget_settings_section_behavior))
+            WidgetSettingsCard {
+                WidgetDropdownSettingRow(
                     label = stringResource(Res.string.widget_setting_on_task_click),
                     currentValue = onClickAction.displayName(),
-                    options = WidgetClickAction.entries.map { it.name to it.displayName() },
-                    onSelect = { onClickAction = WidgetClickAction.valueOf(it) },
-                    accentColor = accentColor,
+                    options = clickActionOptions,
+                    onSelect = { onClickActionChange(WidgetClickAction.valueOf(it)) },
+                    enabled = enabled,
                 )
             }
 
-            Spacer(modifier = Modifier.height(32.dp))
+            Spacer(modifier = Modifier.height(dimens.spacerXXLarge))
         }
     }
 }
-
-// -- Preview Section --
 
 @Composable
 private fun WidgetPreviewSection(
@@ -258,14 +216,11 @@ private fun WidgetPreviewSection(
     filterType: WidgetFilterType,
     filterCategoryId: String?,
     hideDueDate: Boolean,
-    categories: List<Category>,
+    categoryNamesById: Map<String, String>,
 ) {
-    val isDark = theme == WidgetTheme.DARK ||
-            (theme == WidgetTheme.SYSTEM && isSystemInDarkTheme())
-    val bgColor = if (isDark) Color(0xFF1E1E1E) else Color(0xFFF5F5F5)
-    val textColor = if (isDark) Color.White else Color.Black
-    val subtleColor = if (isDark) Color.Gray else Color.DarkGray
-    val dateColor = Color(0xFFC83C3C)
+    val dimens = OpenTasksTheme.dimens
+    val palette = rememberWidgetPreviewPalette(theme)
+    val dateColor = MaterialTheme.colorScheme.error
 
     val filterLabel = when (filterType) {
         WidgetFilterType.ALL -> stringResource(Res.string.widget_filter_all)
@@ -273,7 +228,7 @@ private fun WidgetPreviewSection(
         WidgetFilterType.TOMORROW -> stringResource(Res.string.widget_filter_tomorrow)
         WidgetFilterType.NEXT_7_DAYS -> stringResource(Res.string.widget_filter_next_7_days)
         WidgetFilterType.CATEGORY -> {
-            categories.find { it.id == filterCategoryId }?.name
+            filterCategoryId?.let(categoryNamesById::get)
                 ?: stringResource(Res.string.widget_filter_all)
         }
     }
@@ -284,58 +239,64 @@ private fun WidgetPreviewSection(
         WidgetFontSize.LARGE -> 16.sp
     }
 
-    val sampleTasks = listOf(
-        WidgetTask("1", "Review project proposal", "Today", isOverdue = false),
-        WidgetTask("2", "Prepare meeting agenda", "Tomorrow", isOverdue = false),
-        WidgetTask("3", "Update documentation", "Mar 28", isOverdue = false),
-    )
+    val task1 = stringResource(Res.string.widget_preview_task_1)
+    val task2 = stringResource(Res.string.widget_preview_task_2)
+    val task3 = stringResource(Res.string.widget_preview_task_3)
+    val todayLabel = stringResource(Res.string.widget_filter_today)
+    val tomorrowLabel = stringResource(Res.string.widget_filter_tomorrow)
+    val sampleDate = stringResource(Res.string.widget_preview_date_sample)
+    val sampleTasks = remember(task1, task2, task3, todayLabel, tomorrowLabel, sampleDate) {
+        listOf(
+            WidgetTask("1", task1, todayLabel, isOverdue = false),
+            WidgetTask("2", task2, tomorrowLabel, isOverdue = false),
+            WidgetTask("3", task3, sampleDate, isOverdue = false),
+        )
+    }
 
     Column(
         modifier = Modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(16.dp))
-            .background(bgColor)
-            .padding(12.dp),
+            .clip(RoundedCornerShape(dimens.cornerXLarge))
+            .background(palette.background)
+            .padding(dimens.paddingLarge),
     ) {
-        // Header
         Row(
             modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Text(
                 text = filterLabel,
-                color = textColor,
+                color = palette.text,
                 fontSize = textSizeSp,
                 fontWeight = FontWeight.Bold,
                 modifier = Modifier.weight(1f),
             )
             Text(
                 text = "+",
-                color = textColor,
+                color = palette.text,
                 fontSize = 20.sp,
                 fontWeight = FontWeight.Bold,
             )
         }
-        Spacer(modifier = Modifier.height(8.dp))
+        Spacer(modifier = Modifier.height(dimens.spacerMedium))
 
-        // Sample task rows
         sampleTasks.forEach { task ->
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(vertical = 4.dp),
+                    .padding(vertical = dimens.paddingSmall),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Text(
                     text = task.title,
-                    color = textColor,
+                    color = palette.text,
                     fontSize = textSizeSp,
                     modifier = Modifier.weight(1f),
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
                 if (!hideDueDate && task.dateLabel != null) {
-                    Spacer(modifier = Modifier.width(8.dp))
+                    Spacer(modifier = Modifier.width(dimens.spacerMedium))
                     Text(
                         text = task.dateLabel,
                         color = dateColor,
@@ -347,101 +308,16 @@ private fun WidgetPreviewSection(
     }
 }
 
-// -- Setting Card & Rows --
-
-@Composable
-private fun SectionHeader(title: String) {
-    Text(
-        text = title.uppercase(),
-        color = Color.Gray,
-        fontSize = 12.sp,
-        fontWeight = FontWeight.SemiBold,
-        modifier = Modifier.padding(start = 4.dp, bottom = 8.dp),
-        letterSpacing = 1.sp,
-    )
-}
-
-@Composable
-private fun SettingsCard(
-    cardColor: Color,
-    content: @Composable () -> Unit,
-) {
-    Card(
-        modifier = Modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(12.dp),
-        colors = CardDefaults.cardColors(containerColor = cardColor),
-    ) {
-        Column(modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp)) {
-            content()
-        }
-    }
-}
-
-@Composable
-private fun SettingsDivider() {
-    Box(
-        modifier = Modifier
-            .fillMaxWidth()
-            .height(0.5.dp)
-            .background(Color(0xFF3A3A3A)),
-    )
-}
-
-@Composable
-private fun DropdownSettingRow(
-    label: String,
-    currentValue: String,
-    options: List<Pair<String, String>>,
-    onSelect: (String) -> Unit,
-    accentColor: Color,
-) {
-    var expanded by remember { mutableStateOf(false) }
-
-    Box {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .clickable { expanded = true }
-                .padding(vertical = 14.dp),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Text(
-                text = label,
-                color = Color.White,
-                fontSize = 15.sp,
-            )
-            Text(
-                text = currentValue,
-                color = accentColor,
-                fontSize = 15.sp,
-            )
-        }
-        DropdownMenu(
-            expanded = expanded,
-            onDismissRequest = { expanded = false },
-        ) {
-            options.forEach { (key, display) ->
-                DropdownMenuItem(
-                    text = { Text(display) },
-                    onClick = {
-                        onSelect(key)
-                        expanded = false
-                    },
-                )
-            }
-        }
-    }
-}
-
 @Composable
 private fun FilterRow(
     filterType: WidgetFilterType,
     filterCategoryId: String?,
     categories: List<Category>,
+    categoryNamesById: Map<String, String>,
     onFilterSelected: (WidgetFilterType, String?) -> Unit,
-    accentColor: Color,
+    enabled: Boolean = true,
 ) {
+    val dimens = OpenTasksTheme.dimens
     var expanded by remember { mutableStateOf(false) }
 
     val currentLabel = when (filterType) {
@@ -450,7 +326,7 @@ private fun FilterRow(
         WidgetFilterType.TOMORROW -> stringResource(Res.string.widget_filter_tomorrow)
         WidgetFilterType.NEXT_7_DAYS -> stringResource(Res.string.widget_filter_next_7_days)
         WidgetFilterType.CATEGORY -> {
-            categories.find { it.id == filterCategoryId }?.name
+            filterCategoryId?.let(categoryNamesById::get)
                 ?: stringResource(Res.string.widget_filter_all)
         }
     }
@@ -459,24 +335,25 @@ private fun FilterRow(
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .clickable { expanded = true }
-                .padding(vertical = 14.dp),
+                .heightIn(min = dimens.minimumInteractiveTargetSize)
+                .clickable(enabled = enabled) { expanded = true }
+                .padding(vertical = dimens.paddingLarge),
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Text(
                 text = stringResource(Res.string.widget_setting_list_tag),
-                color = Color.White,
-                fontSize = 15.sp,
+                color = MaterialTheme.colorScheme.onSurface,
+                style = MaterialTheme.typography.bodyLarge,
             )
             Text(
                 text = currentLabel,
-                color = accentColor,
-                fontSize = 15.sp,
+                color = MaterialTheme.colorScheme.primary,
+                style = MaterialTheme.typography.bodyLarge,
             )
         }
         DropdownMenu(
-            expanded = expanded,
+            expanded = expanded && enabled,
             onDismissRequest = { expanded = false },
         ) {
             DropdownMenuItem(
@@ -526,53 +403,40 @@ private fun SwitchSettingRow(
     description: String,
     checked: Boolean,
     onCheckedChange: (Boolean) -> Unit,
-    accentColor: Color,
+    enabled: Boolean = true,
 ) {
+    val dimens = OpenTasksTheme.dimens
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(vertical = 10.dp),
+            .heightIn(min = dimens.minimumInteractiveTargetSize)
+            .padding(vertical = dimens.paddingMedium),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Column(modifier = Modifier.weight(1f)) {
             Text(
                 text = label,
-                color = Color.White,
-                fontSize = 15.sp,
+                color = MaterialTheme.colorScheme.onSurface,
+                style = MaterialTheme.typography.bodyLarge,
             )
             Text(
                 text = description,
-                color = Color.Gray,
-                fontSize = 12.sp,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                style = MaterialTheme.typography.bodySmall,
             )
         }
         Switch(
             checked = checked,
             onCheckedChange = onCheckedChange,
+            enabled = enabled,
             colors = SwitchDefaults.colors(
-                checkedThumbColor = Color.White,
-                checkedTrackColor = accentColor,
-                uncheckedThumbColor = Color.Gray,
-                uncheckedTrackColor = Color(0xFF3A3A3A),
+                checkedThumbColor = MaterialTheme.colorScheme.onPrimary,
+                checkedTrackColor = MaterialTheme.colorScheme.primary,
+                uncheckedThumbColor = MaterialTheme.colorScheme.onSurfaceVariant,
+                uncheckedTrackColor = MaterialTheme.colorScheme.surfaceVariant,
             ),
         )
     }
-}
-
-// -- Display name extensions --
-
-@Composable
-private fun WidgetTheme.displayName(): String = when (this) {
-    WidgetTheme.DARK -> stringResource(Res.string.widget_theme_dark)
-    WidgetTheme.LIGHT -> stringResource(Res.string.widget_theme_light)
-    WidgetTheme.SYSTEM -> stringResource(Res.string.widget_theme_system)
-}
-
-@Composable
-private fun WidgetFontSize.displayName(): String = when (this) {
-    WidgetFontSize.SMALL -> stringResource(Res.string.widget_font_size_small)
-    WidgetFontSize.NORMAL -> stringResource(Res.string.widget_font_size_normal)
-    WidgetFontSize.LARGE -> stringResource(Res.string.widget_font_size_large)
 }
 
 @Composable

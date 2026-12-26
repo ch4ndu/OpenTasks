@@ -1,28 +1,53 @@
 import Foundation
+import OSLog
 import SwiftUI
 import UserNotifications
 import BackgroundTasks
 import ComposeApp
 
+private let backgroundSyncLogger = Logger(
+    subsystem: "com.udnahc.opentasks",
+    category: "BackgroundSync"
+)
+
 private final class BackgroundSyncExecution {
     private let task: BGAppRefreshTask
+    private let scheduleNextSync: () -> Bool
     private let lock = NSLock()
     private var handle: BackgroundSyncHandle?
+    private var isStarted = false
     private var isFinished = false
     private var isExpired = false
 
-    init(task: BGAppRefreshTask) {
+    init(task: BGAppRefreshTask, scheduleNextSync: @escaping () -> Bool) {
         self.task = task
+        self.scheduleNextSync = scheduleNextSync
     }
 
     func start() {
-        let newHandle = BackgroundSyncHelper.shared.performSync { [self] success in
-            finish(success: success.boolValue)
+        lock.lock()
+        if isExpired || isFinished {
+            lock.unlock()
+            completeOnce(success: false)
+            return
         }
+        isStarted = true
+        lock.unlock()
+
+        let newHandle = BackgroundSyncHelper.shared.performSync(
+            onActiveBoundary: { [self] in
+                KotlinBoolean(bool: scheduleNextIfNotExpired())
+            },
+            completion: { [self] success in
+                // Kotlin's invokeOnCompletion fires only after sync AND any NonCancellable
+                // reminder rollback callbacks finish. Force false if expiration won.
+                completeOnce(success: success.boolValue)
+            }
+        )
 
         lock.lock()
         let shouldCancel = isExpired || isFinished
-        if !isFinished {
+        if !shouldCancel {
             handle = newHandle
         }
         lock.unlock()
@@ -32,6 +57,13 @@ private final class BackgroundSyncExecution {
         }
     }
 
+    private func scheduleNextIfNotExpired() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        guard !isExpired && !isFinished else { return false }
+        return scheduleNextSync()
+    }
+
     func expire() {
         lock.lock()
         guard !isFinished else {
@@ -39,25 +71,33 @@ private final class BackgroundSyncExecution {
             return
         }
         isExpired = true
+        let started = isStarted
         let runningHandle = handle
+        handle = nil
         lock.unlock()
 
-        runningHandle?.cancel()
-        finish(success: false)
+        if let runningHandle {
+            // Cancel outside the lock; Kotlin job completion calls completeOnce(false)
+            // after NonCancellable reminder rollback finishes.
+            runningHandle.cancel()
+        } else if !started {
+            completeOnce(success: false)
+        }
     }
 
-    private func finish(success: Bool) {
+    private func completeOnce(success: Bool) {
         lock.lock()
         guard !isFinished else {
             lock.unlock()
             return
         }
+        let finalSuccess = success && !isExpired
         isFinished = true
         handle = nil
         lock.unlock()
 
         task.expirationHandler = nil
-        task.setTaskCompleted(success: success)
+        task.setTaskCompleted(success: finalSuccess)
     }
 }
 
@@ -83,11 +123,19 @@ class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCenterDele
         BGTaskScheduler.shared.register(
             forTaskWithIdentifier: Self.syncTaskIdentifier,
             using: nil
-        ) { task in
-            self.handleSyncTask(task as! BGAppRefreshTask)
+        ) { [weak self] task in
+            guard let refreshTask = task as? BGAppRefreshTask else {
+                task.setTaskCompleted(success: false)
+                return
+            }
+            self?.handleSyncTask(refreshTask)
         }
 
-        scheduleNextSync()
+        MainViewControllerKt.setOnAccountBoundaryChanged { [weak self] _ in
+            self?.scheduleNextSyncForForegroundBoundary()
+        }
+
+        scheduleNextSyncIfActiveBoundary()
         return true
     }
 
@@ -100,17 +148,21 @@ class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCenterDele
         isActive = true
         SharedTaskPayloadKt.updateSharedTaskIntakeAppActive(isActive: true)
         SharedHandoffReceiver.enqueueScan()
-        NotificationBoundaryHelper.shared.currentBoundary { [weak self] accountId, boundaryEpochText in
-            guard let accountId = accountId,
-                  !accountId.isEmpty,
-                  let boundaryEpochText = boundaryEpochText,
-                  let boundaryEpoch = Int64(boundaryEpochText),
-                  boundaryEpoch > 0 else { return }
-            self?.removeOlderDeliveredRemindersPerEvent(
-                accountId: accountId,
-                boundaryEpoch: boundaryEpoch
-            )
-        }
+        NotificationBoundaryHelper.shared.runWithinActiveBoundary(
+            onActive: { [weak self] accountId, boundaryEpochText in
+                guard !accountId.isEmpty,
+                      let boundaryEpoch = Int64(boundaryEpochText),
+                      boundaryEpoch > 0 else { return }
+                self?.scheduleNextSync()
+                self?.removeOlderDeliveredRemindersPerEvent(
+                    accountId: accountId,
+                    boundaryEpoch: boundaryEpoch
+                )
+            },
+            onInactive: {
+                BGTaskScheduler.shared.cancel(taskRequestWithIdentifier: Self.syncTaskIdentifier)
+            }
+        )
     }
 
     func applicationWillResignActive(_ application: UIApplication) {
@@ -197,22 +249,47 @@ class AppDelegate: NSObject, UIApplicationDelegate, UNUserNotificationCenterDele
     }
 
     private func handleSyncTask(_ task: BGAppRefreshTask) {
-        scheduleNextSync()
-
-        let execution = BackgroundSyncExecution(task: task)
+        let execution = BackgroundSyncExecution(task: task) { [weak self] in
+            self?.scheduleNextSync() ?? false
+        }
         task.expirationHandler = {
             execution.expire()
         }
         execution.start()
     }
 
-    private func scheduleNextSync() {
+    private func scheduleNextSyncIfActiveBoundary() {
+        NotificationBoundaryHelper.shared.runWithinActiveBoundary(
+            onActive: { [weak self] _, _ in
+                _ = self?.scheduleNextSync()
+            },
+            onInactive: {
+                BGTaskScheduler.shared.cancel(taskRequestWithIdentifier: Self.syncTaskIdentifier)
+            }
+        )
+    }
+
+    private func scheduleNextSyncForForegroundBoundary() {
+        NotificationBoundaryHelper.shared.runWithinForegroundBoundary(
+            onActive: { [weak self] _, _ in
+                _ = self?.scheduleNextSync()
+            },
+            onInactive: {
+                BGTaskScheduler.shared.cancel(taskRequestWithIdentifier: Self.syncTaskIdentifier)
+            }
+        )
+    }
+
+    @discardableResult
+    private func scheduleNextSync() -> Bool {
         let request = BGAppRefreshTaskRequest(identifier: Self.syncTaskIdentifier)
         request.earliestBeginDate = Date(timeIntervalSinceNow: 2 * 60 * 60) // 2 hours
         do {
             try BGTaskScheduler.shared.submit(request)
+            return true
         } catch {
-            print("Background sync scheduling failed")
+            backgroundSyncLogger.error("Failed to schedule background sync task: \(error.localizedDescription, privacy: .public)")
+            return false
         }
     }
 

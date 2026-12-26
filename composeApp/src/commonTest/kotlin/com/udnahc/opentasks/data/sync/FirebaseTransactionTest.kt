@@ -76,7 +76,7 @@ class FirebaseTransactionTest {
                 mapOf(tag to mapOf("id" to JsonPrimitive(tag.id)))
             }
             assertEquals(mapOf("tags/a" to 1L), revisions)
-            assertEquals(8, queries)
+            assertEquals(10, queries)
         }
     }
 

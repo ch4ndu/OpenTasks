@@ -23,7 +23,10 @@ class SyncOwnerConverter {
     fun decode(value: String): SyncOwner = Json.decodeFromString(value)
 }
 
-internal val syncStateJson = Json { encodeDefaults = true }
+internal val syncStateJson = Json {
+    encodeDefaults = true
+    ignoreUnknownKeys = true
+}
 
 // An uncertain attempt can outlive the local edit that started it.
 @Entity(tableName = "record_sync_state", primaryKeys = ["owner", "collection", "id"])

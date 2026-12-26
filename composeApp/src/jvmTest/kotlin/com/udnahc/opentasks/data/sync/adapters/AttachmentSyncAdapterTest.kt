@@ -98,10 +98,10 @@ class AttachmentSyncAdapterTest {
         databaseFile.delete()
     }
 
-    private fun metadata(version: String, importId: String? = null): String {
+    private fun metadata(version: String, importId: String? = null, generation: String = "123"): String {
         val reservation = importId?.let { ""","importId":"$it"""" }.orEmpty()
         return """{"bucket":"test-project.firebasestorage.app","name":"users/owner/attachments/image/$version",
-            "contentType":"image/jpeg","size":"4","generation":"123","metadata":{"taskId":"task"$reservation}}"""
+            "contentType":"image/jpeg","size":"4","generation":"$generation","metadata":{"taskId":"task"$reservation}}"""
     }
 
     private fun parent(deleted: Boolean = false, importId: String? = null): String {
@@ -596,7 +596,7 @@ class AttachmentSyncAdapterTest {
                         respond("", HttpStatusCode.NoContent)
                     }
                 }
-                present -> respond(metadata(version).replace("123", generation))
+                present -> respond(metadata(version, generation = generation))
                 else -> respond(missing, HttpStatusCode.NotFound)
             }
         }.use { client ->

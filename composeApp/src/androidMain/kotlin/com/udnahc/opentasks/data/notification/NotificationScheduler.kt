@@ -291,7 +291,7 @@ actual class NotificationScheduler(
         boundary: AccountBoundary,
     ): android.app.Notification {
         val tapIntent = context.appComponentIntent(MAIN_ACTIVITY_CLASS).apply {
-            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
+            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP
             data = pendingIntentUri(identity.semanticKey, ROLE_ONGOING_TAP)
             putExtra(EXTRA_TASK_ID, identity.eventId)
             putExtra(EXTRA_SEMANTIC_KEY, identity.semanticKey)

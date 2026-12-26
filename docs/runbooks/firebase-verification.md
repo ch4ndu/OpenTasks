@@ -1,18 +1,22 @@
+[Provider operations](../engineering/operations.md) / Firebase
+
 # Firebase setup and end-to-end checks
 
-Use a disposable project, clean installation profiles and synthetic data. Keep existing OpenTasks installations and PocketBase data intact. These checks remain open until someone exercises them against the actual services.
+Use a disposable project, clean installation profiles and synthetic data. Preserve existing installations and backups. These are pending live checks. See the [Firebase setup walkthrough](../user-guide/sync/firebase-setup.md) for console steps and the [shared sync contract](../features/common/sync-and-storage.md) for expected behavior.
+
+**Before upgrading clients to habits**, preserve the existing rules and back up Firestore records and Storage objects together. Keep their original account IDs. Publish the current [Firestore rules](../../firebase/firestore.rules). Older rules reject the two habit collections, which can block initial sign-in as well as sync. Verify access with the updated clients before rollout.
 
 ## Prepare the project
 
-1. In the [Firebase console](https://console.firebase.google.com/), create a project. Enable Email/Password under Authentication. Create two disposable users, A and B. Keep their passwords out of build files, logs and source control.
-2. Create the default Cloud Firestore database in Native mode and the default Cloud Storage bucket. Start locked. Enable [Blaze billing for Cloud Storage](https://firebase.google.com/docs/storage/faqs-storage-changes-announced-sept-2024), review costs and choose locations before provisioning. Grant the Storage service permission to read Firestore for rule evaluation when prompted.
-3. Publish [Firestore rules](../../firebase/firestore.rules) and [Storage rules](../../firebase/storage.rules) for this test project. Apply the [index configuration](../../firebase/firestore.indexes.json). Stop on any rule compilation or permission error. Leave both users’ data namespaces empty for the app. Do not seed profile documents by hand.
-4. Choose **Connect a backend → Firebase** on each device. Use the same project and bucket. Check [client key restrictions](https://firebase.google.com/docs/projects/api-keys) for email sign-in, account lookup and token renewal on every target. Do not use service account credentials.
-5. Build from the same revision on Desktop, Android and iOS. Test Local only separately with the three settings absent. Keep a record of the revision, OS, build type and each result, with secrets and personal data omitted.
+1. Review [Blaze billing for Cloud Storage](https://firebase.google.com/docs/storage/faqs-storage-changes-announced-sept-2024), costs and locations before provisioning. Create a test project in the [Firebase console](https://console.firebase.google.com/). Enable Email/Password under Authentication. Create disposable users A and B. Keep passwords out of builds, logs and source control.
+2. Enable the required billing plan. Create the default Cloud Firestore database in Native mode and the default Cloud Storage bucket. Start with access locked.
+3. Publish the [Firestore rules](../../firebase/firestore.rules) and [Storage rules](../../firebase/storage.rules). Grant Storage permission to read Firestore for rule evaluation when prompted. Apply all nine [single-field index exemptions](../../firebase/firestore.indexes.json) across tasks, notes and countdowns. Stop on compilation, publishing or permission errors. Leave both users’ data empty. The app creates the account markers.
+4. Check [client key restrictions](https://firebase.google.com/docs/projects/api-keys) for email sign-in, account lookup and token renewal on every target. Use the same project and bucket on each device.
+5. Build from the same revision on Desktop, Android and iOS. Test **Get started** offline on a separate profile without client settings. Record the revision, OS, build type and results without secrets or personal data.
 
 ## Enter settings
 
-Copy the project ID, Web API key and default storage bucket from the operator. Use the actual bucket without `gs://`. Both `.appspot.com` and `.firebasestorage.app` are supported. Choose **Import Firebase JSON** for a UTF-8 `google-services.json` with one distinct client key or a file like this one (256 KiB maximum). Replace the example values.
+On each clean profile, choose **Connect a backend → Firebase**. Enter **Project ID**, **Web API key** and **Default storage bucket**. The bucket must be the project ID followed by `.appspot.com` or `.firebasestorage.app`, without `gs://`. Alternatively, **Import Firebase JSON** accepts UTF-8 files up to 256 KiB. Use a `google-services.json` with one distinct client key or replace the example values in this three-field file.
 
 ```json
 {
@@ -22,11 +26,13 @@ Copy the project ID, Web API key and default storage bucket from the operator. U
 }
 ```
 
-Review the editable values, choose **Continue**, then sign in. No rebuild or country setting is needed. The app saves the verified client settings locally. Never supply an administrator key, password or service account file as configuration. To repair a previous build or rotated key, use the same project, bucket and account. Test an incorrect project and verify the original library stays protected.
+Review the values and choose **Continue**, then **Sign in** with an ordinary test account. No rebuild is needed. The app saves verified client settings locally. Never supply an administrator key, password or service account file as configuration. To repair a previous build or rotated key, use the same project, bucket and account. Test an incorrect project and verify the original library stays protected. See [connect to Firebase](../user-guide/sync/firebase-connect.md).
 
 ## Exercise two devices
 
-Use two clean profiles signed in as A. Let the initial sync finish on each. For each offline edit, start from a task both devices have already received. Disconnect the phone before the first change. Sync Desktop before reconnecting the phone. Repeat the conflict checks in the reverse order and in both interface modes.
+Use two clean profiles signed in as A. Let the initial sync finish on each. Use **Settings → Sync → Sync** to request a pass. **Connected** alone cannot establish image transfer. Open the image on the receiving device.
+
+For each offline edit, start from a task both devices have already received. Disconnect the phone before the first change. Sync Desktop before reconnecting the phone. Repeat the conflict checks in the reverse order and in both interface modes.
 
 | Action | Expected observation |
 |---|---|
@@ -45,12 +51,13 @@ Use two clean profiles signed in as A. Let the initial sync finish on each. For 
 | Delete on Desktop and edit the title offline on the phone. | The task stays deleted. Dismiss the banner, restart and open Settings → Sync → Review changes. Cancel Save as new task, then retry and save. Exactly one new task appears with the edited title and retained images. Repeat with a second task and confirm Discard edit. |
 | Rename a completed task while reopening it offline, then delete it before reconnecting. | After sync and restart, expect no review, no pending edits and one original completion. Repeat with a competing rename on the other device. Both titles should be recoverable and the task should stay deleted. |
 | Complete one recurring occurrence on both devices. | One history entry and one advance. Reopen and complete a nonrecurring task again to check distinct history. |
-| Edit a list, tag, task-tag link, note and countdown. Delete a task with an image. | Each collection converges. The deleted task stays hidden, its history remains, and cleanup removes the obsolete object. |
+| On the phone, edit a note and a countdown. Use **Settings → Import from .ics file** to import a new calendar event. Attach an image to the imported task and mark it Done. Sync both devices and check Desktop before deleting the task on the phone. Sync both again. | Desktop shows both edits and the task in **Calendar Imports**. Open its image. Inspect Desktop’s Room database read-only. The `task_tags` row linking the task to **Imported** changes from `isDeleted = 0` before deletion to `isDeleted = 1` afterward. The list and tag remain. The task stays hidden, its logbook entry remains and cleanup removes the remote image. |
+| Add checks for the same habit offline on both devices. Sync, then delete the habit on one while the other adds another check offline. | Both independent checks survive the first sync. After deletion the habit and its checks stay hidden. Other records still sync. |
 | Sign out or switch with pending work. Retry after resolving and syncing. | Pending work blocks the transition. After switching to B, no A data appears in the app, files, widgets or reminders. Stale taps cannot modify B. |
 
 ## Test a local library
 
-Use a clean Local only profile with a task, note and image. Try connecting to populated A. Verify that A receives zero writes and the local profile still holds all its content. Try an empty account. Confirm the upload on one device while a second device attempts a competing upload. Only one can reserve the account. Interrupt the winner during transfer and restart it. Verify each record and file once, then sign in on another device. Follow [import recovery](firebase-import-recovery.md) if setup stops.
+Use a clean Local only profile with a task, note, image, habit and check. Try connecting to populated A. Verify that A receives zero writes and the local profile still holds all its content. Try an empty account. Confirm the upload on one device while a second device attempts a competing upload. Only one can reserve the account. Interrupt the winner during transfer and restart it. Verify the ten collection counts, each record and the image bytes, then sign in on another device. Follow [upload recovery](firebase-import-recovery.md) if setup stops.
 
 ## Release checks
 
@@ -74,3 +81,5 @@ Use a clean Local only profile with a task, note and image. Try connecting to po
 - Repeat the relevant checks on packaged macOS, Windows MSI and Linux Deb builds. Check Android widgets, notifications and scheduled sync, iOS background refresh and share intake, and Desktop resume.
 
 Stop rollout on an access leak, data loss, unintended resurrection, duplicate completion, unsafe recovery or unsupported target. Keep both original and test stores available for diagnosis.
+
+Complete the [shared provider release checks](sync-provider-verification.md) before distribution.

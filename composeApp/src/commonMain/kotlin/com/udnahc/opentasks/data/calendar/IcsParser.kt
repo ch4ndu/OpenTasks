@@ -44,12 +44,8 @@ object IcsParser {
                     i++
                 }
                 val direct = directProperties(eventLines)
-                val event = parseVEvent(direct, calendarName)
-                val historical = if (direct.size == eventLines.size && calendarName == historicalName) {
-                    event
-                } else {
-                    parseVEvent(eventLines, historicalName)
-                }
+                val event = parseVEvent(direct, calendarName, legacyUnescape = false)
+                val historical = parseVEvent(eventLines, historicalName, legacyUnescape = true)
                 if (event == null) {
                     // A nested alarm could supply a formerly required title or start.
                     if (historical != null) precedingSkipped.add(historical)
@@ -109,8 +105,10 @@ object IcsParser {
 
     private fun parseVEvent(
         lines: List<String>,
-        calendarName: String
+        calendarName: String,
+        legacyUnescape: Boolean = false,
     ): CalendarEvent? {
+        val decodeText: (String) -> String = if (legacyUnescape) ::unescapeIcsLegacy else ::unescapeIcs
         var uid = ""
         var summary = ""
         var description = ""
@@ -133,11 +131,11 @@ object IcsParser {
 
             when (propertyName) {
                 "UID" -> uid = value.trim()
-                "SUMMARY" -> summary = unescapeIcs(value)
-                "DESCRIPTION" -> description = unescapeIcs(value)
+                "SUMMARY" -> summary = decodeText(value)
+                "DESCRIPTION" -> description = decodeText(value)
                 "DTSTART" -> dtStart = parseDateTime(value.trim(), params)
                 "DTEND" -> dtEnd = parseDateTime(value.trim(), params)
-                "LOCATION" -> location = unescapeIcs(value)
+                "LOCATION" -> location = decodeText(value)
                 "URL" -> url = value.trim()
                 "STATUS" -> status = value.trim().lowercase().replaceFirstChar { it.uppercase() }
                 "ORGANIZER" -> {
@@ -316,12 +314,36 @@ object IcsParser {
         )
     }
 
-    private fun unescapeIcs(value: String): String {
-        return value
-            .replace("\\n", "\n")
+    private fun unescapeIcsLegacy(value: String): String =
+        value.replace("\\n", "\n")
             .replace("\\N", "\n")
             .replace("\\,", ",")
             .replace("\\;", ";")
             .replace("\\\\", "\\")
+
+    private fun unescapeIcs(value: String): String {
+        if ('\\' !in value) return value
+        val sb = StringBuilder(value.length)
+        var i = 0
+        while (i < value.length) {
+            val ch = value[i]
+            if (ch == '\\' && i + 1 < value.length) {
+                when (val next = value[i + 1]) {
+                    'n', 'N' -> sb.append('\n')
+                    ',' -> sb.append(',')
+                    ';' -> sb.append(';')
+                    '\\' -> sb.append('\\')
+                    else -> {
+                        sb.append(ch)
+                        sb.append(next)
+                    }
+                }
+                i += 2
+            } else {
+                sb.append(ch)
+                i += 1
+            }
+        }
+        return sb.toString()
     }
 }

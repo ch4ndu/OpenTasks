@@ -38,6 +38,30 @@ val LightSurfaceVariant = Color(0xFFEEEEEE)
 val OnLightBackground = Color(0xFF1A1A1A)
 val OnLightSurfaceVariant = Color(0xFF757575)
 
+// Reimagined Dark theme
+val ReimaginedDarkPrimary = Color(0xFFB6C7FF)
+val ReimaginedDarkOnPrimary = Color(0xFF122858)
+val ReimaginedDarkPrimaryContainer = Color(0xFF27365C)
+val ReimaginedDarkOnPrimaryContainer = Color(0xFFDDE5FF)
+val ReimaginedDarkBackground = Color(0xFF111318)
+val ReimaginedDarkSurface = Color(0xFF191C23)
+val ReimaginedDarkSurfaceVariant = Color(0xFF222734)
+val ReimaginedDarkOnSurface = Color(0xFFE5E8F2)
+val ReimaginedDarkOnSurfaceVariant = Color(0xFFAEB7CA)
+
+// Reimagined Light theme
+val ReimaginedLightPrimary = Color(0xFF3555AB)
+val ReimaginedLightPrimaryContainer = Color(0xFFE5EBFF)
+val ReimaginedLightOnPrimaryContainer = Color(0xFF2D4685)
+val ReimaginedLightBackground = Color(0xFFF6F7FB)
+val ReimaginedLightSurfaceVariant = Color(0xFFEDF0F8)
+val ReimaginedLightOnSurface = Color(0xFF202534)
+val ReimaginedLightOnSurfaceVariant = Color(0xFF596174)
+
+// Kanban status colors
+val KanbanInProgressOrange = Color(0xFFFF9800)
+val KanbanDoneGreen = Color(0xFF4CAF50)
+
 // ── Shared priority color mapping ──────────────────────────────────────────
 
 fun priorityColor(priority: TaskPriority): Color = when (priority) {
@@ -49,6 +73,6 @@ fun priorityColor(priority: TaskPriority): Color = when (priority) {
 
 fun kanbanStatusColor(status: com.udnahc.opentasks.data.model.TaskStatus): Color = when (status) {
     com.udnahc.opentasks.data.model.TaskStatus.TODO -> PrimaryBlue
-    com.udnahc.opentasks.data.model.TaskStatus.IN_PROGRESS -> Color(0xFFFF9800)
-    com.udnahc.opentasks.data.model.TaskStatus.DONE -> Color(0xFF4CAF50)
+    com.udnahc.opentasks.data.model.TaskStatus.IN_PROGRESS -> KanbanInProgressOrange
+    com.udnahc.opentasks.data.model.TaskStatus.DONE -> KanbanDoneGreen
 }

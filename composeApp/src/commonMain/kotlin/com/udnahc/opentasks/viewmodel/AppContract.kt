@@ -4,6 +4,8 @@ import com.udnahc.opentasks.SharedTaskPayload
 
 sealed interface AppIntent {
     data object TriggerSync : AppIntent
+    data class TrackSharedTaskReview(val reviewId: Long) : AppIntent
+    data class CompleteSharedTaskReview(val reviewId: Long) : AppIntent
 
     sealed interface SharedIcs : AppIntent
     data class RequestSharedIcsImport(val payload: SharedTaskPayload) : SharedIcs

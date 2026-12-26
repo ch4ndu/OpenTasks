@@ -50,9 +50,10 @@ class WeeklyReviewViewModel(
     private val pending = MutableStateFlow<Set<String>>(emptySet())
     val pendingIds = pending.asStateFlow()
     private fun failed() = failures.publish(TaskMutationFailureReason.OPERATION_FAILED)
+    private fun boundaryChanged() = failures.publish(TaskMutationFailureReason.BOUNDARY_CHANGED)
     private val completion = TaskCompletionHandler(
         toggle, viewModelScope, boundary, launcher::launch,
-        onMutationBoundaryRejected = ::failed,
+        onMutationBoundaryRejected = ::boundaryChanged,
         onMutationFailure = { failed() },
         onMutationRejected = ::failed,
     )
@@ -114,7 +115,7 @@ class WeeklyReviewViewModel(
         launcher.launch(
             onBoundaryRejected = {
                 release()
-                failed()
+                boundaryChanged()
             },
             onFailure = { failed() },
         ) {

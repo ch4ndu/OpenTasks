@@ -28,6 +28,7 @@ import com.udnahc.opentasks.data.model.NotifyBeforeUnit
 import com.udnahc.opentasks.domain.usecase.task.TaskReminderEligibilityUseCase
 import com.udnahc.opentasks.ui.screens.CreateTaskContent
 import com.udnahc.opentasks.ui.screens.clickLabel
+import com.udnahc.opentasks.ui.screens.initialTaskEditorDateState
 import com.udnahc.opentasks.ui.screens.toTaskFormData
 import com.udnahc.opentasks.ui.theme.OpenTasksTheme
 import com.udnahc.opentasks.data.model.Countdown
@@ -759,9 +760,10 @@ class FormViewModelTest : MainDispatcherRule() {
 
     @Test
     fun recurringFormCompletionRetainsFailedImagesAndDraftAfterCoreMutation() = runTest(dispatcher) {
-        val deadline = 1_778_918_400_000L
+        val deadline = computeLocalMillis(2026, 5, 4, 9)
+        val end = computeLocalMillis(2026, 5, 4, 10)
         val task = testTask(id = "recurring-image", deadline = deadline, recurrenceType = RecurrenceType.DAILY)
-            .copy(dateReminders = " 37,60 ", notifyBeforeValue = 2, notifyBeforeUnit = NotifyBeforeUnit.MONTHS)
+            .copy(endDeadline = end, dateReminders = " 37,60 ", notifyBeforeValue = 2, notifyBeforeUnit = NotifyBeforeUnit.MONTHS)
         val repository = FakeTaskRepository(listOf(task))
         val storage = FakeAttachmentFileStorage().apply {
             storePickedImageError = IllegalStateException("image storage unavailable")
@@ -771,6 +773,7 @@ class FormViewModelTest : MainDispatcherRule() {
             title = "Updated",
             content = "",
             deadline = deadline,
+            endDeadline = end,
             recurrence = RecurrenceType.DAILY,
             status = TaskStatus.DONE,
             remindersEdited = false,
@@ -794,20 +797,34 @@ class FormViewModelTest : MainDispatcherRule() {
         assertEquals(deadline + MILLIS_PER_DAY, repository.tasks.single().deadline)
         assertTrue(viewModel.onIntent(TaskFormIntent.ConsumeSaveEvent(failed)))
         val writes = repository.mutateExistingCalls
-        viewModel.onIntent(TaskFormIntent.SaveExistingTask(task.id, form))
+        val editor = assertNotNull(viewModel.uiState.value.imageRetry).editorForm
+        viewModel.onIntent(TaskFormIntent.SaveExistingTask(task.id, editor))
         advanceUntilIdle()
         assertEquals(writes, repository.mutateExistingCalls)
         val retried = assertIs<TaskFormSaveEvent.ImagesFailed>(viewModel.uiState.value.saveEvent)
         assertFalse(viewModel.onIntent(TaskFormIntent.ConsumeSaveEvent(failed)))
         assertTrue(viewModel.onIntent(TaskFormIntent.ConsumeSaveEvent(retried)))
+        val retry = assertNotNull(viewModel.uiState.value.imageRetry)
+        val dates = initialTaskEditorDateState(retry.editorForm, 0, 0, 0)
+        val earlier = dates.selectStartTime(8, 0)
+        val changedStart = retry.updateAfterCommit(retry.editorForm.copy(
+            deadline = earlier.deadline, endDeadline = earlier.endDeadline,
+        ))
+        assertEquals(computeLocalMillis(2026, 5, 5, 8), changedStart.deadline)
+        assertEquals(computeLocalMillis(2026, 5, 5, 10), changedStart.endDeadline)
+        val later = dates.selectEndTime(11, 0)
+        assertTrue(later.isValidRange())
         storage.storePickedImageError = null
-        viewModel.onIntent(TaskFormIntent.SaveExistingTask(task.id, form.copy(title = "After completion")))
+        viewModel.onIntent(TaskFormIntent.SaveExistingTask(task.id, retry.editorForm.copy(
+            title = "After completion", deadline = later.deadline, endDeadline = later.endDeadline,
+        )))
         advanceUntilIdle()
         assertIs<TaskFormSaveEvent.Saved>(viewModel.uiState.value.saveEvent)
         assertTrue(viewModel.uiState.value.pendingImages.isEmpty())
         assertEquals("After completion", repository.tasks.single().title)
         assertEquals(TaskStatus.TODO, repository.tasks.single().status)
         assertEquals(deadline + MILLIS_PER_DAY, repository.tasks.single().deadline)
+        assertEquals(computeLocalMillis(2026, 5, 5, 11), repository.tasks.single().endDeadline)
     }
 
     @Test

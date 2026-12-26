@@ -16,8 +16,8 @@ class UpdateTaskAction(
     private val scheduleTaskRemindersAction: ScheduleTaskRemindersAction,
     private val rebuildReminderQueueAction: RebuildReminderQueueAction? = null,
     internal val accountBoundaryExecutor: AccountBoundaryExecutor? = null,
+    private val coordinator: TaskWriteCoordinator = TaskWriteCoordinator(repository),
 ) {
-    private val coordinator = TaskWriteCoordinator(repository)
 
     suspend operator fun invoke(
         taskId: String,
@@ -48,19 +48,8 @@ class UpdateTaskAction(
         log.d { "Updating task: $taskId" }
         val result = coordinator.write(taskId, intent)
         val reminderWarning = if (result.value is TaskWriteResult.Updated) {
-            if (rebuildReminderQueueAction != null) {
-                rebuildReminderQueueAction.afterRecordChangeResult(
-                    scheduleDirectly = { scheduleTaskRemindersAction(taskId) },
-                )
-            } else {
-                try {
-                    scheduleTaskRemindersAction(taskId)
-                    null
-                } catch (error: kotlinx.coroutines.CancellationException) {
-                    throw error
-                } catch (error: Exception) {
-                    error
-                }
+            runTaskReminderMaintenance(rebuildReminderQueueAction) {
+                scheduleTaskRemindersAction(taskId)
             }
         } else {
             null

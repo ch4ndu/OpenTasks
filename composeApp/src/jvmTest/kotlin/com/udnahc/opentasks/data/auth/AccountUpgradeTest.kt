@@ -6,6 +6,7 @@ import androidx.sqlite.driver.bundled.BundledSQLiteDriver
 import androidx.sqlite.execSQL
 import com.udnahc.opentasks.data.database.AppDatabase
 import com.udnahc.opentasks.data.database.MIGRATION_17_18
+import com.udnahc.opentasks.data.database.MIGRATION_18_19
 import com.udnahc.opentasks.data.model.RecordSyncState
 import com.udnahc.opentasks.data.model.SyncCheckpoint
 import com.udnahc.opentasks.data.model.SyncOwner
@@ -90,7 +91,7 @@ class AccountUpgradeTest {
 
     private fun open(file: File) = Room.databaseBuilder<AppDatabase>(name = file.absolutePath)
         .setDriver(BundledSQLiteDriver()).setJournalMode(RoomDatabase.JournalMode.TRUNCATE)
-        .addMigrations(MIGRATION_17_18).build()
+        .addMigrations(MIGRATION_17_18, MIGRATION_18_19).build()
 
     private fun createVersion17(file: File, variant: String) {
         val path = "schemas/com.udnahc.opentasks.data.database.AppDatabase/17.json"

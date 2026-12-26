@@ -219,8 +219,12 @@ fun AccountSessionState.authenticatedAccountOrNull(): AuthenticatedAccount? =
  * Stores only provider credentials and their non-secret boundary. Passwords are never represented by this
  * contract and are therefore never eligible for persistence.
  */
+enum class TokenStorageWarning {
+    OWNER_ONLY_FILE,
+}
+
 interface AuthTokenStore {
-    val storageWarning: String?
+    val storageWarning: TokenStorageWarning?
         get() = null
 
     suspend fun readActiveToken(): String?

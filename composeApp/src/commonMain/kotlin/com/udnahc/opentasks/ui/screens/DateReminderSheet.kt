@@ -37,6 +37,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import com.udnahc.opentasks.data.extensions.dayOfWeekIndex
 import com.udnahc.opentasks.data.model.StoredTaskRange
+import com.udnahc.opentasks.data.model.Task
 import com.udnahc.opentasks.data.model.RecurrenceType
 import com.udnahc.opentasks.ui.theme.OpenTasksTheme
 import com.udnahc.opentasks.ui.theme.PrimaryBlue
@@ -44,6 +45,7 @@ import com.udnahc.opentasks.ui.theme.minimumInteractiveTargetSize
 import kotlinx.coroutines.launch
 import kotlinx.datetime.DateTimeUnit
 import kotlinx.datetime.LocalDate
+import kotlinx.datetime.TimeZone
 import kotlinx.datetime.plus
 import opentasks.composeapp.generated.resources.Res
 import opentasks.composeapp.generated.resources.all_day
@@ -115,16 +117,17 @@ private fun DateReminderSheetContent(
                 )
             }
 
+            val accent = MaterialTheme.colorScheme.primary
             SecondaryTabRow(
                 selectedTabIndex = selectedTab,
                 modifier = Modifier.weight(1f),
                 containerColor = Color.Transparent,
-                contentColor = PrimaryBlue,
+                contentColor = accent,
                 indicator = {
                     if (selectedTab in 0..1) {
                         TabRowDefaults.SecondaryIndicator(
                             modifier = Modifier.tabIndicatorOffset(selectedTab),
-                            color = PrimaryBlue,
+                            color = accent,
                         )
                     }
                 },
@@ -136,7 +139,7 @@ private fun DateReminderSheetContent(
                     text = {
                         Text(
                             stringResource(Res.string.date),
-                            color = if (selectedTab == 0) PrimaryBlue else MaterialTheme.colorScheme.onSurfaceVariant,
+                            color = if (selectedTab == 0) accent else MaterialTheme.colorScheme.onSurfaceVariant,
                         )
                     },
                 )
@@ -146,7 +149,7 @@ private fun DateReminderSheetContent(
                     text = {
                         Text(
                             stringResource(Res.string.duration),
-                            color = if (selectedTab == 1) PrimaryBlue else MaterialTheme.colorScheme.onSurfaceVariant,
+                            color = if (selectedTab == 1) accent else MaterialTheme.colorScheme.onSurfaceVariant,
                         )
                     },
                 )
@@ -179,6 +182,8 @@ internal fun DateReminderEditor(
     currentDate: LocalDate,
     initialDate: TaskEditorDateState,
     storedRange: StoredTaskRange? = null,
+    opening: Task? = null,
+    zone: TimeZone = TimeZone.currentSystemDefault(),
     initialIsAllDay: Boolean,
     initialRecurrence: RecurrenceType,
     dateReminders: String,
@@ -216,11 +221,12 @@ internal fun DateReminderEditor(
 
     val durationDate = durationDraft.date
     val confirmedDate = if (duration && active.isAllDay) active.date.selectStartTime(0, 0) else active.date
+    val validRange = confirmedDate.isValidRange(storedRange, opening, zone)
     DateReminderSheetContent(
         selectedTab = if (duration) 1 else 0,
         onSelectedTabChange = { duration = it == 1 },
         onDismiss = onDismiss,
-        canConfirm = confirmedDate.deadline != null && confirmedDate.isValidRange(storedRange),
+        canConfirm = confirmedDate.deadline != null && validRange,
         onConfirm = { onConfirm(active.copy(date = confirmedDate), duration) },
         dateContent = {
             DateTabContent(
@@ -263,7 +269,7 @@ internal fun DateReminderEditor(
                     durationDraft = durationDraft.copy(reminders = emptySet(), remindersEdited = true)
                 },
             )
-            if (!confirmedDate.isValidRange(storedRange)) {
+            if (!validRange) {
                 Text(
                     text = stringResource(Res.string.task_date_range_invalid),
                     color = MaterialTheme.colorScheme.error,
@@ -454,21 +460,30 @@ private fun DurationTabContent(
 ) {
     val isToday = selectedDay == currentDate.dayOfMonth &&
             selectedMonth == currentDate.monthNumber && selectedYear == currentDate.year
-    val selectedDate = LocalDate(selectedYear, selectedMonth, selectedDay)
-    val endDate = selectedDate.plus(daySpan, DateTimeUnit.DAY)
+    val selectedDate = remember(selectedYear, selectedMonth, selectedDay, currentDate) {
+        if (selectedYear > 0 && selectedMonth in 1..12 && selectedDay in 1..31) {
+            runCatching { LocalDate(selectedYear, selectedMonth, selectedDay) }.getOrDefault(currentDate)
+        } else {
+            currentDate
+        }
+    }
+    val endDate = remember(selectedDate, daySpan) { selectedDate.plus(daySpan, DateTimeUnit.DAY) }
     val dateLabel = if (daySpan == 0) {
         durationDateLabel(selectedDate)
     } else {
         "${durationDateLabel(selectedDate)} – ${durationDateLabel(endDate)}"
     }
     val timeLabel = "${formatTime(startHour, startMinute)} - ${formatTime(endHour, endMinute)}"
-    val durationMinutes = durationMinutesForCivilSpan(
-        daySpan = daySpan,
-        startHour = startHour,
-        startMinute = startMinute,
-        endHour = endHour,
-        endMinute = endMinute,
-    )
+    val durationMinutes = remember(daySpan, startHour, startMinute, endHour, endMinute) {
+        durationMinutesForCivilSpan(
+            daySpan = daySpan,
+            startHour = startHour,
+            startMinute = startMinute,
+            endHour = endHour,
+            endMinute = endMinute,
+        )
+    }
+    val accent = MaterialTheme.colorScheme.primary
     val durationLabel = if (durationMinutes >= 60) {
         val h = durationMinutes / 60
         val m = durationMinutes % 60
@@ -507,7 +522,7 @@ private fun DurationTabContent(
                 Spacer(Modifier.height(dimens.spacerSmall))
                 Text(
                     dateLabel,
-                    color = PrimaryBlue,
+                    color = accent,
                     style = MaterialTheme.typography.bodyMedium,
                     fontWeight = FontWeight.Medium,
                 )
@@ -538,14 +553,14 @@ private fun DurationTabContent(
                 if (isAllDay) {
                     Text(
                         stringResource(Res.string.all_day),
-                        color = PrimaryBlue,
+                        color = accent,
                         style = MaterialTheme.typography.bodyMedium,
                         fontWeight = FontWeight.Medium,
                     )
                 } else {
                     Text(
                         timeLabel,
-                        color = PrimaryBlue,
+                        color = accent,
                         style = MaterialTheme.typography.bodyMedium,
                         fontWeight = FontWeight.Medium,
                     )
@@ -574,8 +589,8 @@ private fun DurationTabContent(
                 checked = isAllDay,
                 onCheckedChange = onAllDayChanged,
                 colors = SwitchDefaults.colors(
-                    checkedThumbColor = Color.White,
-                    checkedTrackColor = PrimaryBlue,
+                    checkedThumbColor = MaterialTheme.colorScheme.onPrimary,
+                    checkedTrackColor = accent,
                     uncheckedThumbColor = MaterialTheme.colorScheme.onSurfaceVariant,
                     uncheckedTrackColor = MaterialTheme.colorScheme.surfaceVariant,
                 ),
@@ -596,7 +611,7 @@ private fun DurationTabContent(
             icon = Res.drawable.ic_alarm,
             label = stringResource(Res.string.reminder),
             value = reminderLabel,
-            valueColor = if (hasReminders) PrimaryBlue else MaterialTheme.colorScheme.onSurfaceVariant,
+            valueColor = if (hasReminders) accent else MaterialTheme.colorScheme.onSurfaceVariant,
             onClick = onShowReminderDialog,
             trailingContent = {
                 if (hasReminders) {

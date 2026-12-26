@@ -1,37 +1,21 @@
+[Engineering Guide](../engineering/README.md) / Track
+
 # Countdowns
 
-## Overview
+**Track → Countdowns** shares its add controls with [Habits](habits.md). See [track dates and daily goals](../user-guide/track.md) for the walkthrough. In Reimagined, the list adapts between compact rows and a grid. Detail distinguishes the stored date from the occurrence currently on display.
 
-Reimagined presents countdowns as compact rows or an adaptive grid, with type filtering and a detail view showing the original date, effective occurrence, direction, recurrence, reminders, and visibility. Deletion requires confirmation and navigates away only after the existing mutation reports success. There is no deletion Undo. Classic remains available through Settings.
+## Occurrences and visibility
 
-Countdowns track days until or since important dates. They can represent holidays, birthdays, anniversaries, or general countdowns. Countdowns can appear on their own tab and in calendar views.
+`CountdownViewModel` combines the saved countdowns, type filter and local day. `projectCountdownOccurrence` derives the effective date from the original target.
 
-## User Flow
+- **Countdown** chooses the next occurrence on or after today. **Count Up** chooses the latest occurrence reached, or the original date if it is still ahead. A nonrecurring item keeps its original date.
+- Recurrence uses an estimated index and a bounded search of neighboring occurrences. Intervals below one use one. Monthly and yearly anchors clamp to the last valid day of each month without shifting the original anchor. A January 31 monthly event can return to March 31 after February.
+- **Show in Smart List** filters the Track list by the next upcoming occurrence. The window includes the day itself and optionally the preceding three or seven days. **Always show** and **Do not show** bypass the window. A filtered list can be empty even when records exist.
 
-Users can:
+[Calendar](calendar.md) and [Android widgets](widgets.md) use the effective occurrence independently of the Track filter. Calendar maps each countdown to one all-day row with a `countdown_` ID prefix. Its priority color represents the type. Selecting it opens countdown detail. Task status, tags, sections and images do not apply.
 
-- Create countdowns by type.
-- Switch between counting down to a future date and counting up from a past date.
-- Configure smart-list visibility so countdowns appear on the day, several days early, always, or remain hidden from smart lists.
-- Add reminders.
-- Configure recurrence for repeated events.
-- Open countdown detail, edit the countdown, or delete it.
+## Edits and persistence
 
-## Technical Design
+`CountdownFormViewModel` observes the selected ID and routes create, update and delete through domain actions. Both layouts guard input and Back during writes. Deletion requires confirmation and exits after success. There is no undo. A read failure permits retry and Back while retaining an already loaded draft. Only a successful empty lookup means the record is missing.
 
-Countdowns are stored in the `countdowns` Room table. `CountdownRepositoryImpl` owns persistence, timestamp conversion, soft deletion, and sync triggering.
-
-`CountdownViewModel` observes and filters countdowns by type. `CountdownFormViewModel` handles create, edit, detail, and delete flows through `AddCountdownAction`, `UpdateCountdownAction`, `DeleteCountdownAction`, and `ObserveCountdownByIdUseCase`.
-
-Calendar integration maps countdowns to task-like all-day rows with ids prefixed by `countdown_`. Type-to-priority color mapping is used only for display.
-
-Firebase sync uses `CountdownSyncAdapter` and `CountdownRecord`.
-
-## Shared Capabilities
-
-- [Reminders](common/reminders.md) for countdown reminder scheduling.
-- [Sync and Storage](common/sync-and-storage.md) for Room, timestamps, soft deletes, and Firebase sync.
-
-## Current Limitations
-
-Countdowns are displayed in calendar views, but they are not tasks. Task-only actions such as tagging, sections, task image attachments, and board status changes do not apply to countdowns.
+`CountdownRepositoryImpl` rereads the stored row before mutation. It preserves identity and creation time, advances the UTC update time and soft-deletes on removal. `CountdownSyncAdapter` exchanges a whole `CountdownRecord` through either provider. Follow [reminder scheduling](common/reminders.md) for recurring alerts and [sync and storage](common/sync-and-storage.md) for competing edits.

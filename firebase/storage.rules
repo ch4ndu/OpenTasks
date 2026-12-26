@@ -2,9 +2,14 @@ rules_version = '2';
 service firebase.storage {
   match /b/{bucket}/o {
     match /users/{uid}/attachments/{attachmentId}/{version} {
+      function validSegment(value) {
+        return value.size() <= 1500 && value.matches('[A-Za-z0-9_:-][A-Za-z0-9_.:-]*')
+          && value != '__' && value != '___' && !value.matches('__.*__');
+      }
+
       function owner() {
         return request.auth != null && request.auth.uid == uid
-          && attachmentId.matches('[A-Za-z0-9_-]+') && version.matches('[A-Za-z0-9_-]+');
+          && validSegment(attachmentId) && validSegment(version);
       }
 
       function writable(metadata) {
@@ -15,7 +20,7 @@ service firebase.storage {
       }
 
       function active(taskId) {
-        return taskId.matches('[A-Za-z0-9_-]+')
+        return validSegment(taskId)
           && firestore.get(/databases/(default)/documents/users/$(uid)/tasks/$(taskId)).data.isDeleted == false;
       }
 

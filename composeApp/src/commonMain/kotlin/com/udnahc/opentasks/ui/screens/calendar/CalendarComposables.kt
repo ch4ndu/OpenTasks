@@ -37,7 +37,6 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import com.udnahc.opentasks.ui.theme.OpenTasksTheme
 import com.udnahc.opentasks.ui.theme.isReimagined
-import com.udnahc.opentasks.ui.theme.PrimaryBlue
 
 // ── Day name headers (S M T W T F S) ────────────────────────────────────────
 
@@ -106,7 +105,7 @@ internal fun CalendarDayCircle(
 ) {
     val textColor = when {
         isSelected -> if (isReimagined) MaterialTheme.colorScheme.onPrimary else Color.White
-        isToday -> (if (isReimagined) MaterialTheme.colorScheme.primary else PrimaryBlue)
+        isToday -> MaterialTheme.colorScheme.primary
         isCurrentMonth -> MaterialTheme.colorScheme.onBackground
         else -> MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.4f)
     }
@@ -115,7 +114,7 @@ internal fun CalendarDayCircle(
             .size(size)
             .then(
                 when {
-                    isSelected -> Modifier.background((if (isReimagined) MaterialTheme.colorScheme.primary else PrimaryBlue), CircleShape)
+                    isSelected -> Modifier.background(MaterialTheme.colorScheme.primary, CircleShape)
                     isToday -> Modifier.background(
                         MaterialTheme.colorScheme.surfaceVariant,
                         CircleShape
@@ -179,7 +178,7 @@ internal fun MiniCalendarGrid(
             text = calendarMonthNameShort(month),
             style = MaterialTheme.typography.labelLarge,
             fontWeight = FontWeight.SemiBold,
-            color = if (isCurrentMonth) (if (isReimagined) MaterialTheme.colorScheme.primary else PrimaryBlue)
+            color = if (isCurrentMonth) MaterialTheme.colorScheme.primary
             else MaterialTheme.colorScheme.onBackground,
             modifier = Modifier.padding(bottom = dimens.paddingSmall),
         )
@@ -250,8 +249,8 @@ private fun MiniCalendarAspectRatioGrid(
                         style = OpenTasksTheme.typography.calendarEventOverflow,
                         fontWeight = if (isToday) FontWeight.Bold else FontWeight.Normal,
                         color = when {
-                            isToday -> (if (isReimagined) MaterialTheme.colorScheme.primary else PrimaryBlue)
-                            hasTasks && day.isCurrentMonth -> (if (isReimagined) MaterialTheme.colorScheme.primary else PrimaryBlue)
+                            isToday -> MaterialTheme.colorScheme.primary
+                            hasTasks && day.isCurrentMonth -> MaterialTheme.colorScheme.primary
                             day.isCurrentMonth -> MaterialTheme.colorScheme.onBackground
                             else -> Color.Transparent
                         },
@@ -315,7 +314,7 @@ private fun MiniCalendarFillGrid(
                     .padding(horizontal = 1.dp)
                     .offset { IntOffset(0, (animatedRowIndex.value * rowHeightPx).roundToInt()) }
                     .background(
-                        (if (isReimagined) MaterialTheme.colorScheme.primary else PrimaryBlue).copy(alpha = 0.12f),
+                        MaterialTheme.colorScheme.primary.copy(alpha = 0.12f),
                         RoundedCornerShape(dimens.cornerSmall),
                     ),
             )
@@ -365,8 +364,8 @@ private fun MiniCalendarFillGrid(
                                     style = OpenTasksTheme.typography.calendarEventOverflow,
                                     fontWeight = if (isToday) FontWeight.Bold else FontWeight.Normal,
                                     color = when {
-                                        isToday -> (if (isReimagined) MaterialTheme.colorScheme.primary else PrimaryBlue)
-                                        hasTasks && day.isCurrentMonth -> (if (isReimagined) MaterialTheme.colorScheme.primary else PrimaryBlue)
+                                        isToday -> MaterialTheme.colorScheme.primary
+                                        hasTasks && day.isCurrentMonth -> MaterialTheme.colorScheme.primary
                                         day.isCurrentMonth -> MaterialTheme.colorScheme.onBackground
                                         else -> Color.Transparent
                                     },

@@ -37,6 +37,13 @@ data class SharedTaskIntakeTicket(
     val boundaryEpoch: Long,
 )
 
+enum class SharedTaskIntakePublishOutcome {
+    PUBLISHED,
+    PERMANENTLY_INVALID,
+    RETRY_LATER,
+    RETIRED_BOUNDARY,
+}
+
 data class SharedTaskIntakeStatus(
     val revision: Long,
     val readinessGeneration: Long,
@@ -47,6 +54,7 @@ data class SharedTaskIntakeStatus(
     val isUiBusy: Boolean,
     val activeReviewId: Long?,
     val hasProcessPayload: Boolean,
+    val mountedHostId: Long? = null,
 )
 
 private const val MAX_SHARED_TASK_PAYLOAD_SLOTS = 64
@@ -73,6 +81,13 @@ private sealed interface PayloadSlot {
 
 private data class ActiveReview(val id: Long, val accountId: String, val epoch: Long)
 
+private data class ResumedHost(
+    val hostId: Long,
+    val accountId: String,
+    val epoch: Long,
+    val isUiBusy: Boolean,
+)
+
 /** Uses identity equality so every CAS expectation names one exact queue revision. */
 private class QueueSnapshot(
     val revision: Long,
@@ -84,8 +99,11 @@ private class QueueSnapshot(
     val isUiBusy: Boolean,
     val activeReview: ActiveReview?,
     slots: List<PayloadSlot>,
+    val mountedHostId: Long? = null,
+    resumedHosts: List<ResumedHost> = emptyList(),
 ) {
     val slots = slots.toList()
+    val resumedHosts = resumedHosts.toList()
 
     fun next(
         generation: Long = this.generation,
@@ -96,6 +114,8 @@ private class QueueSnapshot(
         isUiBusy: Boolean = this.isUiBusy,
         activeReview: ActiveReview? = this.activeReview,
         slots: List<PayloadSlot> = this.slots,
+        mountedHostId: Long? = this.mountedHostId,
+        resumedHosts: List<ResumedHost> = this.resumedHosts,
     ) = QueueSnapshot(
         revision + 1L,
         generation,
@@ -106,6 +126,8 @@ private class QueueSnapshot(
         isUiBusy,
         activeReview,
         slots,
+        mountedHostId,
+        resumedHosts,
     )
 
     fun isReady() = isAppActive && isMounted && !isUiBusy && !accountId.isNullOrBlank() && epoch > 0L
@@ -121,12 +143,23 @@ private class QueueSnapshot(
         isUiBusy,
         activeReview?.id,
         slots.isNotEmpty(),
+        mountedHostId,
     )
 }
 
 private val queue = MutableStateFlow(
-    QueueSnapshot(0L, 0L, null, 0L, true, false, true, null, emptyList()),
+    QueueSnapshot(0L, 0L, null, 0L, true, false, true, null, emptyList(), null),
 )
+
+private val intakeHostIdCounter = MutableStateFlow(0L)
+
+fun nextSharedTaskIntakeHostId(): Long {
+    while (true) {
+        val current = intakeHostIdCounter.value
+        val next = current + 1L
+        if (intakeHostIdCounter.compareAndSet(current, next)) return next
+    }
+}
 
 private val platformScanRequestRevision = MutableStateFlow(0L)
 
@@ -170,13 +203,26 @@ fun publishSharedTaskPayload(
     url: String = "",
     icsContent: String = "",
     icsFileName: String = "shared.ics",
+    accountId: String? = null,
+    boundaryEpoch: Long = 0L,
 ) {
     val event = SharedTaskPayload(id, description, url, icsContent, icsFileName).validatedEvent() ?: return
-    appendPublished(event)
+    val boundary = if (!accountId.isNullOrBlank() && boundaryEpoch > 0L) {
+        IntakeBoundary(0L, accountId, boundaryEpoch)
+    } else null
+    appendPublished(event, boundary)
 }
 
-fun publishSharedTaskPayloadRejection(id: Long, reason: ExternalInputFailure) {
-    appendPublished(rejectedEvent(id, reason))
+fun publishSharedTaskPayloadRejection(
+    id: Long,
+    reason: ExternalInputFailure,
+    accountId: String? = null,
+    boundaryEpoch: Long = 0L,
+) {
+    val boundary = if (!accountId.isNullOrBlank() && boundaryEpoch > 0L) {
+        IntakeBoundary(0L, accountId, boundaryEpoch)
+    } else null
+    appendPublished(rejectedEvent(id, reason), boundary)
 }
 
 fun publishSharedTaskPayloadRejectionCode(id: Long, reason: String) {
@@ -269,6 +315,21 @@ fun publishReservedSharedTaskPayloadRejectionCode(id: Long, reason: String): Boo
     return publishReserved(id, rejectedEvent(id, failure), null)
 }
 
+fun publishSharedTaskIntakeResult(
+    id: Long,
+    readinessGeneration: Long,
+    accountId: String,
+    boundaryEpoch: Long,
+    description: String = "",
+    url: String = "",
+    icsContent: String = "",
+    icsFileName: String = "shared.ics",
+): SharedTaskIntakePublishOutcome {
+    val event = SharedTaskPayload(id, description, url, icsContent, icsFileName).validatedEvent()
+        ?: return SharedTaskIntakePublishOutcome.PERMANENTLY_INVALID
+    return publishReservedOutcome(id, event, IntakeBoundary(readinessGeneration, accountId, boundaryEpoch))
+}
+
 fun publishSharedTaskIntake(
     id: Long,
     readinessGeneration: Long,
@@ -278,10 +339,31 @@ fun publishSharedTaskIntake(
     url: String = "",
     icsContent: String = "",
     icsFileName: String = "shared.ics",
-): Boolean {
-    val event = SharedTaskPayload(id, description, url, icsContent, icsFileName).validatedEvent()
-        ?: return false
-    return publishReserved(id, event, IntakeBoundary(readinessGeneration, accountId, boundaryEpoch))
+): Boolean = publishSharedTaskIntakeResult(
+    id = id,
+    readinessGeneration = readinessGeneration,
+    accountId = accountId,
+    boundaryEpoch = boundaryEpoch,
+    description = description,
+    url = url,
+    icsContent = icsContent,
+    icsFileName = icsFileName,
+) == SharedTaskIntakePublishOutcome.PUBLISHED
+
+fun publishSharedTaskIntakeRejectionCodeResult(
+    id: Long,
+    readinessGeneration: Long,
+    accountId: String,
+    boundaryEpoch: Long,
+    reason: String,
+): SharedTaskIntakePublishOutcome {
+    val failure = ExternalInputFailure.fromWireValue(reason)
+        ?: return SharedTaskIntakePublishOutcome.PERMANENTLY_INVALID
+    return publishReservedOutcome(
+        id,
+        rejectedEvent(id, failure),
+        IntakeBoundary(readinessGeneration, accountId, boundaryEpoch),
+    )
 }
 
 fun publishSharedTaskIntakeRejectionCode(
@@ -290,13 +372,79 @@ fun publishSharedTaskIntakeRejectionCode(
     accountId: String,
     boundaryEpoch: Long,
     reason: String,
-): Boolean {
-    val failure = ExternalInputFailure.fromWireValue(reason) ?: return false
-    return publishReserved(
-        id,
-        rejectedEvent(id, failure),
-        IntakeBoundary(readinessGeneration, accountId, boundaryEpoch),
-    )
+): Boolean = publishSharedTaskIntakeRejectionCodeResult(
+    id = id,
+    readinessGeneration = readinessGeneration,
+    accountId = accountId,
+    boundaryEpoch = boundaryEpoch,
+    reason = reason,
+) == SharedTaskIntakePublishOutcome.PUBLISHED
+
+/**
+ * Atomically captures one coherent ready intake snapshot (accountId, boundaryEpoch,
+ * readinessGeneration) only when scanning is currently permitted, or null otherwise.
+ */
+fun captureReadySharedTaskIntakeSnapshot(): SharedTaskIntakeStatus? {
+    val snapshot = queue.value
+    return if (snapshot.canScan()) snapshot.status() else null
+}
+
+/**
+ * Atomically verifies that [accountId]/[boundaryEpoch] (and optional [readinessGeneration]) is
+ * still the active scannable boundary and publishes a disk-claimed share payload in one CAS.
+ */
+fun publishClaimedSharedTaskIntakeResult(
+    id: Long,
+    accountId: String,
+    boundaryEpoch: Long,
+    readinessGeneration: Long? = null,
+    description: String = "",
+    url: String = "",
+    icsContent: String = "",
+    icsFileName: String = "shared.ics",
+): SharedTaskIntakePublishOutcome {
+    val event = SharedTaskPayload(id, description, url, icsContent, icsFileName).validatedEvent()
+        ?: return SharedTaskIntakePublishOutcome.PERMANENTLY_INVALID
+    return publishClaimedOutcome(event, accountId, boundaryEpoch, readinessGeneration)
+}
+
+fun publishClaimedSharedTaskIntakeRejectionCodeResult(
+    id: Long,
+    accountId: String,
+    boundaryEpoch: Long,
+    readinessGeneration: Long? = null,
+    reason: String,
+): SharedTaskIntakePublishOutcome {
+    val failure = ExternalInputFailure.fromWireValue(reason)
+        ?: return SharedTaskIntakePublishOutcome.PERMANENTLY_INVALID
+    return publishClaimedOutcome(rejectedEvent(id, failure), accountId, boundaryEpoch, readinessGeneration)
+}
+
+private fun publishClaimedOutcome(
+    event: SharedTaskPayloadEvent,
+    accountId: String,
+    boundaryEpoch: Long,
+    readinessGeneration: Long?,
+): SharedTaskIntakePublishOutcome {
+    if (accountId.isBlank() || boundaryEpoch <= 0L) {
+        return SharedTaskIntakePublishOutcome.RETIRED_BOUNDARY
+    }
+    while (true) {
+        val snapshot = queue.value
+        if (snapshot.accountId != accountId || snapshot.epoch != boundaryEpoch) {
+            return SharedTaskIntakePublishOutcome.RETIRED_BOUNDARY
+        }
+        if (!snapshot.canScan() || (readinessGeneration != null && snapshot.generation != readinessGeneration)) {
+            return SharedTaskIntakePublishOutcome.RETRY_LATER
+        }
+        val boundary = IntakeBoundary(snapshot.generation, accountId, boundaryEpoch)
+        val successor = snapshot.next(
+            slots = listOf(PayloadSlot.Published(event, boundary)),
+        )
+        if (queue.compareAndSet(snapshot, successor)) {
+            return SharedTaskIntakePublishOutcome.PUBLISHED
+        }
+    }
 }
 
 fun updateSharedTaskIntakeReadiness(
@@ -304,25 +452,60 @@ fun updateSharedTaskIntakeReadiness(
     boundaryEpoch: Long,
     isMounted: Boolean,
     isUiBusy: Boolean,
+    hostId: Long = 0L,
 ) {
     val owner = accountId.takeIf { it.isNotBlank() }
     val epoch = boundaryEpoch.takeIf { it > 0L } ?: 0L
+    val nextHostId = if (isMounted) hostId else null
     while (true) {
         val snapshot = queue.value
+        val boundaryChanged = snapshot.accountId != owner || snapshot.epoch != epoch
+        val baseHosts = if (boundaryChanged) {
+            snapshot.resumedHosts.filter { it.accountId == owner && it.epoch == epoch }
+        } else {
+            snapshot.resumedHosts
+        }
+        val nextResumedHosts = when {
+            isMounted && hostId != 0L && owner != null && epoch > 0L ->
+                baseHosts.filterNot { it.hostId == hostId } + ResumedHost(hostId, owner, epoch, isUiBusy)
+            !isMounted && hostId != 0L ->
+                baseHosts.filterNot { it.hostId == hostId }
+            !isMounted -> emptyList()
+            else -> baseHosts
+        }
+        if (!isMounted && hostId != 0L && snapshot.mountedHostId != null && snapshot.mountedHostId != hostId) {
+            if (nextResumedHosts == snapshot.resumedHosts) return
+            val successor = snapshot.next(resumedHosts = nextResumedHosts)
+            if (queue.compareAndSet(snapshot, successor)) return
+            continue
+        }
+        val fallbackHost = if (!isMounted) nextResumedHosts.lastOrNull() else null
+        val effectiveMounted = if (fallbackHost != null) true else isMounted
+        val effectiveUiBusy = fallbackHost?.isUiBusy ?: isUiBusy
+        val effectiveHostId = fallbackHost?.hostId ?: nextHostId
         if (snapshot.accountId == owner && snapshot.epoch == epoch &&
-            snapshot.isMounted == isMounted && snapshot.isUiBusy == isUiBusy
+            snapshot.isMounted == effectiveMounted && snapshot.isUiBusy == effectiveUiBusy &&
+            snapshot.mountedHostId == effectiveHostId && snapshot.resumedHosts == nextResumedHosts
         ) {
             return
         }
-        val boundaryChanged = snapshot.accountId != owner || snapshot.epoch != epoch
         val successor = snapshot.next(
             generation = snapshot.generation + 1L,
             accountId = owner,
             epoch = epoch,
-            isMounted = isMounted,
-            isUiBusy = isUiBusy,
+            isMounted = effectiveMounted,
+            isUiBusy = effectiveUiBusy,
             activeReview = if (boundaryChanged) null else snapshot.activeReview,
-            slots = if (boundaryChanged) snapshot.slots.filter { it.boundary == null } else snapshot.slots,
+            slots = if (boundaryChanged) {
+                snapshot.slots.filter { slot ->
+                    val b = slot.boundary
+                    b == null || (b.accountId == owner && b.epoch == epoch)
+                }
+            } else {
+                snapshot.slots
+            },
+            mountedHostId = effectiveHostId,
+            resumedHosts = nextResumedHosts,
         )
         if (queue.compareAndSet(snapshot, successor)) {
             if (!snapshot.canScan()) successor.signalIfReady()
@@ -346,6 +529,93 @@ fun updateSharedTaskIntakeAppActive(isActive: Boolean) {
     }
 }
 
+/**
+ * Detaches a UI host (e.g. during configuration change) without retiring account-bound
+ * published shares or an active review belonging to the same account boundary.
+ */
+fun detachSharedTaskIntakeHost(hostId: Long, accountId: String, boundaryEpoch: Long) {
+    while (true) {
+        val snapshot = queue.value
+        if (snapshot.accountId != accountId || snapshot.epoch != boundaryEpoch) return
+        val remainingHosts = if (hostId != 0L) {
+            snapshot.resumedHosts.filterNot { it.hostId == hostId }
+        } else {
+            emptyList()
+        }
+        if (hostId != 0L && snapshot.mountedHostId != hostId) {
+            if (remainingHosts == snapshot.resumedHosts) return
+            if (queue.compareAndSet(snapshot, snapshot.next(resumedHosts = remainingHosts))) return
+            continue
+        }
+        val fallback = remainingHosts.lastOrNull { it.accountId == accountId && it.epoch == boundaryEpoch }
+        val successor = if (fallback != null) {
+            snapshot.next(
+                generation = snapshot.generation + 1L,
+                isMounted = true,
+                isUiBusy = fallback.isUiBusy,
+                mountedHostId = fallback.hostId,
+                resumedHosts = remainingHosts,
+            )
+        } else {
+            snapshot.next(
+                generation = snapshot.generation + 1L,
+                isMounted = false,
+                isUiBusy = true,
+                mountedHostId = null,
+                resumedHosts = remainingHosts,
+            )
+        }
+        if (queue.compareAndSet(snapshot, successor)) {
+            if (!snapshot.canScan()) successor.signalIfReady()
+            return
+        }
+    }
+}
+
+/**
+ * Retires account-bound shares and active reviews whose owner/epoch does not match the
+ * active boundary (or all account-bound shares when signed out / blocked / transitioning).
+ */
+fun retireSharedTaskIntakeUnlessBoundary(accountId: String?, boundaryEpoch: Long) {
+    val owner = accountId?.takeIf { it.isNotBlank() }
+    val epoch = boundaryEpoch.takeIf { it > 0L && owner != null } ?: 0L
+    while (true) {
+        val snapshot = queue.value
+        val filteredSlots = snapshot.slots.filter { slot ->
+            val b = slot.boundary
+            b == null || (owner != null && b.accountId == owner && b.epoch == epoch)
+        }
+        val filteredHosts = if (owner != null && epoch > 0L) {
+            snapshot.resumedHosts.filter { it.accountId == owner && it.epoch == epoch }
+        } else {
+            emptyList()
+        }
+        val boundaryMatches = snapshot.accountId == owner && snapshot.epoch == epoch
+        val activeReviewMatches = snapshot.activeReview?.let {
+            owner != null && it.accountId == owner && it.epoch == epoch
+        } ?: true
+        if (boundaryMatches && activeReviewMatches &&
+            filteredSlots.size == snapshot.slots.size &&
+            filteredHosts.size == snapshot.resumedHosts.size
+        ) {
+            return
+        }
+        val clearMount = owner == null || !boundaryMatches
+        val successor = snapshot.next(
+            generation = if (clearMount) snapshot.generation + 1L else snapshot.generation,
+            accountId = if (clearMount) null else snapshot.accountId,
+            epoch = if (clearMount) 0L else snapshot.epoch,
+            isMounted = if (clearMount) false else snapshot.isMounted,
+            isUiBusy = if (clearMount) true else snapshot.isUiBusy,
+            activeReview = if (activeReviewMatches) snapshot.activeReview else null,
+            slots = filteredSlots,
+            mountedHostId = if (clearMount) null else snapshot.mountedHostId,
+            resumedHosts = if (clearMount) emptyList() else filteredHosts,
+        )
+        if (queue.compareAndSet(snapshot, successor)) return
+    }
+}
+
 fun deactivateSharedTaskIntake(accountId: String, boundaryEpoch: Long) {
     while (true) {
         val snapshot = queue.value
@@ -358,6 +628,8 @@ fun deactivateSharedTaskIntake(accountId: String, boundaryEpoch: Long) {
             isUiBusy = true,
             activeReview = null,
             slots = snapshot.slots.filter { it.boundary == null },
+            mountedHostId = null,
+            resumedHosts = emptyList(),
         )
         if (queue.compareAndSet(snapshot, successor)) return
     }
@@ -365,26 +637,40 @@ fun deactivateSharedTaskIntake(accountId: String, boundaryEpoch: Long) {
 
 fun canScanSharedTaskIntake(): Boolean = queue.value.canScan()
 
-fun claimSharedTaskPayloadForReview(id: Long, accountId: String, boundaryEpoch: Long) =
-    claimForReview(id, accountId, boundaryEpoch) { it.hasTaskContent && !it.hasIcsContent }
+fun claimSharedTaskPayloadForReview(
+    id: Long,
+    accountId: String,
+    boundaryEpoch: Long,
+    hostId: Long = 0L,
+) = claimForReview(id, accountId, boundaryEpoch, hostId) { it.hasTaskContent && !it.hasIcsContent }
 
-fun claimSharedIcsPayloadForReview(id: Long, accountId: String, boundaryEpoch: Long) =
-    claimForReview(id, accountId, boundaryEpoch) { it.hasIcsContent }
+fun claimSharedIcsPayloadForReview(
+    id: Long,
+    accountId: String,
+    boundaryEpoch: Long,
+    hostId: Long = 0L,
+) = claimForReview(id, accountId, boundaryEpoch, hostId) { it.hasIcsContent }
 
 fun claimSharedTaskRejectionForReview(
     id: Long,
     accountId: String,
     boundaryEpoch: Long,
+    hostId: Long = 0L,
 ): SharedTaskPayloadRejection? {
     while (true) {
         val snapshot = queue.value
         if (!snapshot.isReady() || snapshot.accountId != accountId || snapshot.epoch != boundaryEpoch ||
-            snapshot.activeReview != null
+            snapshot.activeReview != null ||
+            (hostId != 0L && snapshot.mountedHostId != hostId)
         ) {
             return null
         }
-        val event = (snapshot.slots.firstOrNull() as? PayloadSlot.Published)?.event
-            as? SharedTaskPayloadEvent.Rejected ?: return null
+        val slot = snapshot.slots.firstOrNull() as? PayloadSlot.Published ?: return null
+        val slotBoundary = slot.boundary
+        if (slotBoundary != null && (slotBoundary.accountId != accountId || slotBoundary.epoch != boundaryEpoch)) {
+            return null
+        }
+        val event = slot.event as? SharedTaskPayloadEvent.Rejected ?: return null
         if (event.id != id) return null
         val successor = snapshot.next(
             activeReview = ActiveReview(id, accountId, boundaryEpoch),
@@ -410,8 +696,8 @@ fun completeSharedTaskReview(id: Long): Boolean {
 fun claimSharedIcsPayload(id: Long): SharedTaskPayload? {
     while (true) {
         val snapshot = queue.value
-        val event = (snapshot.slots.firstOrNull() as? PayloadSlot.Published)?.event
-            as? SharedTaskPayloadEvent.Accepted ?: return null
+        val slot = snapshot.slots.firstOrNull() as? PayloadSlot.Published ?: return null
+        val event = slot.event as? SharedTaskPayloadEvent.Accepted ?: return null
         if (event.id != id || !event.payload.hasIcsContent) return null
         if (queue.compareAndSet(snapshot, snapshot.next(slots = snapshot.slots.drop(1)))) {
             return event.payload
@@ -436,17 +722,23 @@ private fun claimForReview(
     id: Long,
     accountId: String,
     boundaryEpoch: Long,
+    hostId: Long = 0L,
     accepts: (SharedTaskPayload) -> Boolean,
 ): SharedTaskPayload? {
     while (true) {
         val snapshot = queue.value
         if (!snapshot.isReady() || snapshot.accountId != accountId || snapshot.epoch != boundaryEpoch ||
-            snapshot.activeReview != null
+            snapshot.activeReview != null ||
+            (hostId != 0L && snapshot.mountedHostId != hostId)
         ) {
             return null
         }
-        val event = (snapshot.slots.firstOrNull() as? PayloadSlot.Published)?.event
-            as? SharedTaskPayloadEvent.Accepted ?: return null
+        val slot = snapshot.slots.firstOrNull() as? PayloadSlot.Published ?: return null
+        val slotBoundary = slot.boundary
+        if (slotBoundary != null && (slotBoundary.accountId != accountId || slotBoundary.epoch != boundaryEpoch)) {
+            return null
+        }
+        val event = slot.event as? SharedTaskPayloadEvent.Accepted ?: return null
         if (event.id != id || !accepts(event.payload)) return null
         val successor = snapshot.next(
             activeReview = ActiveReview(id, accountId, boundaryEpoch),
@@ -465,13 +757,18 @@ private fun SharedTaskPayload.validatedEvent(): SharedTaskPayloadEvent? {
 private fun rejectedEvent(id: Long, reason: ExternalInputFailure) =
     SharedTaskPayloadEvent.Rejected(SharedTaskPayloadRejection(id, reason))
 
-private fun appendPublished(event: SharedTaskPayloadEvent) {
+private fun appendPublished(event: SharedTaskPayloadEvent, boundary: IntakeBoundary? = null) {
     while (true) {
         val snapshot = queue.value
         if (snapshot.slots.size >= MAX_SHARED_TASK_PAYLOAD_SLOTS || snapshot.slots.any { it.id == event.id }) return
+        if (boundary != null && snapshot.accountId != null &&
+            (snapshot.accountId != boundary.accountId || snapshot.epoch != boundary.epoch)
+        ) {
+            return
+        }
         if (queue.compareAndSet(
                 snapshot,
-                snapshot.next(slots = snapshot.slots + PayloadSlot.Published(event)),
+                snapshot.next(slots = snapshot.slots + PayloadSlot.Published(event, boundary)),
             )
         ) {
             return
@@ -479,25 +776,40 @@ private fun appendPublished(event: SharedTaskPayloadEvent) {
     }
 }
 
-private fun publishReserved(id: Long, event: SharedTaskPayloadEvent, boundary: IntakeBoundary?): Boolean {
+private fun publishReserved(id: Long, event: SharedTaskPayloadEvent, boundary: IntakeBoundary?): Boolean =
+    publishReservedOutcome(id, event, boundary) == SharedTaskIntakePublishOutcome.PUBLISHED
+
+private fun publishReservedOutcome(
+    id: Long,
+    event: SharedTaskPayloadEvent,
+    boundary: IntakeBoundary?,
+): SharedTaskIntakePublishOutcome {
     while (true) {
         val snapshot = queue.value
         val index = snapshot.slots.indexOfFirst { it is PayloadSlot.Reserved && it.id == id }
-        if (index < 0) return false
+        if (index < 0) {
+            return if (boundary != null) {
+                SharedTaskIntakePublishOutcome.RETIRED_BOUNDARY
+            } else {
+                SharedTaskIntakePublishOutcome.RETRY_LATER
+            }
+        }
         val reserved = snapshot.slots[index] as PayloadSlot.Reserved
-        if (reserved.boundary != boundary) return false
-        if (boundary != null &&
-            (!snapshot.isReady() || snapshot.generation != boundary.generation ||
-                snapshot.accountId != boundary.accountId || snapshot.epoch != boundary.epoch)
-        ) {
-            return false
+        if (reserved.boundary != boundary) return SharedTaskIntakePublishOutcome.RETIRED_BOUNDARY
+        if (boundary != null) {
+            if (snapshot.accountId != boundary.accountId || snapshot.epoch != boundary.epoch) {
+                return SharedTaskIntakePublishOutcome.RETIRED_BOUNDARY
+            }
+            if (!snapshot.isReady() || snapshot.generation != boundary.generation) {
+                return SharedTaskIntakePublishOutcome.RETRY_LATER
+            }
         }
         val successor = snapshot.next(
             slots = snapshot.slots.mapIndexed { i, slot ->
                 if (i == index) PayloadSlot.Published(event, boundary) else slot
             },
         )
-        if (queue.compareAndSet(snapshot, successor)) return true
+        if (queue.compareAndSet(snapshot, successor)) return SharedTaskIntakePublishOutcome.PUBLISHED
     }
 }
 

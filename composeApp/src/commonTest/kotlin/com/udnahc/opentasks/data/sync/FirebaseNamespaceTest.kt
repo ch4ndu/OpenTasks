@@ -49,14 +49,14 @@ class FirebaseNamespaceTest {
                     val collection = query.getValue("from").jsonArray.single().jsonObject
                         .getValue("collectionId").jsonPrimitive.content
                     collections += collection
-                    if (populated && collection == "task_completions") {
+                    if (populated && collection == "habit_checks") {
                         respond("""[{"readTime":"$time","document":{"name":"$owner/$collection/old"}}]""")
                     } else respond(empty)
                 }
             }.use { client ->
                 assertEquals(!populated, FirebaseNamespace(client.testSession()).isEmpty())
                 assertEquals(listOf("categories", "tags", "tasks", "attachments", "task_tags", "notes",
-                    "countdowns", "task_completions"), collections)
+                    "countdowns", "task_completions", "habits", "habit_checks"), collections)
                 assertEquals(if (populated) 1 else 2, reads)
             }
         }
@@ -113,7 +113,7 @@ class FirebaseNamespaceTest {
         }.use { client ->
             val failure = assertFailsWith<FirebaseException> { FirebaseNamespace(client.testSession()).reserve("ours") }
             assertEquals(FirebaseFailure.STALE, failure.failure)
-            assertEquals(8, queries)
+            assertEquals(10, queries)
             assertEquals(1, commits)
         }
     }

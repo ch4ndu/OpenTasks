@@ -27,7 +27,7 @@ val screenNavSerializersModule: SerializersModule = SerializersModule {
         subclass(Screen.QuickAddTask::class)
         subclass(Screen.EditTask::class)
         subclass(Screen.Settings::class)
-        subclass(Screen.Countdown::class)
+        subclass(Screen.Track::class)
         subclass(Screen.CreateCountdown::class)
         subclass(Screen.CountdownDetail::class)
         subclass(Screen.EditCountdown::class)

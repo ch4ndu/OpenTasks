@@ -13,11 +13,12 @@ class AddTagAction(private val repository: TagRepository) {
         color: String? = null
     ): String {
         log.d { "Adding tag" }
+        val now = localNow()
         val tag = Tag(
             name = name,
             color = color,
-            createdAt = localNow(),
-            updatedAt = localNow(),
+            createdAt = now,
+            updatedAt = now,
         )
         repository.insertTag(tag)
         return tag.id

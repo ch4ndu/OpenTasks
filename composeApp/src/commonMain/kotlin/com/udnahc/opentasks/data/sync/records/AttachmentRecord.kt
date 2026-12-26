@@ -8,6 +8,7 @@ import com.udnahc.opentasks.data.model.ATTACHMENT_OWNER_TASK
 import com.udnahc.opentasks.data.model.Attachment
 import com.udnahc.opentasks.data.model.AttachmentSyncState
 import com.udnahc.opentasks.data.sync.FirebaseRecord
+import com.udnahc.opentasks.data.sync.isSyncBlank
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
@@ -19,6 +20,12 @@ import kotlinx.serialization.json.jsonPrimitive
 
 internal val imageMimeTypes = setOf("image/jpeg", "image/png", "image/webp")
 
+internal fun isSafeAttachmentFileNameChars(fileName: String): Boolean =
+    fileName != "." && fileName != ".." &&
+        fileName.none { ch ->
+            ch == '/' || ch == '\\' || ch.code in 0x00..0x1F || ch.code in 0x7F..0x9F
+        }
+
 private fun validateImageMetadata(
     id: String, ownerType: String, ownerId: String, kind: String, fileName: String, mimeType: String,
     size: Long, width: Int, height: Int, sortOrder: Int, fileless: Boolean,
@@ -26,9 +33,9 @@ private fun validateImageMetadata(
     firebaseSegment(id)
     firebaseSegment(ownerId)
     require(ownerType == ATTACHMENT_OWNER_TASK && kind == ATTACHMENT_KIND_IMAGE && sortOrder >= 0)
-    require('/' !in fileName && '\\' !in fileName && fileName != "." && fileName != "..")
+    require(isSafeAttachmentFileNameChars(fileName))
     if (!fileless || mimeType.isNotEmpty() || fileName.isNotEmpty() || size != 0L || width != 0 || height != 0) {
-        require(fileName.isNotBlank() && mimeType in imageMimeTypes)
+        require(!fileName.isSyncBlank() && mimeType in imageMimeTypes)
         require(size in 1L..AttachmentFilePolicy.MAX_UPLOAD_BYTES)
         require(AttachmentFilePolicy.acceptsSourceDimensions(width, height))
     }

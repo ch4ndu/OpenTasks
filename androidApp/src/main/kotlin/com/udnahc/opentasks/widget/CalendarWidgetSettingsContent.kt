@@ -1,9 +1,6 @@
 package com.udnahc.opentasks.widget
 
 import androidx.compose.foundation.background
-import androidx.compose.foundation.isSystemInDarkTheme
-import androidx.compose.foundation.clickable
-import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -17,17 +14,9 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.Card
-import androidx.compose.material3.CardDefaults
-import androidx.compose.material3.CenterAlignedTopAppBar
-import androidx.compose.material3.DropdownMenu
-import androidx.compose.material3.DropdownMenuItem
-import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
-import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -41,78 +30,56 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.udnahc.opentasks.ui.theme.OpenTasksTheme
 import opentasks.composeapp.generated.resources.Res
 import opentasks.composeapp.generated.resources.calendar_widget_title
-import opentasks.composeapp.generated.resources.widget_font_size_large
-import opentasks.composeapp.generated.resources.widget_font_size_normal
-import opentasks.composeapp.generated.resources.widget_font_size_small
+import opentasks.composeapp.generated.resources.widget_preview_month_sample
 import opentasks.composeapp.generated.resources.widget_setting_font_size
 import opentasks.composeapp.generated.resources.widget_setting_theme
 import opentasks.composeapp.generated.resources.widget_settings_section_appearance
-import opentasks.composeapp.generated.resources.widget_theme_dark
-import opentasks.composeapp.generated.resources.widget_theme_light
-import opentasks.composeapp.generated.resources.widget_theme_system
 import org.jetbrains.compose.resources.stringResource
 
-@OptIn(ExperimentalMaterial3Api::class)
+private val CALENDAR_PREVIEW_DAY_HEADERS = listOf("S", "M", "T", "W", "T", "F", "S")
+private val CALENDAR_PREVIEW_DAYS = listOf(
+    listOf(1, 2, 3, 4, 5, 6, 7),
+    listOf(8, 9, 10, 11, 12, 13, 14),
+    listOf(15, 16, 17, 18, 19, 20, 21),
+    listOf(22, 23, 24, 25, 26, 27, 28),
+    listOf(29, 30, 31, 0, 0, 0, 0),
+)
+private val CALENDAR_PREVIEW_TASK_DAYS = setOf(5, 12, 18, 26, 30)
+
 @Composable
 fun CalendarWidgetSettingsContent(
-    initialPreferences: CalendarWidgetPreferences,
-    onSave: (CalendarWidgetPreferences) -> Unit,
+    preferences: CalendarWidgetPreferences,
+    onThemeChange: (WidgetTheme) -> Unit,
+    onFontSizeChange: (WidgetFontSize) -> Unit,
+    onSave: () -> Unit,
     onCancel: () -> Unit,
     title: String? = null,
     previewContent: (@Composable (WidgetTheme, WidgetFontSize) -> Unit)? = null,
+    enabled: Boolean = true,
+    saveFailed: Boolean = false,
 ) {
-    var theme by remember { mutableStateOf(initialPreferences.theme) }
-    var fontSize by remember { mutableStateOf(initialPreferences.fontSize) }
-
-    val accentColor = Color(0xFF4D9EFF)
-    val surfaceColor = Color(0xFF1E1E1E)
-    val cardColor = Color(0xFF2A2A2A)
+    val dimens = OpenTasksTheme.dimens
+    val theme = preferences.theme
+    val fontSize = preferences.fontSize
     val screenTitle = title ?: stringResource(Res.string.calendar_widget_title)
+    val themeOptions = rememberWidgetThemeOptions()
+    val fontSizeOptions = rememberWidgetFontSizeOptions()
 
     Scaffold(
-        containerColor = surfaceColor,
+        containerColor = MaterialTheme.colorScheme.background,
         topBar = {
-            CenterAlignedTopAppBar(
-                title = {
-                    Text(
-                        text = screenTitle,
-                        style = MaterialTheme.typography.titleMedium,
-                        color = Color.White,
-                    )
-                },
-                navigationIcon = {
-                    IconButton(onClick = onCancel) {
-                        Text(
-                            text = "\u2715",
-                            color = Color.White,
-                            fontSize = 20.sp,
-                        )
-                    }
-                },
-                actions = {
-                    IconButton(onClick = {
-                        onSave(
-                            CalendarWidgetPreferences(
-                                widgetId = initialPreferences.widgetId,
-                                theme = theme,
-                                fontSize = fontSize,
-                            )
-                        )
-                    }) {
-                        Text(
-                            text = "\u2713",
-                            color = accentColor,
-                            fontSize = 22.sp,
-                            fontWeight = FontWeight.Bold,
-                        )
-                    }
-                },
-                colors = TopAppBarDefaults.centerAlignedTopAppBarColors(
-                    containerColor = surfaceColor,
-                ),
-            )
+            Column {
+                WidgetSettingsTopBar(
+                    title = screenTitle,
+                    onCancel = onCancel,
+                    onSave = onSave,
+                    enabled = enabled,
+                )
+                if (saveFailed) WidgetSaveError()
+            }
         },
     ) { paddingValues ->
         Column(
@@ -120,73 +87,47 @@ fun CalendarWidgetSettingsContent(
                 .fillMaxSize()
                 .padding(paddingValues)
                 .verticalScroll(rememberScrollState())
-                .padding(horizontal = 16.dp),
+                .padding(horizontal = dimens.paddingXLarge),
         ) {
-            // Widget Preview
             if (previewContent != null) {
                 previewContent(theme, fontSize)
             } else {
                 CalendarPreviewSection(theme = theme, fontSize = fontSize)
             }
 
-            Spacer(modifier = Modifier.height(16.dp))
+            Spacer(modifier = Modifier.height(dimens.spacerXLarge))
 
-            // Appearance Section
-            Text(
-                text = stringResource(Res.string.widget_settings_section_appearance).uppercase(),
-                color = Color.Gray,
-                fontSize = 12.sp,
-                fontWeight = FontWeight.SemiBold,
-                modifier = Modifier.padding(start = 4.dp, bottom = 8.dp),
-                letterSpacing = 1.sp,
-            )
-            Card(
-                modifier = Modifier.fillMaxWidth(),
-                shape = RoundedCornerShape(12.dp),
-                colors = CardDefaults.cardColors(containerColor = cardColor),
-            ) {
-                Column(modifier = Modifier.padding(horizontal = 16.dp, vertical = 4.dp)) {
-                    CalendarDropdownRow(
-                        label = stringResource(Res.string.widget_setting_theme),
-                        currentValue = theme.calDisplayName(),
-                        options = WidgetTheme.entries.map { it.name to it.calDisplayName() },
-                        onSelect = { theme = WidgetTheme.valueOf(it) },
-                        accentColor = accentColor,
-                    )
-                    Box(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(0.5.dp)
-                            .background(Color(0xFF3A3A3A)),
-                    )
-                    CalendarDropdownRow(
-                        label = stringResource(Res.string.widget_setting_font_size),
-                        currentValue = fontSize.calDisplayName(),
-                        options = WidgetFontSize.entries.map { it.name to it.calDisplayName() },
-                        onSelect = { fontSize = WidgetFontSize.valueOf(it) },
-                        accentColor = accentColor,
-                    )
-                }
+            WidgetSettingsSectionHeader(title = stringResource(Res.string.widget_settings_section_appearance))
+            WidgetSettingsCard {
+                WidgetDropdownSettingRow(
+                    label = stringResource(Res.string.widget_setting_theme),
+                    currentValue = theme.displayName(),
+                    options = themeOptions,
+                    onSelect = { onThemeChange(WidgetTheme.valueOf(it)) },
+                    enabled = enabled,
+                )
+                WidgetSettingsDivider()
+                WidgetDropdownSettingRow(
+                    label = stringResource(Res.string.widget_setting_font_size),
+                    currentValue = fontSize.displayName(),
+                    options = fontSizeOptions,
+                    onSelect = { onFontSizeChange(WidgetFontSize.valueOf(it)) },
+                    enabled = enabled,
+                )
             }
 
-            Spacer(modifier = Modifier.height(32.dp))
+            Spacer(modifier = Modifier.height(dimens.spacerXXLarge))
         }
     }
 }
-
-// -- Preview Section --
 
 @Composable
 private fun CalendarPreviewSection(
     theme: WidgetTheme,
     fontSize: WidgetFontSize,
 ) {
-    val isDark = theme == WidgetTheme.DARK ||
-            (theme == WidgetTheme.SYSTEM && isSystemInDarkTheme())
-    val bgColor = if (isDark) Color(0xFF1E1E1E) else Color(0xFFF5F5F5)
-    val textColor = if (isDark) Color.White else Color.Black
-    val subtleColor = if (isDark) Color.Gray else Color.DarkGray
-    val accentColor = Color(0xFF4D9EFF)
+    val dimens = OpenTasksTheme.dimens
+    val palette = rememberWidgetPreviewPalette(theme)
 
     val titleSp = when (fontSize) {
         WidgetFontSize.SMALL -> 11.sp
@@ -204,56 +145,44 @@ private fun CalendarPreviewSection(
         WidgetFontSize.LARGE -> 12.sp
     }
 
-    val dayHeaders = listOf("S", "M", "T", "W", "T", "F", "S")
-    // Preview: March 2026 (starts on Sunday, 31 days)
-    val previewDays = listOf(
-        listOf(1, 2, 3, 4, 5, 6, 7),
-        listOf(8, 9, 10, 11, 12, 13, 14),
-        listOf(15, 16, 17, 18, 19, 20, 21),
-        listOf(22, 23, 24, 25, 26, 27, 28),
-        listOf(29, 30, 31, 0, 0, 0, 0),
-    )
     val todayDay = 26
-    val daysWithTasks = setOf(5, 12, 18, 26, 30)
 
     Column(
         modifier = Modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(16.dp))
-            .background(bgColor)
-            .padding(8.dp),
+            .clip(RoundedCornerShape(dimens.cornerXLarge))
+            .background(palette.background)
+            .padding(dimens.paddingMedium),
     ) {
-        // Header
         Row(
             modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            Text(text = "\u25C2", color = textColor, fontSize = 16.sp)
+            Text(text = "\u25C2", color = palette.text, fontSize = 16.sp)
             Text(
-                text = "March 2026",
-                color = textColor,
+                text = stringResource(Res.string.widget_preview_month_sample),
+                color = palette.text,
                 fontSize = titleSp,
                 fontWeight = FontWeight.Bold,
                 modifier = Modifier.weight(1f),
                 textAlign = TextAlign.Center,
             )
-            Text(text = "\u25B8", color = textColor, fontSize = 16.sp)
+            Text(text = "\u25B8", color = palette.text, fontSize = 16.sp)
             Text(
                 text = " \u22EE",
-                color = textColor,
+                color = palette.text,
                 fontSize = 16.sp,
                 fontWeight = FontWeight.Bold,
             )
         }
 
-        Spacer(modifier = Modifier.height(4.dp))
+        Spacer(modifier = Modifier.height(dimens.spacerSmall))
 
-        // Day headers
         Row(modifier = Modifier.fillMaxWidth()) {
-            dayHeaders.forEach { header ->
+            CALENDAR_PREVIEW_DAY_HEADERS.forEach { header ->
                 Text(
                     text = header,
-                    color = subtleColor,
+                    color = palette.subtle,
                     fontSize = headerSp,
                     fontWeight = FontWeight.Medium,
                     modifier = Modifier.weight(1f),
@@ -262,12 +191,13 @@ private fun CalendarPreviewSection(
             }
         }
 
-        Spacer(modifier = Modifier.height(2.dp))
+        Spacer(modifier = Modifier.height(dimens.paddingTiny))
 
-        // Week rows
-        previewDays.forEach { week ->
+        CALENDAR_PREVIEW_DAYS.forEach { week ->
             Row(
-                modifier = Modifier.fillMaxWidth().padding(vertical = 2.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(vertical = dimens.paddingTiny),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 week.forEach { day ->
@@ -286,11 +216,11 @@ private fun CalendarPreviewSection(
                                 modifier = Modifier
                                     .size(22.dp)
                                     .clip(CircleShape)
-                                    .background(accentColor),
+                                    .background(palette.accent),
                                 contentAlignment = Alignment.Center,
                             ) {
                                 Text(
-                                    text = if (day in daysWithTasks) "$day\u2022" else "$day",
+                                    text = if (day in CALENDAR_PREVIEW_TASK_DAYS) "$day\u2022" else "$day",
                                     color = Color.White,
                                     fontSize = daySp,
                                     fontWeight = FontWeight.Bold,
@@ -300,8 +230,8 @@ private fun CalendarPreviewSection(
                         }
                     } else {
                         Text(
-                            text = if (day in daysWithTasks) "$day\u2022" else "$day",
-                            color = if (day in daysWithTasks) accentColor else textColor,
+                            text = if (day in CALENDAR_PREVIEW_TASK_DAYS) "$day\u2022" else "$day",
+                            color = if (day in CALENDAR_PREVIEW_TASK_DAYS) palette.accent else palette.text,
                             fontSize = daySp,
                             modifier = Modifier.weight(1f),
                             textAlign = TextAlign.Center,
@@ -311,61 +241,4 @@ private fun CalendarPreviewSection(
             }
         }
     }
-}
-
-// -- Settings rows --
-
-@Composable
-private fun CalendarDropdownRow(
-    label: String,
-    currentValue: String,
-    options: List<Pair<String, String>>,
-    onSelect: (String) -> Unit,
-    accentColor: Color,
-) {
-    var expanded by remember { mutableStateOf(false) }
-
-    Box {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .clickable { expanded = true }
-                .padding(vertical = 14.dp),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Text(text = label, color = Color.White, fontSize = 15.sp)
-            Text(text = currentValue, color = accentColor, fontSize = 15.sp)
-        }
-        DropdownMenu(
-            expanded = expanded,
-            onDismissRequest = { expanded = false },
-        ) {
-            options.forEach { (key, display) ->
-                DropdownMenuItem(
-                    text = { Text(display) },
-                    onClick = {
-                        onSelect(key)
-                        expanded = false
-                    },
-                )
-            }
-        }
-    }
-}
-
-// -- Display name extensions --
-
-@Composable
-private fun WidgetTheme.calDisplayName(): String = when (this) {
-    WidgetTheme.DARK -> stringResource(Res.string.widget_theme_dark)
-    WidgetTheme.LIGHT -> stringResource(Res.string.widget_theme_light)
-    WidgetTheme.SYSTEM -> stringResource(Res.string.widget_theme_system)
-}
-
-@Composable
-private fun WidgetFontSize.calDisplayName(): String = when (this) {
-    WidgetFontSize.SMALL -> stringResource(Res.string.widget_font_size_small)
-    WidgetFontSize.NORMAL -> stringResource(Res.string.widget_font_size_normal)
-    WidgetFontSize.LARGE -> stringResource(Res.string.widget_font_size_large)
 }

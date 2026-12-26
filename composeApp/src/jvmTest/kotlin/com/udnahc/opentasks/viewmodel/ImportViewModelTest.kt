@@ -20,6 +20,7 @@ import com.udnahc.opentasks.testutil.FakeTaskRepository
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.test.advanceUntilIdle
+import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
 import kotlinx.datetime.LocalDateTime
 import kotlinx.datetime.TimeZone
@@ -27,6 +28,7 @@ import kotlinx.datetime.toInstant
 import kotlinx.datetime.toLocalDateTime
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 import kotlin.time.Instant
@@ -236,6 +238,43 @@ class ImportViewModelTest : MainDispatcherRule() {
         assertEquals("Planning", taskRepository.inserted.single().title)
         viewModel.onIntent(ImportCalendarIntent.Dismiss(result))
         assertEquals(ImportCalendarUiState(permissionStatus = CalendarPermissionStatus.GRANTED), viewModel.uiState.value)
+    }
+
+    @Test
+    fun importCalendarViewModelRejectsBlankZeroAndOverflowRangeAndImportsValidValue() = runTest(dispatcher) {
+        var fetchCalls = 0
+        val provider = object : CalendarProvider {
+            override fun isAvailable(): Boolean = true
+            override suspend fun checkPermission(): CalendarPermissionStatus = CalendarPermissionStatus.GRANTED
+            override suspend fun requestPermission(): CalendarPermissionStatus = CalendarPermissionStatus.GRANTED
+            override suspend fun fetchEvents(startUtcMillis: Long, endUtcMillis: Long): List<CalendarEvent> {
+                fetchCalls++
+                return emptyList()
+            }
+        }
+        val vm = ImportCalendarViewModel(
+            fetchCalendarEvents = FetchCalendarEventsUseCase(provider),
+            checkCalendarPermission = CheckCalendarPermissionUseCase(provider),
+            importAction = importCalendarEventsAction(FakeTaskRepository()),
+            ioDispatcher = dispatcher,
+        )
+
+        for (invalid in listOf("", "0", "99999999999999", "100")) {
+            vm.onIntent(ImportCalendarIntent.RangeText(invalid))
+            assertFalse(vm.uiState.value.isRangeValid, "Expected '$invalid' to be invalid")
+            vm.onIntent(ImportCalendarIntent.ImportEvents)
+            runCurrent()
+            assertEquals(0, fetchCalls)
+        }
+
+        vm.onIntent(ImportCalendarIntent.RangeUnit(ImportRangeUnit.WEEKS))
+        vm.onIntent(ImportCalendarIntent.RangeText("3"))
+        assertTrue(vm.uiState.value.isRangeValid)
+        assertEquals(3, vm.uiState.value.parsedRangeValue)
+        vm.onIntent(ImportCalendarIntent.ImportEvents)
+        advanceUntilIdle()
+        assertEquals(1, fetchCalls)
+        assertEquals(0, vm.uiState.value.importedCount)
     }
 
     private fun importCalendarEventsAction(taskRepository: FakeTaskRepository): ImportCalendarEventsAction {

@@ -412,8 +412,8 @@ internal fun TaskListTopBar(
                         onClick = { onViewModeSelected(mode) },
                         shape = SegmentedButtonDefaults.itemShape(index, TaskListViewMode.entries.size),
                         colors = SegmentedButtonDefaults.colors(
-                            activeContainerColor = PrimaryBlue,
-                            activeContentColor = Color.White,
+                            activeContainerColor = MaterialTheme.colorScheme.primary,
+                            activeContentColor = if (isReimagined) MaterialTheme.colorScheme.onPrimary else Color.White,
                         ),
                         icon = {
                             Icon(
@@ -463,11 +463,11 @@ internal fun AllViewsButton(onClick: () -> Unit) {
         Icon(
             painter = painterResource(Res.drawable.ic_chevron_left),
             contentDescription = null,
-            tint = PrimaryBlue,
+            tint = MaterialTheme.colorScheme.primary,
             modifier = Modifier.size(dimens.iconDefault),
         )
         Spacer(Modifier.width(dimens.spacerSmall))
-        Text(text = stringResource(Res.string.all_views), color = PrimaryBlue)
+        Text(text = stringResource(Res.string.all_views), color = MaterialTheme.colorScheme.primary)
     }
 }
 

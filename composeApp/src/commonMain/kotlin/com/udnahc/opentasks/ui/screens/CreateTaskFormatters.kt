@@ -1,7 +1,9 @@
 package com.udnahc.opentasks.ui.screens
 
 import androidx.compose.runtime.Composable
+import com.udnahc.opentasks.data.model.Category
 import com.udnahc.opentasks.data.model.RecurrenceType
+import com.udnahc.opentasks.data.model.TaskPriority
 import opentasks.composeapp.generated.resources.Res
 import opentasks.composeapp.generated.resources.am
 import opentasks.composeapp.generated.resources.apr
@@ -15,18 +17,24 @@ import opentasks.composeapp.generated.resources.every_weekday
 import opentasks.composeapp.generated.resources.feb
 import opentasks.composeapp.generated.resources.february
 import opentasks.composeapp.generated.resources.fri
+import opentasks.composeapp.generated.resources.high_priority
+import opentasks.composeapp.generated.resources.ic_inbox
+import opentasks.composeapp.generated.resources.ic_list
 import opentasks.composeapp.generated.resources.jan
 import opentasks.composeapp.generated.resources.january
 import opentasks.composeapp.generated.resources.jul
 import opentasks.composeapp.generated.resources.july
 import opentasks.composeapp.generated.resources.jun
 import opentasks.composeapp.generated.resources.june
+import opentasks.composeapp.generated.resources.low_priority
 import opentasks.composeapp.generated.resources.mar
 import opentasks.composeapp.generated.resources.march
 import opentasks.composeapp.generated.resources.may
 import opentasks.composeapp.generated.resources.may_short
+import opentasks.composeapp.generated.resources.medium_priority
 import opentasks.composeapp.generated.resources.mon
 import opentasks.composeapp.generated.resources.monthly
+import opentasks.composeapp.generated.resources.no_priority
 import opentasks.composeapp.generated.resources.none
 import opentasks.composeapp.generated.resources.nov
 import opentasks.composeapp.generated.resources.november
@@ -42,7 +50,19 @@ import opentasks.composeapp.generated.resources.tue
 import opentasks.composeapp.generated.resources.wed
 import opentasks.composeapp.generated.resources.weekly
 import opentasks.composeapp.generated.resources.yearly
+import org.jetbrains.compose.resources.DrawableResource
 import org.jetbrains.compose.resources.stringResource
+
+@Composable
+internal fun priorityLabel(priority: TaskPriority): String = when (priority) {
+    TaskPriority.HIGH -> stringResource(Res.string.high_priority)
+    TaskPriority.MEDIUM -> stringResource(Res.string.medium_priority)
+    TaskPriority.LOW -> stringResource(Res.string.low_priority)
+    TaskPriority.NONE -> stringResource(Res.string.no_priority)
+}
+
+internal fun categoryIconRes(category: Category): DrawableResource =
+    if (category.icon == "inbox") Res.drawable.ic_inbox else Res.drawable.ic_list
 
 @Composable
 internal fun recurrenceLabel(type: RecurrenceType): String = when (type) {
@@ -99,19 +119,19 @@ internal fun monthNameShort(month: Int): String = when (month) {
 }
 
 @Composable
+internal fun weekdayNameShort(dayIndex: Int): String = when (dayIndex) {
+    0 -> stringResource(Res.string.sun)
+    1 -> stringResource(Res.string.mon)
+    2 -> stringResource(Res.string.tue)
+    3 -> stringResource(Res.string.wed)
+    4 -> stringResource(Res.string.thu)
+    5 -> stringResource(Res.string.fri)
+    6 -> stringResource(Res.string.sat)
+    else -> ""
+}
+
+@Composable
 internal fun dayOfWeekName(
     firstDayOfMonth: Int,
     day: Int
-): String {
-    val dayOfWeek = (firstDayOfMonth + day - 1) % 7
-    return when (dayOfWeek) {
-        0 -> stringResource(Res.string.sun)
-        1 -> stringResource(Res.string.mon)
-        2 -> stringResource(Res.string.tue)
-        3 -> stringResource(Res.string.wed)
-        4 -> stringResource(Res.string.thu)
-        5 -> stringResource(Res.string.fri)
-        6 -> stringResource(Res.string.sat)
-        else -> ""
-    }
-}
+): String = weekdayNameShort((firstDayOfMonth + day - 1) % 7)

@@ -271,11 +271,19 @@ internal fun ReimaginedNotesWorkspace(
         onDismiss = { pendingSwitch = null },
         onDiscard = { val next = pendingSwitch; pendingSwitch = null; next?.invoke() },
     )
-    if (confirmDelete && onDelete != null && !isMissing) AlertDialog(
-        onDismissRequest = { confirmDelete = false }, title = { Text(stringResource(Res.string.delete_note_title)) }, text = { Text(stringResource(Res.string.delete_note_message)) },
-        confirmButton = { TextButton(onClick = { confirmDelete = false; onDelete() }, enabled = !isBusy) { Text(stringResource(Res.string.delete)) } },
-        dismissButton = { TextButton(onClick = { confirmDelete = false }) { Text(stringResource(Res.string.cancel)) } },
-    )
+    if (confirmDelete && onDelete != null && !isMissing) {
+        ConfirmDestructiveDialog(
+            title = stringResource(Res.string.delete_note_title),
+            message = stringResource(Res.string.delete_note_message),
+            confirmLabel = stringResource(Res.string.delete),
+            enabled = !isBusy,
+            onConfirm = {
+                confirmDelete = false
+                onDelete()
+            },
+            onDismiss = { confirmDelete = false },
+        )
+    }
 }
 
 @Composable

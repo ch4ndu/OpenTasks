@@ -36,6 +36,7 @@ import androidx.compose.ui.window.DialogProperties
 import com.udnahc.opentasks.ExternalInputFailure
 import com.udnahc.opentasks.data.auth.AccountFailure
 import com.udnahc.opentasks.data.auth.AccountProblem
+import com.udnahc.opentasks.data.auth.TokenStorageWarning
 import com.udnahc.opentasks.data.auth.AccountSessionState
 import com.udnahc.opentasks.data.auth.BackendConfig
 import com.udnahc.opentasks.data.auth.CacheBinding
@@ -62,7 +63,7 @@ import org.jetbrains.compose.resources.stringResource
 internal fun BackendSetup(
     isBusy: Boolean,
     error: AccountUiError?,
-    storageWarning: String?,
+    storageWarning: TokenStorageWarning?,
     loadConfig: suspend () -> BackendConfig?,
     testBackend: suspend (String) -> BackendConfig.PocketBase,
     onSubmit: (BackendConfig, String, String) -> Unit,
@@ -259,7 +260,7 @@ private fun FirebaseSettings(
             pickFile(ImportFileType.FIREBASE_JSON)
         },
         enabled = enabled,
-        modifier = Modifier.fillMaxWidth(),
+        modifier = Modifier.fillMaxWidth().heightIn(min = OpenTasksTheme.dimens.minimumInteractiveTargetSize),
     ) { Text(stringResource(Res.string.firebase_import)) }
     SettingsField(project, stringResource(Res.string.firebase_project_id), enabled, readOnly = pin != null) { project = it }
     SettingsField(key, stringResource(Res.string.firebase_web_key), enabled) { key = it }
@@ -378,10 +379,11 @@ private fun SetupProgress() {
 
 @Composable
 internal fun SetupNavigation(isBusy: Boolean, onBack: (() -> Unit)?, onCancel: () -> Unit) {
-    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+    Row(Modifier.fillMaxWidth()) {
         if (onBack != null) {
             TextButton(onClick = onBack, enabled = !isBusy) { Text(stringResource(Res.string.back)) }
         }
+        androidx.compose.foundation.layout.Spacer(Modifier.weight(1f))
         DialogCancelTextButton(onClick = onCancel, enabled = !isBusy)
     }
 }

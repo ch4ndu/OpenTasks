@@ -11,6 +11,7 @@ import com.udnahc.opentasks.data.auth.AccountRepository
 import com.udnahc.opentasks.data.auth.AccountSessionFreshness
 import com.udnahc.opentasks.data.auth.AccountSessionState
 import com.udnahc.opentasks.data.auth.AuthTokenStore
+import com.udnahc.opentasks.data.auth.TokenStorageWarning
 import com.udnahc.opentasks.data.auth.AuthenticatedAccount
 import com.udnahc.opentasks.data.auth.BackendConfig
 import com.udnahc.opentasks.data.auth.CacheBinding
@@ -495,7 +496,7 @@ class AuthViewModelTest : MainDispatcherRule() {
     @Test
     fun exposesWarningFromTokenStorageUseCase() {
         val store = object : AuthTokenStore by NoOpAuthTokenStore {
-            override val storageWarning = "credential storage unavailable"
+            override val storageWarning = TokenStorageWarning.OWNER_ONLY_FILE
         }
         assertEquals(store.storageWarning, authViewModel(FakeAccountRepository(), tokenStore = store).storageWarning)
     }

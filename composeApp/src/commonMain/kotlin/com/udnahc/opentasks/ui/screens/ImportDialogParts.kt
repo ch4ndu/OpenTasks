@@ -15,7 +15,6 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.window.DialogProperties
 import androidx.compose.ui.Modifier
 import com.udnahc.opentasks.ui.theme.OpenTasksTheme
-import com.udnahc.opentasks.ui.theme.PrimaryBlue
 import opentasks.composeapp.generated.resources.Res
 import opentasks.composeapp.generated.resources.import_success
 import opentasks.composeapp.generated.resources.importing
@@ -85,7 +84,7 @@ internal fun FileImportDialogContent(
             }
         },
         dismissButton = {
-            if (!isLoading && importedCount == null) {
+            if (!isLoading && importedCount == null && errorText == null) {
                 ImportCancelButton(onDismiss)
             }
         },
@@ -109,7 +108,7 @@ internal fun ImportLoadingRow() {
 internal fun ImportSuccessText(text: String) {
     Text(
         text = text,
-        color = PrimaryBlue,
+        color = MaterialTheme.colorScheme.primary,
     )
 }
 

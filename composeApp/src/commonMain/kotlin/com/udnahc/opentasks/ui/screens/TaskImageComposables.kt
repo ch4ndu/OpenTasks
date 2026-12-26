@@ -181,8 +181,9 @@ private fun PendingImageThumbnail(
                 RoundedCornerShape(dimens.cornerMedium),
             ),
     ) {
+        val shortName = remember(image.fileName) { image.fileName.substringBeforeLast('.').take(8) }
         Text(
-            text = image.fileName.substringBeforeLast('.').take(8),
+            text = shortName,
             style = MaterialTheme.typography.labelSmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
             modifier = Modifier.align(Alignment.Center).padding(dimens.paddingTiny),
@@ -230,7 +231,7 @@ internal fun AttachmentSyncBadge(
 ) {
     val dimens = OpenTasksTheme.dimens
     val (label, color, icon) = when (state) {
-        AttachmentSyncState.SYNCED -> Triple(stringResource(Res.string.done), PrimaryBlue, Res.drawable.ic_check_circle)
+        AttachmentSyncState.SYNCED -> Triple(stringResource(Res.string.done), MaterialTheme.colorScheme.primary, Res.drawable.ic_check_circle)
         AttachmentSyncState.FAILED -> Triple(stringResource(Res.string.image_failed), MaterialTheme.colorScheme.error, Res.drawable.ic_info)
         AttachmentSyncState.BLOCKED -> Triple(stringResource(Res.string.image_blocked), MaterialTheme.colorScheme.error, Res.drawable.ic_info)
         AttachmentSyncState.NEEDS_DOWNLOAD -> Triple(stringResource(Res.string.image_pending), MaterialTheme.colorScheme.tertiary, Res.drawable.ic_info)
@@ -301,23 +302,17 @@ private fun TaskImageViewer(
             }
         }
         if (showDeleteConfirm) {
-            AlertDialog(
-                onDismissRequest = { showDeleteConfirm = false },
-                title = { Text(stringResource(Res.string.delete_image_title), fontWeight = FontWeight.Bold) },
-                text = { Text(stringResource(Res.string.delete_image_message)) },
-                confirmButton = {
-                    TextButton(enabled = enabled, onClick = {
-                        showDeleteConfirm = false
-                        onDelete()
-                    }) {
-                        Text(stringResource(Res.string.delete), color = MaterialTheme.colorScheme.error)
-                    }
+            ConfirmDestructiveDialog(
+                title = stringResource(Res.string.delete_image_title),
+                message = stringResource(Res.string.delete_image_message),
+                confirmLabel = stringResource(Res.string.delete),
+                confirmEnabled = enabled,
+                dismissEnabled = true,
+                onConfirm = {
+                    showDeleteConfirm = false
+                    onDelete()
                 },
-                dismissButton = {
-                    TextButton(onClick = { showDeleteConfirm = false }) {
-                        Text(stringResource(Res.string.cancel))
-                    }
-                },
+                onDismiss = { showDeleteConfirm = false },
             )
         }
     }

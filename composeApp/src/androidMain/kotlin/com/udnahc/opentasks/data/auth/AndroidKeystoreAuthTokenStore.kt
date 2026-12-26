@@ -88,8 +88,8 @@ class AndroidKeystoreAuthTokenStore(
                 ?: throw SecureTokenStoreException("Android auth token record is empty")
         } catch (error: SecureTokenStoreException) {
             throw error
-        } catch (error: Throwable) {
-            throw SecureTokenStoreException("Android auth token could not be decrypted", error)
+        } catch (_: Throwable) {
+            throw SecureTokenStoreException("Android auth token could not be decrypted")
         }
     }
 
@@ -101,8 +101,8 @@ class AndroidKeystoreAuthTokenStore(
             val iv = Base64.encodeToString(cipher.iv, Base64.NO_WRAP)
             val encodedCiphertext = Base64.encodeToString(ciphertext, Base64.NO_WRAP)
             return "$iv$DELIMITER$encodedCiphertext"
-        } catch (error: Throwable) {
-            throw SecureTokenStoreException("Android auth token encryption failed", error)
+        } catch (_: Throwable) {
+            throw SecureTokenStoreException("Android auth token encryption failed")
         }
     }
 
@@ -124,8 +124,8 @@ class AndroidKeystoreAuthTokenStore(
                     .build()
             )
             return generator.generateKey()
-        } catch (error: Throwable) {
-            throw SecureTokenStoreException("Android Keystore auth key is unavailable", error)
+        } catch (_: Throwable) {
+            throw SecureTokenStoreException("Android Keystore auth key is unavailable")
         }
     }
 

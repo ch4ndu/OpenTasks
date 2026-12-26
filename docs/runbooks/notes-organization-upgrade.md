@@ -1,5 +1,7 @@
 # Notes organization upgrade
 
+> **Historical only · Legacy PocketBase migration 015.** Do not apply this procedure to the current server or use it to transfer an old library. Preserve the original clients, server and backups. See [current provider operations](../engineering/operations.md) and [note organization today](../features/notes.md).
+
 This change adds Room schema 17 and four fields to the existing owner-scoped PocketBase `notes` collection. It does not deploy the server migration automatically.
 
 1. Back up the server database and client caches. Complete or recover any pending account replacement or seeding transition.

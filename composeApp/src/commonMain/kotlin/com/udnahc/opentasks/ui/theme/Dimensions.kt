@@ -114,6 +114,11 @@ data class OpenTasksDimensions(
     val writingMaxWidth: Dp = 840.dp,
     val libraryColumnWidth: Dp = 240.dp,
     val noteCardMinWidth: Dp = 220.dp,
+    val habitTableMaxWidth: Dp = 1120.dp,
+    val habitWhenColumnWidth: Dp = 120.dp,
+    val habitProgressColumnWidth: Dp = 128.dp,
+    val habitProgressDotSize: Dp = 8.dp,
+    val habitSheetIconFieldWidth: Dp = 96.dp,
     val taskOverviewMaxWidth: Dp,       // 640.dp (two-column Tasks overview)
 )
 

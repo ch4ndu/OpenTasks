@@ -1,39 +1,15 @@
-# OpenTasks Documentation
+# OpenTasks documentation
 
-This folder contains durable project documentation for app functionality and implementation architecture.
+## [Use OpenTasks](user-guide/README.md)
 
-## Feature Docs
+[Get started](user-guide/getting-started.md) · [Choose how to sync](user-guide/sync/README.md) · [Set up Firebase](user-guide/sync/firebase-setup.md) · [Set up PocketBase](user-guide/sync/pocketbase-setup.md) · [Get help](user-guide/troubleshooting.md)
 
-- [Tasks](features/tasks.md) - full-editor and Quick Add creation, bounded date/time/recurrence parsing, organization, matrix/list/board views, subtasks, and task images.
-- [Calendar](features/calendar.md) - calendar views, task/countdown display, and calendar interactions.
-- [Notes](features/notes.md) - rich note creation, editing, storage, and sync.
-- [Countdowns](features/countdowns.md) - countdown types, visibility, recurrence, and reminders.
-- [Settings](features/settings.md) - Local only, Firebase and PocketBase account controls, empty-account uploads, preferences, import/export entry points, and local data reset.
-- [Widgets](features/widgets.md) - Android task, calendar, and week widgets.
+Learn everyday tasks, connect your devices and understand what happens to your data.
 
-## Shared Capability Docs
+## [Develop and maintain OpenTasks](engineering/README.md)
 
-- [Attachments](features/common/attachments.md) - owner-based attachment design, current task image behavior, local storage, and Cloud Storage transfers.
-- [Reminders](features/common/reminders.md) - task and countdown notification behavior.
-- [Sync and Storage](features/common/sync-and-storage.md) - active-cache modes, Room, timestamps, soft deletes, provider sync, conflict recovery, and migrations.
-- [Import and Export](features/common/import-export.md) - calendar import, ICS, CSV, and system share intake.
+[Build and run](engineering/development.md) · [Architecture](ARCHI.md) · [Run the services](engineering/operations.md) · [Verify a change](engineering/verification.md) · [Release](engineering/release.md) · [History](engineering/history.md)
 
-## Project Docs
+Find implementation details, operating procedures and engineering conventions.
 
-- [README](../README.md) - project overview, screenshots, build steps, and sync setup.
-- [PocketBase setup](runbooks/pocketbase-setup.md) - fresh server, HTTPS and operations.
-- [Provider verification](runbooks/sync-provider-verification.md) - release and isolation checks.
-- [Firebase verification](runbooks/firebase-verification.md) - configuration and end-to-end test cases.
-- [Import recovery](runbooks/firebase-import-recovery.md) - safely resume an interrupted upload.
-- [Roadmap](../ROADMAP.md) - planned and completed feature ideas.
-
-## Development Guidance
-
-The `docs/ai/` files are implementation and review rules for AI-assisted development. They are not feature manuals, but they remain the canonical source for architecture conventions:
-
-- [Architecture](ai/architecture.md)
-- [Feature Implementation](ai/feature-implementation.md)
-- [Data, Sync, and Date/Time](ai/data-sync-time.md)
-- [UI and Compose](ai/ui.md)
-- [Android Widgets](ai/widgets.md)
-- [Audit Checklist](ai/audit.md)
+[Back to OpenTasks](../README.md)

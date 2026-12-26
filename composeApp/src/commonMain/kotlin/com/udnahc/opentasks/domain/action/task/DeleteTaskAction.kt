@@ -24,8 +24,8 @@ class DeleteTaskAction(
     private val mutationGate: AccountMutationGate,
     internal val accountBoundaryExecutor: AccountBoundaryExecutor? = null,
     private val tombstoneFileCleanup: AttachmentTombstoneFileCleanup? = null,
+    private val coordinator: TaskWriteCoordinator = TaskWriteCoordinator(repository),
 ) {
-    private val coordinator = TaskWriteCoordinator(repository)
 
     suspend operator fun invoke(taskId: String): CommittedMutation<TaskWriteResult> = withActionBoundary {
         log.d { "Soft-deleting task: $taskId" }
@@ -41,19 +41,8 @@ class DeleteTaskAction(
                 } else {
                     cleanupNeverUploadedAttachmentFiles(deletion.neverUploadedFilePaths)
                 }
-                if (rebuildReminderQueueAction != null) {
-                    rebuildReminderQueueAction.afterRecordChangeResult(
-                        scheduleDirectly = { scheduleTaskRemindersAction(taskId) },
-                    )
-                } else {
-                    try {
-                        scheduleTaskRemindersAction(taskId)
-                        null
-                    } catch (error: kotlinx.coroutines.CancellationException) {
-                        throw error
-                    } catch (error: Exception) {
-                        error
-                    }
+                runTaskReminderMaintenance(rebuildReminderQueueAction) {
+                    scheduleTaskRemindersAction(taskId)
                 }
             }
             TaskGraphDeletionResult.Missing -> null

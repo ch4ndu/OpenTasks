@@ -1,136 +1,85 @@
+[Engineering Guide](../engineering/README.md) / Task workflows
+
 # Tasks
 
-## Overview
+The [task walkthrough](../user-guide/tasks.md) covers everyday actions. Matrix, Tasks, Calendar and Android widgets read the same Room records. Lists correspond to categories in code. Sections belong to a list. Tags cross lists through separate `task_tags` records.
 
-The Reimagined Matrix always includes tasks from all lists, including completed tasks. Its overview shows up to seven tasks per quadrant with access to the complete quadrant list; it has no list filter, completed toggle, or Board mode. Classic retains its existing six-row preview and completed-task inclusion. Both use the same task records, priority meanings, completion choices, and creation chooser. Creating a task from a quadrant preserves its priority and uses Inbox as the default list. Task-list and Shortlist Board modes remain available independently. Reimagined Tasks also exposes the existing Shortlist chooser and completion actions directly in the overview.
+## Views and counts
 
-If a full quadrant view cannot read its task data, it shows a local retry action while keeping Back available. Classic list mode also reports failures reading list names; Classic Board and Reimagined quadrant views do not wait for those names.
+`TaskOverviewViewModel` combines **Your lists**, **New list**, Shortlist and the six smart views. `ObserveTaskOverviewCountsUseCase` counts unfinished tasks only. `ObserveTasksForFilterUseCase` uses the same `TaskListFilter` predicates for each destination. Day boundaries are local.
 
-Tasks are the main work item in OpenTasks. A task can have a title, rich-text description, subtasks, category, section, tags, priority, status, due date range, recurrence, reminders, calendar metadata, and image attachments.
+| View | Membership |
+| --- | --- |
+| Today | Unfinished tasks due before tomorrow, including overdue tasks. The completed section uses today’s completion date. |
+| Overdue | Unfinished tasks due before today. |
+| Starred | Starred tasks, including completed ones in the destination. |
+| No date | Unfinished tasks without a deadline. |
+| High priority | Unfinished tasks with `HIGH` priority. |
+| Due this week | Unfinished tasks due today or in the following six days. |
 
-Tasks appear in multiple views:
+Each list also includes its completed tasks. **All views** or Back returns to the overview. Returning from an editor restores the open view. `TaskListViewModel` projects one filter in **List** or **Board** mode. Board groups by **To Do**, **In Progress** and **Done**. Sort options cover recent updates, deadline, priority and title. The Sort control announces the current order. List-only reads such as image summaries must leave mode switching available on failure.
 
-- Eisenhower Matrix groups tasks by priority quadrant.
-- Task List shows category and smart-filter views.
-- Board mode groups tasks by status.
-- Calendar shows dated tasks alongside countdowns.
-- Android widgets show filtered task summaries.
+### Matrix
 
-Task image attachment behavior is documented in [Attachments](common/attachments.md).
+`MatrixViewModel` groups all lists, including completed tasks, by priority. `HIGH` is urgent and important, `MEDIUM` is important only, `LOW` is urgent only and `NONE` is neither. Classic previews six rows per quadrant and Reimagined seven. Each opens the full quadrant. Only Classic quadrant detail offers Board. Reimagined has no Matrix list filter or completed toggle.
 
-## User Flow
+Prepare due labels for the full detail list. Only Classic list detail depends on category names. A task read failure offers local retry and keeps Back available. Reload full task data before editing a projected row.
 
-Users create tasks from the matrix, task list, calendar, system share intake, and import flows. On Matrix, Task List, Calendar, and Quadrant Detail, the floating action button opens a chooser between Quick Add and the full task editor. The create/edit task screen owns detailed form state until save, while Quick Add owns only its entry-scoped title and inference state; both write through domain actions.
+## Quick add
 
-Important task workflows:
+Matrix, task lists, Calendar and quadrant detail share a choice of **Quick add** or **Full task**. Both routes receive the same creation context. A list supplies its category. The overview and smart views use Inbox without applying the selected filter. Calendar supplies the selected date. A quadrant supplies its priority. The default creation route uses priority ordinal zero (`HIGH`).
 
-- Create or edit a title, rich description, due date, recurrence, priority, category, and section.
-- Add subtasks as structured checklist rows stored separately from the rich description.
-- Mark tasks as To Do, In Progress, or Done.
-- Star tasks and use the Starred smart filter.
-- Assign tags for cross-category organization.
-- Open the Tasks tab on an overview of the six smart views (Today, Overdue, Starred, No date, High priority, Due this week) and the user's lists, each with a live count of unfinished tasks. Tapping one opens that view inside Tasks; All views or Back returns to the overview, and returning from a task editor restores the open view.
-- Create a list from the overview's New list action.
-- Sort task lists by Recently Updated, Deadline, Priority, or Title.
-- Add more details such as section, location, URL, organizer, event status, and attendees.
-- Open a task location in the platform maps app when a location is present.
-- Add task images from gallery or camera where the platform supports it.
-- Open task reminder notifications into a home-screen bottom sheet with Mark Done, Got It, and Edit Task actions.
-- Delete tasks through soft deletion so sync can propagate tombstones.
+`QuickAddTaskViewModel` captures one reference time and account boundary per navigation entry. `ParseQuickTaskInputUseCase` recognizes only trailing, token-bounded English clauses, offline.
+
+| Field | Supported forms |
+| --- | --- |
+| Date | `today`, `tomorrow`, `in N days` (1–365), `in N weeks` (1–52) and full weekday names |
+| Time | `at 3pm`, `at 3:15 pm` and equivalent AM forms, or 24-hour `at HH:MM` |
+| Recurrence | `daily`, `weekly`, `monthly`, `yearly`, their `every day` through `every year` equivalents, `every weekday` and `every Monday` or another weekday |
+
+The rightmost clause of each kind wins. Invalid, displaced and dismissed phrases remain literal. Changing a dismissed phrase can make it eligible again. A title must remain after parsing. The parser does not infer lists, tags, priorities, reminder offsets or arbitrary repeat intervals.
+
+Date precedence is explicit date, recurrence start, Calendar date, then the next strictly future occurrence of a time alone. A date without a time uses the all-day 08:00 local anchor. An explicit past time today stays overdue. **Add** and keyboard submission share a duplicate-save guard and call `AddTaskAction`. A stale account cannot accept the save.
+
+Reimagined **Open full editor** transfers the parsed title, exact deadline, all-day flag, recurrence, list and priority once without saving. A failed list-name lookup keeps the destination ID and shows the known name or an unavailable label.
+
+## Editor and persistence
+
+Each create or edit entry owns a `TaskFormViewModel` and a saveable draft. `TaskWriteCoordinator` applies changes to the current stored task through `TaskRepositoryImpl`, which converts timestamps to UTC and requests sync after commit. `TaskSyncAdapter` exchanges `TaskRecord` with either provider.
+
+- Rich descriptions use HTML. Checklist rows store `id`, `text` and `isChecked` in the synced `subtasks` JSON array. Drop blank rows and preserve identity, checkmarks and rich text across unchanged mode switches. Deleted-task recovery rejects malformed rows without consuming the draft.
+- A text-only edit preserves precise start and end instants, including overnight and multi-day ranges and older imported exclusive ends. Moving the start day shifts the end by the same civil-day distance. Time edits preserve the span. A new duration starts on the same day. Clearing the date clears the end. A reversed range blocks Save.
+- Ordinary saves preserve To Do or In Progress. Turning completion off restores the original incomplete status, or To Do for an entry opened on a completed task. An untouched reminder selection keeps the latest [stored reminder fields](common/reminders.md).
+- Location, URL, organizer, event status and attendees survive [calendar import](common/import-export.md), editing and sync. A location enables **Open in Maps**. [Task images](common/attachments.md) save after the task. Deletion commits the task, tag links and image tombstones together before file cleanup.
 
 ## Shortlist
 
-Shortlist is an explicit, persistent selection of unfinished tasks to tackle next. The overview shows it as a card above the smart views with its remaining count.
+`tasks.isShortlisted` is a synced selection of unfinished tasks. `SetTaskShortlistedAction` commits the change immediately, even from the editor. Removing a task from Shortlist leaves the task, dates, list, star and priority intact. Membership survives day changes. Completing a task or advancing an occurrence clears it. Reopening does not restore it.
 
-- Choose tasks opens a sheet with Suggestions and All tasks. Suggestions group unfinished, non-shortlisted tasks by the first matching rule: Not Urgent & Important (MEDIUM priority), then due today, then no due date. All tasks lists every unfinished, non-shortlisted task. Tasks are added only through their Add control.
-- Completing a task removes it from the Shortlist, including when a recurring occurrence advances. Reopening does not restore membership. Remove from Shortlist in the row menu clears membership only; it never deletes or edits the task.
-- The task editor has an Add to / Remove from Shortlist action for unfinished tasks. It commits immediately, like Delete, and is not part of the draft.
-- Due & overdue shows unfinished overdue or due-today tasks outside the Shortlist and links to Today.
-- Membership never resets by date and never changes due dates, reminders, list, star, or priority. Rows follow the task-list sort option with task ID as the tie-breaker.
+`ObserveShortlistUseCase` supplies the dedicated Shortlist screen and Reimagined overview actions. **Choose tasks → Suggestions** assigns each unfinished candidate to its first match, in order of medium priority, due today and no date. **All tasks** includes every unfinished candidate outside Shortlist. Only an explicit add changes membership. Rows follow the saved task sort with task ID breaking ties. **Due & overdue** counts outside tasks and links to **Today**.
 
 ## Weekly review
 
-Tasks overview → Weekly review opens four steps: Inbox, overdue work, important undated work (HIGH or MEDIUM), and the persistent Shortlist. Each step shows unfinished tasks. Open a task to edit it, complete it using the existing occurrence/series choice, or add/remove Shortlist membership. Previous/Next navigates the review; Finish review returns to the overview. Review does not reset the Shortlist or change dates automatically.
-
-Done requests completion explicitly, so repeated submission cannot reopen the task. Row actions are disabled while their status or Shortlist request is pending. A local read failure shows Retry instead of an empty review step.
+`WeeklyReviewViewModel` projects unfinished work in four steps. It shows Inbox, overdue tasks, important undated tasks (`HIGH` or `MEDIUM`), then Shortlist. Editing, completing and changing membership use existing task actions. **Done** requests completion explicitly so a repeated request cannot reopen a task. Pending writes disable row actions. A read failure offers retry. **Finish review** returns to the overview without rescheduling or clearing Shortlist.
 
 ## Completion logbook
 
-Tasks overview → Completion logbook shows completion snapshots with Last 7 days, Last 30 days, and All time filters, plus a list filter. The date windows include today and use local civil-day boundaries. Entries retain the title and list name captured when the task was completed, even if the task is subsequently renamed, moved, reopened, or deleted. A retained entry opens the task when it still exists; deleted tasks are identified as unavailable.
+`LogbookViewModel` filters by list and **Last 7 days**, **Last 30 days** or **All time**. Both windows include today. Events retain their title and list name through renames, moves, reopening and deletion. A row opens an existing task or reports it unavailable.
 
-Each accepted recurring occurrence completion is recorded once using the task ID and occurrence UTC instant as its identity. Ordinary tasks completed again after reopening produce another entry. Task updates and completion insertion commit in one Room writer transaction. Recurrence advancement, notification completion, editor completion, and board/list/Matrix completion use the same write boundary. Sync pulls do not manufacture additional entries.
-
-If two offline devices complete the same open task, sync keeps one completion. Reopen it before completing it again to add another entry. Imported completed CSV rows use their supplied completion time, or the import time when it is missing.
-
-Room migration 15 → 16 seeds entries for existing active DONE tasks with a known positive completion timestamp. Earlier recurring occurrences and unknown completion times cannot be reconstructed. History is independent of task/category deletion, uses the owner-scoped `task_completions` collection, and is included in account clearing, unsynced checks, server inventories, and empty-account uploads.
+- Editor, list, Board, Matrix and notification completions share the same write boundary. The task and its `task_completions` snapshot commit in one Room transaction. Pulls never synthesize history. Two devices completing the same open task converge on one event. Reopening and completing an ordinary task again creates another.
+- **Complete this occurrence** uses the task ID and original UTC occurrence as the event identity and checks for a stale schedule. A simultaneous date edit advances from the edited deadline, skipping already credited occurrences. **Complete series** finishes the task and clears recurrence.
+- Room 15 → 16 seeded history for non-deleted Done tasks with positive completion timestamps. Unknown times and earlier occurrences cannot be reconstructed. Completed CSV imports default to import time when the timestamp is missing. History participates in account clearing, pending checks and [verified uploads](common/sync-and-storage.md#upload-from-local-only).
 
 ## Bulk task actions
 
-Open Bulk task actions from the Tasks overview for all unfinished tasks, or from a task list/Shortlist for that view. Select rows individually or select all visible rows. Available operations are moving to a list, changing priority, and adding/removing Shortlist membership. Moving clears the old list's section. Dates, content, recurrence, tags, note links, and other unrelated fields are preserved.
+The overview offers all unfinished tasks. A list or Shortlist limits selection to that view. Only visible selected IDs are applied. `BulkUpdateTasksAction` holds one foreground account boundary and rereads each task. Moving clears the previous section. Priority and Shortlist changes touch only the requested field. Bulk completion, deletion and rescheduling are unavailable.
 
-Operations are idempotent narrow writes against current persisted tasks, under the foreground account boundary. A batch reports the number updated and failed, removes successful selections, and retains still-visible failed selections for explicit retry. It does not claim transaction-wide atomicity. Cancellation stops further work; already committed rows remain changed. Bulk completion/deletion and date rescheduling are outside this feature.
-
-Back is guarded while a batch is running so its result remains available on the screen. Local read failures use Retry to reload saved data; selection changes reuse the existing row projection.
+Each write commits independently. Back and incoming navigation wait during the batch. The result reports successes and failures, removes successful selections and keeps visible failures selected for explicit retry. Cancellation stops further work and leaves committed rows intact.
 
 ## Tasks linked to notes
 
-From an existing note, Save and open linked tasks saves the note draft before opening its task list. Create task from note opens the full editor with the note title prefilled. Saving creates a task with the synced `sourceNoteId`; cancelling creates nothing. The linked-tasks view includes active and completed tasks. The task editor's Source note action returns to that view, where Open note opens the original note.
+**Save and open linked tasks** saves the [note draft](notes.md) before navigation. **Create task from note** opens the full editor with the note title. Saving validates the source note in the creation transaction and records its ID in `tasks.sourceNoteId`. Cancelling creates nothing.
 
-A source note must still exist when the new task is saved. Ordinary task edits preserve the link. Deleting a task hides it from the note's linked list; deleting the note retains tasks and displays an unavailable-source message. These links belong to the active account cache and never use the task's external URL field.
+The linked list includes open and completed tasks. **Source note** returns to that list, where **Open note** opens the original. Edits and bulk actions preserve the link independently of the external URL. Deleting a task hides it from the list. Deleting the note leaves the tasks with an unavailable source.
 
-## Quick Add
-
-Quick Add is an offline, deterministic English parser for short task titles. It recognizes only trailing, token-bounded clauses:
-
-- Dates: `today`, `tomorrow`, `in N days` for 1–365, `in N weeks` for 1–52, and full weekday names.
-- Times: `at H am`, `at H pm`, `at H:MM am`, `at H:MM pm`, and unambiguous 24-hour `at HH:MM`.
-- Recurrence: `daily`/`every day`, `weekly`/`every week`, `monthly`/`every month`, `yearly`/`every year`, `every weekday`, and `every <weekday>`.
-
-Recognized clauses appear as removable chips. Removing a chip keeps that phrase as literal title text; editing the phrase makes it eligible for recognition again. Unsupported or invalid phrases remain literal. Quick Add does not infer categories, tags, priorities, reminders, arbitrary recurrence intervals, or fuzzy/AI intent.
-
-The opening surface supplies category, priority, and an optional Calendar civil date. An explicit parsed date overrides only the fallback date, a parsed time overrides only the time/all-day inference, and parsed recurrence overrides only recurrence. Date-only tasks use the existing 08:00 local storage anchor and create no reminder. A time without any explicit or contextual date uses today when still future and tomorrow otherwise. All other task fields use `AddTaskAction` defaults.
-
-Reimagined Quick Add can open the full editor without saving, transferring its current parsed title, exact deadline, all-day setting, recurrence, list, and priority. The full editor then owns the draft and its normal Save/Back behavior.
-
-## Technical Design
-
-Task data is stored in the `tasks` Room table. `TaskRepositoryImpl` wraps `TaskDao`, converts timestamps between local app time and UTC storage, and triggers sync after writes.
-
-Reads flow through task use cases such as `ObserveTasksForFilterUseCase`, `ObserveTaskOverviewCountsUseCase`, `ObserveTasksByPriorityUseCase`, and `ObserveTaskByIdUseCase`. Smart-view membership is one shared predicate (`TaskListFilter.includes`) used by both the destination list and the overview counts; counts include only unfinished (TODO or IN_PROGRESS) tasks, while Starred, category, and Today destinations still show their completed section. Writes flow through task actions such as `AddTaskAction`, `UpdateTaskAction`, `DeleteTaskAction`, `ToggleTaskCompleteAction`, `UpdateTaskStatusAction`, `UpdateSectionAction`, and import/export actions.
-
-Screen state lives in feature ViewModels:
-
-- `MatrixViewModel` projects tasks for matrix list and board modes.
-- `TaskOverviewViewModel` projects smart-view and list counts for the Tasks overview and creates lists.
-- `TaskListViewModel` is bound to one `Screen.TaskListDestination` filter and projects that view's tasks, sort options, and board/list modes.
-- `TaskFormViewModel` owns create/edit save flow, including the duplicate-save guard and pending task image handoff.
-- `QuickAddTaskViewModel` captures one reference time and active-cache boundary for its Navigation entry, owns parsing and chip dismissal, rejects duplicate or stale-boundary saves, and delegates persistence to `AddTaskAction`.
-
-The Tasks-tab Add task action creates in the open list's category; the overview and smart views create in Inbox without inferring a date, priority, or star. The task widget's list action has no category and opens the overview.
-
-The full editor retains the complete entry draft across recreation. Editing only text preserves the task's exact valid start/end values, including seconds and milliseconds, overnight ranges, multi-day spans, and imported all-day exclusive end dates. Moving the start date shifts the end date by the same civil-day distance while retaining its wall-clock time; explicit time changes keep the established civil-day span, while a newly created duration starts as same-day. Clearing the date clears the end date, and Save shows a localized validation error without persisting when the end precedes the start. Retained multi-day ranges remain visible in the date summary and duration tab.
-
-When a recurring task is rescheduled and completed in the same save, completing this occurrence records the original occurrence and schedules the next repeat after the edited date and time. The next repeat skips occurrences already credited in the logbook. The original occurrence is still checked for stale writes.
-
-Ordinary Save preserves TODO and IN_PROGRESS. Marking the task complete uses DONE and keeps the existing recurring-completion prompt. Turning completion off restores the entry's original non-DONE status, or TODO when the editor opened a DONE task.
-
-Task detail fields live in the create/edit task flow. Location, URL, organizer, event status, and attendees are stored on the task so imported calendar metadata and manually entered details survive local persistence and sync.
-
-Task reminder notification taps route through a shared notification event payload. Task notifications open the matrix home tab and show a task notification bottom sheet. Mark Done follows `MarkTaskNotificationDoneAction` through `UpdateTaskAction` and `TaskWriteIntent.NotificationMarkDone`, so the persisted-truth coordinator advances the notified recurring occurrence. Got It mirrors Android's notification action semantics by dismissing the all-day ongoing notification state without completing the task or cancelling future reminders. Countdown notification taps continue to open countdown detail.
-
-Shortlist membership is the synced `tasks.isShortlisted` field. `SetTaskShortlistedAction` writes it through `TaskWriteIntent.SetShortlisted`; `TaskWriteNormalizer` clears it whenever a task is persisted as DONE and `TaskWriteCoordinator` clears it when a recurring occurrence advances. `ObserveShortlistUseCase` projects the Shortlist, suggestions, and the Due & overdue count for `ShortlistViewModel`.
-
-Task sync uses `TaskSyncAdapter` and `TaskRecord`. Task-tag assignments are separate `task_tags` records. Task images are separate `attachments` records with `ownerType = "task"`.
-
-## Shared Capabilities
-
-- [Attachments](common/attachments.md) for task image storage and sync.
-- [Reminders](common/reminders.md) for task reminder scheduling and notification permissions.
-- [Sync and Storage](common/sync-and-storage.md) for Room, timestamps, soft deletes, and Firebase sync.
-- [Import and Export](common/import-export.md) for calendar, ICS, CSV, and share-to-task intake.
-
-## Current Limitations
-
-Attachments are currently wired only for task images. The attachment infrastructure is owner-based and intended to support other owners later, but notes and countdowns do not have attachment UI or domain actions yet.
-
-Reimagined Quick Add preserves its actual destination list when a list-name read fails. It retains a known name or displays an unavailable label; it never substitutes Inbox for a different destination. The Sort control announces the current ordering to accessibility services.
+For conflicts and recovery drafts, see [concurrent task changes](common/sync-and-storage.md#concurrent-task-changes) and the [two-device scenarios](../runbooks/firebase-verification.md#exercise-two-devices).

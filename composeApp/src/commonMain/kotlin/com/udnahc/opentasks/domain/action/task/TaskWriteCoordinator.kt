@@ -2,11 +2,13 @@ package com.udnahc.opentasks.domain.action.task
 
 import com.udnahc.opentasks.data.extensions.computeNextDeadlineLocal
 import com.udnahc.opentasks.data.extensions.extractDay
+import com.udnahc.opentasks.data.extensions.utcToLocal
 import com.udnahc.opentasks.data.extensions.uuid4
 import com.udnahc.opentasks.data.model.TaskCompletion
 import com.udnahc.opentasks.data.extensions.localNow
 import com.udnahc.opentasks.data.model.RecurrenceType
 import com.udnahc.opentasks.data.model.Task
+import com.udnahc.opentasks.data.model.TaskEditorSnapshot
 import com.udnahc.opentasks.data.model.TaskStatus
 import com.udnahc.opentasks.data.repository.CommittedMutation
 import com.udnahc.opentasks.data.repository.mapValue
@@ -15,10 +17,8 @@ import com.udnahc.opentasks.data.repository.TaskMutationResult
 import com.udnahc.opentasks.data.repository.ImportedTaskTimes
 import com.udnahc.opentasks.data.repository.TaskRepository
 
-private const val MAX_OCCURRENCE_ADVANCES_PER_LOOKUP = 4096
-
 sealed interface TaskWriteResult {
-    data class Updated(val task: Task) : TaskWriteResult
+    data class Updated(val task: Task, val committedSnapshot: TaskEditorSnapshot? = null) : TaskWriteResult
     data class CompletionChoiceRequired(val expectedOccurrence: Long) : TaskWriteResult
     data object DraftRetained : TaskWriteResult
     data object Missing : TaskWriteResult
@@ -57,7 +57,11 @@ class TaskWriteCoordinator(
             return deleted.mapValue { result }
         }
         val now = localNow()
-        var outcome: TaskWriteResult = TaskWriteResult.NoOp
+        var outcome: TaskWriteResult = if (intent is TaskWriteIntent.NotificationMarkDone) {
+            TaskWriteResult.StaleOccurrence
+        } else {
+            TaskWriteResult.NoOp
+        }
         val editor = when (intent) {
             is TaskWriteIntent.FormUpdate -> intent.formData
             is TaskWriteIntent.ApplyFormAndComplete -> intent.formData
@@ -67,6 +71,7 @@ class TaskWriteCoordinator(
             completionForWrite(previous, next, intent, now)
         }
         val transform: (Task) -> Task? = transform@{ previous ->
+            outcome = TaskWriteResult.NoOp
             val proposal = when (intent) {
                 is TaskWriteIntent.FormUpdate -> {
                     val form = normalizer.overlayForm(previous, intent.formData)
@@ -76,10 +81,11 @@ class TaskWriteCoordinator(
                     } else form
                 }
                 is TaskWriteIntent.ApplyFormAndComplete -> {
-                    if (!isCurrentRecurringOccurrence(previous, intent.expectedOccurrence)) {
-                        outcome = TaskWriteResult.StaleOccurrence
-                        null
-                    } else completeForm(previous, intent, now)
+                    // The writer can still reject a different UTC occurrence with the same civil time.
+                    outcome = TaskWriteResult.StaleOccurrence
+                    if (isCurrentRecurringOccurrence(previous, intent.expectedOccurrence)) {
+                        completeForm(previous, intent, now)
+                    } else null
                 }
                 is TaskWriteIntent.SetStatus -> {
                     if (previous.status == intent.status) return@transform null
@@ -120,16 +126,17 @@ class TaskWriteCoordinator(
                     } else completeSeries(previous)
                 }
                 is TaskWriteIntent.NotificationMarkDone -> {
+                    val occurrence = intent.expectedOccurrenceUtc?.let(::utcToLocal) ?: intent.expectedOccurrence
                     if (previous.status == TaskStatus.DONE) {
                         outcome = TaskWriteResult.NoOp
                         null
-                    } else if (intent.expectedOccurrence == null ||
-                        !isCurrentNotificationOccurrence(previous, intent.expectedOccurrence)
+                    } else if (occurrence == null || occurrence != intent.expectedOccurrence ||
+                        (intent.expectedOccurrenceUtc == null && !isTaskOccurrence(previous, occurrence, ::computeNextDeadlineLocal))
                     ) {
                         outcome = TaskWriteResult.StaleOccurrence
                         null
                     } else if (previous.recurrenceType != RecurrenceType.NONE && previous.deadline != null) {
-                        completeOccurrence(previous, intent.expectedOccurrence)
+                        completeOccurrence(previous, occurrence)
                     } else previous.copy(status = TaskStatus.DONE)
                 }
                 TaskWriteIntent.Delete -> error("Delete must use the graph deletion boundary")
@@ -145,12 +152,20 @@ class TaskWriteCoordinator(
                 )
             }
         }
-        val stored = if (editor?.openingTask == null) repository.mutateExisting(id, completion, transform)
-            else repository.mutateFromEditor(id, editor, completion, transform)
+        val stored = when {
+            editor?.openingTask != null -> repository.mutateFromEditor(id, editor, completion, transform)
+            intent is TaskWriteIntent.NotificationMarkDone -> repository.mutateNotificationOccurrence(
+                id = id,
+                expectedOccurrenceUtc = intent.expectedOccurrenceUtc,
+                completion = completion,
+                transform = transform,
+            )
+            else -> repository.mutateExisting(id, completion, transform)
+        }
         val result = when (val value = stored.value) {
             TaskMutationResult.DraftRetained -> TaskWriteResult.DraftRetained
             TaskMutationResult.Missing -> TaskWriteResult.Missing
-            is TaskMutationResult.Existing -> value.next?.let(TaskWriteResult::Updated) ?: outcome
+            is TaskMutationResult.Existing -> value.next?.let { TaskWriteResult.Updated(it, value.committedSnapshot) } ?: outcome
         }
         return stored.mapValue { result }
     }
@@ -164,42 +179,6 @@ class TaskWriteCoordinator(
 
     private fun isCurrentRecurringOccurrence(task: Task, expected: Long): Boolean =
         isCurrentOccurrence(task, expected) && task.recurrenceType != RecurrenceType.NONE
-
-    /**
-     * Notification delivery may target an occurrence projected beyond the
-     * stored anchor. Ordinary task writes remain exact-anchor operations.
-     */
-    private fun isCurrentNotificationOccurrence(task: Task, expected: Long): Boolean =
-        if (task.recurrenceType == RecurrenceType.NONE) {
-            isCurrentOccurrence(task, expected)
-        } else {
-            isCurrentNotificationRecurringOccurrence(task, expected)
-        }
-
-    private fun isCurrentNotificationRecurringOccurrence(task: Task, expected: Long): Boolean =
-        task.status != TaskStatus.DONE &&
-            task.recurrenceType != RecurrenceType.NONE &&
-            isRecurringOccurrenceMember(task, expected)
-
-    private fun isRecurringOccurrenceMember(task: Task, expected: Long): Boolean {
-        if (task.status == TaskStatus.DONE || expected <= 0L) return false
-        var candidate = task.deadline ?: return false
-        repeat(MAX_OCCURRENCE_ADVANCES_PER_LOOKUP) {
-            when {
-                candidate == expected -> return true
-                candidate > expected -> return false
-            }
-            val next = computeNextDeadlineLocal(
-                currentDeadlineLocalMillis = candidate,
-                recurrenceType = task.recurrenceType.name,
-                interval = task.recurrenceInterval,
-                anchorDay = task.recurrenceAnchorDay,
-            )
-            if (next <= candidate) return false
-            candidate = next
-        }
-        return false
-    }
 
     private fun completeForm(
         previous: Task,
@@ -256,7 +235,7 @@ class TaskWriteCoordinator(
 internal fun completionForWrite(previous: Task, next: Task, intent: TaskWriteIntent, now: Long): TaskCompletion? {
     if (previous.status == TaskStatus.DONE) return null
     val occurrence = when (intent) {
-        is TaskWriteIntent.CompleteOccurrence -> intent.expectedOccurrence
+        is TaskWriteIntent.CompleteOccurrence -> intent.expectedOccurrence.takeIf { previous.recurrenceType != RecurrenceType.NONE }
         is TaskWriteIntent.NotificationMarkDone -> intent.expectedOccurrence.takeIf { previous.recurrenceType != RecurrenceType.NONE }
         is TaskWriteIntent.ApplyFormAndComplete -> intent.expectedOccurrence
         is TaskWriteIntent.CompleteSeries -> previous.deadline.takeIf { previous.recurrenceType != RecurrenceType.NONE }

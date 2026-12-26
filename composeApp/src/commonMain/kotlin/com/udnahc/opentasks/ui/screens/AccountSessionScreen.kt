@@ -1,5 +1,6 @@
 package com.udnahc.opentasks.ui.screens
 
+import com.udnahc.opentasks.data.auth.TokenStorageWarning
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -9,6 +10,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -72,7 +74,7 @@ internal fun AccountSessionScreen(
     reauthentication: AccountSessionState.ReauthenticationRequired?,
     operation: AccountOperation?,
     error: AccountUiError?,
-    storageWarning: String?,
+    storageWarning: TokenStorageWarning?,
     loadConfig: suspend () -> BackendConfig?,
     testBackend: suspend (String) -> BackendConfig.PocketBase,
     onSubmit: (BackendConfig, String, String) -> Unit,
@@ -153,7 +155,7 @@ internal fun AccountCredentials(
     account: AuthenticatedAccount?,
     isBusy: Boolean,
     error: AccountUiError?,
-    storageWarning: String?,
+    storageWarning: TokenStorageWarning?,
     onSubmit: (String, String) -> Unit,
     onClearError: () -> Unit,
     onBack: (() -> Unit)?,
@@ -244,7 +246,11 @@ internal fun AccountCredentials(
                 shape = RoundedCornerShape(dimens.cornerXLarge),
             )
             if (storageWarning != null) {
-                Text(stringResource(Res.string.account_storage_warning, storageWarning), style = MaterialTheme.typography.bodySmall)
+                val detail = when (storageWarning) {
+                    TokenStorageWarning.OWNER_ONLY_FILE ->
+                        stringResource(Res.string.account_storage_warning_owner_only_file)
+                }
+                Text(stringResource(Res.string.account_storage_warning, detail), style = MaterialTheme.typography.bodySmall)
             }
             if (error != null) AccountErrorMessage(error, onClearError)
             Button(
@@ -255,7 +261,7 @@ internal fun AccountCredentials(
             ) {
                 if (isBusy) {
                     CircularProgressIndicator(
-                        modifier = Modifier.width(dimens.iconDefault),
+                        modifier = Modifier.size(dimens.iconDefault),
                         color = MaterialTheme.colorScheme.onPrimary,
                         strokeWidth = dimens.dividerThick,
                     )
@@ -369,19 +375,15 @@ internal fun LegacyBlockedScreen(
         }
     }
     if (confirming && idle) {
-        AlertDialog(
-            onDismissRequest = { confirming = false },
-            title = { Text(stringResource(Res.string.legacy_confirm_title)) },
-            text = { Text(stringResource(Res.string.legacy_loss)) },
-            dismissButton = { DialogCancelTextButton(onClick = { confirming = false }) },
-            confirmButton = {
-                TextButton(onClick = {
-                    confirming = false
-                    onReset()
-                }) {
-                    Text(stringResource(Res.string.legacy_confirm), color = MaterialTheme.colorScheme.error)
-                }
+        ConfirmDestructiveDialog(
+            title = stringResource(Res.string.legacy_confirm_title),
+            message = stringResource(Res.string.legacy_loss),
+            confirmLabel = stringResource(Res.string.legacy_confirm),
+            onConfirm = {
+                confirming = false
+                onReset()
             },
+            onDismiss = { confirming = false },
         )
     }
 }

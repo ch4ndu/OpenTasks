@@ -1,48 +1,52 @@
-# Testing Guidelines
+[Engineering Guide](../engineering/README.md) / Tests
 
-## Test Framework
+# Testing guidelines
 
-OpenTasks uses `kotlin.test` with JUnit 4.13.2, `kotlinx-coroutines-test`, Turbine, Ktor MockEngine, and Kover 0.9.9. Room integration tests use the bundled SQLite driver.
+Start with the smallest test that observes the outcome you changed. Use the [verification guide](../engineering/verification.md) to decide when to add a platform build, manual check or live provider check.
 
-## Running Tests
+## Test framework
+
+Use `kotlin.test` for assertions and annotations, `kotlinx-coroutines-test` for dispatchers and time, and Turbine for flow emissions. JVM tests use JUnit. The [version catalog](../../gradle/libs.versions.toml) tracks the libraries, including Ktor MockEngine and Kover.
+
+## Running tests
+
+Run from the repository root with [JDK 17 and the Gradle wrapper](../engineering/development.md). These host suites use test doubles for provider traffic.
 
 ```bash
-# Shared commonTest and jvmTest suites
+# Portable and JVM tests
 ./gradlew :composeApp:jvmTest
 
 # Android application-shell unit tests
 ./gradlew :androidApp:testDebugUnitTest
 
-# A specific shared/JVM test
-./gradlew :composeApp:jvmTest --tests 'fully.qualified.TestClass.testName'
+# One JVM test for duplicate submissions
+./gradlew :composeApp:jvmTest --tests 'com.udnahc.opentasks.data.auth.QuickAddTaskViewModelTest.rapidButtonAndImeSubmissionsCreateOnlyOneTask'
 
-# A specific Android-shell test
-./gradlew :androidApp:testDebugUnitTest --tests 'fully.qualified.TestClass.testName'
-
-# HTML coverage report
-./gradlew :composeApp:koverHtmlReport
+# One Android worker test class
+./gradlew :androidApp:testDebugUnitTest --tests 'com.udnahc.opentasks.data.sync.SyncWorkerTest'
 ```
 
-Use the affected suites during implementation. Run the consolidated multiplatform compile, Android lint/assembly, and proportional native/manual checks described in `docs/ARCHI.md` when the change crosses those boundaries. Device, simulator, and live-service execution remain separately requested gates.
+If a filter finds no tests, check the package declaration, class, method and owning module. Confirm the intended cases ran in the task report under the module's `build/reports/tests/` directory. Record skipped tests separately.
 
-## Test Organization
+## Test organization
 
-- `composeApp/src/commonTest` contains portable parser, date/time, reminder, sync-record, domain, and contract tests.
-- `composeApp/src/jvmTest` contains Room persistence/migration, sync-adapter, server-seed, DI, Action, ViewModel, and pure UI/navigation-helper tests.
-- `androidApp/src/test` contains Android shell, WorkManager, and widget data-provider tests.
-- Test source files use the `*Test.kt` suffix and test functions use `@Test`.
+| Source set | Good starting points |
+| --- | --- |
+| [Portable tests](../../composeApp/src/commonTest) | Parsers, time and recurrence, reminder identity, account and share state. `SyncServiceTest` exercises initial pull, ordering, failed dependencies and stale sessions. |
+| [JVM tests](../../composeApp/src/jvmTest) | Room, migrations, sync adapters, Koin resolution, Actions, ViewModels and navigation helpers. `AccountUpgradeTest` covers legacy ownership. `ServerSeedExecutorTest` covers occupied accounts, changed files and interrupted uploads. |
+| [Android shell tests](../../androidApp/src/test) | Worker policy, reminder rebuilding, widget boundaries and data selection. `SyncWorkerTest` covers local maintenance after network failure. |
 
-## Writing Tests
+## Writing tests
 
-- Put tests in the lowest portable source set.
-- Cover valid, invalid, empty, boundary, cancellation, retry, stale-state, and partial-failure paths relevant to the change.
-- Use fake repositories for domain/ViewModel tests, real temporary Room databases for persistence and migration behavior, and Ktor MockEngine through `AccountClientSession` for authenticator HTTP seams. A permanent disposable PocketBase/server harness requires separate scope approval.
-- Preserve cancellation semantics and deterministic time/dispatcher control.
-- Add platform or packaged-runtime verification when behavior cannot be proven by a host unit test.
-- Record intentionally uncovered risky paths in `docs/4-unit-tests/COVERAGE-DEBT.md` and remove entries when coverage is added.
+1. Choose the most portable source set that can exercise the contract. Use a `*Test.kt` file and `@Test` methods named for observable behavior.
+2. Reuse fake repositories for domain and ViewModel tests. Control the clock and dispatcher. Assert successful and rejected actions, then cover relevant boundaries such as an empty input, cancellation, a stale result or a retry after partial failure.
+3. For storage behavior, use a temporary Room database with the bundled SQLite driver. Reopen it to check durable state. Separate a failed transaction from a successful write followed by a reminder or sync warning.
+4. For authentication, use the existing Ktor MockEngine helpers in [Firebase tests](../../composeApp/src/commonTest/kotlin/com/udnahc/opentasks/data/auth/FirebaseAccountAuthenticatorTest.kt) and [PocketBase tests](../../composeApp/src/commonTest/kotlin/com/udnahc/opentasks/data/auth/PocketBaseSessionTest.kt). Check the request, owner, credential lifecycle and handling of rejected or stale responses.
 
-See [COVERAGE-DEBT.md](COVERAGE-DEBT.md) for the small ledger of remaining native and live-service boundaries. The authenticator's focused MockEngine/session tests are the required automated gate; they do not imply live PocketBase availability.
+The [Firebase checkpoint](../../composeApp/src/jvmTest/kotlin/com/udnahc/opentasks/data/sync/FirebaseCheckpointTest.kt) is ignored by default. It requires separate approval and a disposable environment. Keep live service work out of routine host runs. See [coverage debt](COVERAGE-DEBT.md) before proposing a larger fixture.
 
-## Coverage Requirements
+## Coverage requirements
 
-No numeric minimum coverage threshold is configured. Kover reports exclude generated code, DI wiring, platform shells, previews, resources, and UI packages. Treat meaningful behavioral coverage and risk-based platform verification as the acceptance gate.
+Run `./gradlew :composeApp:koverHtmlReport` for coverage-sensitive changes and inspect the affected branches in the HTML report. There is no numeric minimum. The [Kover filters](../../composeApp/build.gradle.kts) exclude UI, widget and dependency injection packages, generated resources, previews and selected platform and generated classes. Check those paths separately.
+
+After the last Gradle command run `./gradlew --stop`. Continue with the [platform checks](../engineering/verification.md#exercise-the-affected-behavior) for the paths your tests cannot exercise.

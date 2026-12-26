@@ -42,6 +42,17 @@ fun utcMillisToLocalMillis(utcMillis: Long): Long {
     return local.toInstant(TimeZone.UTC).toEpochMilliseconds()
 }
 
+/** A civil value alone cannot identify the second occurrence of a repeated hour. */
+internal fun taskEndpointUtc(
+    local: Long,
+    openingLocal: Long?,
+    openingUtc: Long?,
+    zone: TimeZone = TimeZone.currentSystemDefault(),
+): Long {
+    if (openingUtc != null && local == openingLocal) return openingUtc
+    return localMillisToLocalDateTime(local).toInstant(zone).toEpochMilliseconds()
+}
+
 /** Convert local-shifted millis → UTC epoch millis. */
 fun localMillisToUtcMillis(localMillis: Long): Long {
     // Interpret shifted millis as UTC to recover the LocalDateTime
@@ -295,6 +306,8 @@ fun dayKeyFromDate(
 ): Long =
     floorDiv(startOfDayLocalMillis(year, month, day), MILLIS_PER_DAY)
 
+fun LocalDate.toDayKey(): Long = toEpochDays().toLong()
+
 /** Local-shifted millis from a day key. */
 fun dayKeyToMillis(dayKey: Long): Long = dayKey * MILLIS_PER_DAY
 
@@ -319,45 +332,17 @@ fun startOfWeekLocalMillis(localMillis: Long): Long {
     return startOfDayLocalMillis(sunday.year, sunday.monthNumber, sunday.dayOfMonth)
 }
 
-// ═══════════════════════════════════════════════════════════════════════════
-//  FORMATTING
-// ═══════════════════════════════════════════════════════════════════════════
-
-private val MONTH_NAMES_SHORT = arrayOf(
-    "Jan", "Feb", "Mar", "Apr", "May", "Jun",
-    "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+/**
+ * Compute a strictly increasing UTC updatedAt timestamp that remains monotonic
+ * even during a repeated DST fall-back hour where localToUtc(localNow()) can
+ * shift backward by one hour.
+ */
+internal fun strictlyIncreasingUtcUpdatedAt(
+    storedUpdatedAtUtc: Long,
+    submittedLocalUpdatedAt: Long,
+): Long = maxOf(
+    utcNow(),
+    localToUtc(localNow()),
+    localToUtc(submittedLocalUpdatedAt),
+    storedUpdatedAtUtc + 1,
 )
-
-/** Format local millis as short date, e.g. "Mar 15". */
-fun formatDateShort(localMillis: Long): String {
-    val date = localMillisToLocalDate(localMillis)
-    return "${MONTH_NAMES_SHORT[date.monthNumber - 1]} ${date.dayOfMonth}"
-}
-
-/** Format hour/minute as 12-hour time, e.g. "9:05 AM". */
-fun formatTime12Hr(
-    hour: Int,
-    minute: Int
-): String {
-    val displayHour = when {
-        hour == 0 -> 12
-        hour > 12 -> hour - 12
-        else -> hour
-    }
-    val amPm = if (hour < 12) "AM" else "PM"
-    return "$displayHour:${minute.toString().padStart(2, '0')} $amPm"
-}
-
-/** Format local millis to 12-hour time string. */
-fun formatTimeFromLocalMillis(localMillis: Long): String {
-    val dt = localMillisToLocalDateTime(localMillis)
-    return formatTime12Hr(dt.hour, dt.minute)
-}
-
-/** Format local millis as "Mon, Mar 15" style label. */
-fun formatDateLabel(localMillis: Long): String {
-    val date = localMillisToLocalDate(localMillis)
-    val dayNames = arrayOf("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
-    val dayName = dayNames[date.dayOfWeek.ordinal] // Mon=0..Sun=6
-    return "$dayName, ${MONTH_NAMES_SHORT[date.monthNumber - 1]} ${date.dayOfMonth}"
-}

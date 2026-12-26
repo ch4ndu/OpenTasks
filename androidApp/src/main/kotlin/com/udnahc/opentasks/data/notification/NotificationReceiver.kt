@@ -75,7 +75,7 @@ class NotificationReceiver : BroadcastReceiver(), KoinComponent {
                         throw error
                     } catch (error: Exception) {
                         try {
-                            notificationScheduler.cancelAllAccountReminders()
+                            notificationScheduler.cancel(delivery.semanticKey)
                         } catch (cleanupError: CancellationException) {
                             throw cleanupError
                         } catch (_: Exception) {
@@ -263,7 +263,7 @@ class NotificationReceiver : BroadcastReceiver(), KoinComponent {
         boundaryEpoch: Long,
     ): Boolean {
         val tapIntent = Intent(context, MainActivity::class.java).apply {
-            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
+            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP
             data = NotificationScheduler.pendingIntentUri(semanticKey, NotificationScheduler.ROLE_TAP)
             putExtra(NotificationScheduler.EXTRA_TASK_ID, eventId)
             putExtra(NotificationScheduler.EXTRA_SEMANTIC_KEY, semanticKey)

@@ -58,7 +58,6 @@ import com.udnahc.opentasks.domain.usecase.task.CALENDAR_MIN_EVENT_DISPLAY_MINUT
 import com.udnahc.opentasks.domain.usecase.task.EMPTY_CALENDAR_DAY_PROJECTION
 import com.udnahc.opentasks.ui.theme.isReimagined
 import com.udnahc.opentasks.ui.theme.OpenTasksTheme
-import com.udnahc.opentasks.ui.theme.PrimaryBlue
 import kotlinx.coroutines.launch
 import opentasks.composeapp.generated.resources.add_task
 import opentasks.composeapp.generated.resources.Res
@@ -96,10 +95,6 @@ internal fun DayViewContent(
     val stripListState = rememberLazyListState(
         initialFirstVisibleItemIndex = pagerCentre - 3,
     )
-
-    val selectedDayMillis by remember(todayMillis, pagerState, pagerCentre) {
-        derivedStateOf { todayMillis + (pagerState.currentPage - pagerCentre) * MILLIS_PER_DAY }
-    }
 
     LaunchedEffect(stripListState, todayMillis, pagerCentre) {
         snapshotFlow {
@@ -276,7 +271,7 @@ internal fun DayViewStripItem(
                 .size(dimens.calendarDaySize)
                 .then(
                     when {
-                        isSelected -> Modifier.background(if (isReimagined) MaterialTheme.colorScheme.primary else PrimaryBlue, CircleShape)
+                        isSelected -> Modifier.background(MaterialTheme.colorScheme.primary, CircleShape)
                         isToday -> Modifier.background(
                             MaterialTheme.colorScheme.surfaceVariant,
                             CircleShape
@@ -293,7 +288,7 @@ internal fun DayViewStripItem(
                 fontWeight = if (isToday || isSelected) FontWeight.Bold else FontWeight.Normal,
                 color = when {
                     isSelected -> if (isReimagined) MaterialTheme.colorScheme.onPrimary else Color.White
-                    isToday -> if (isReimagined) MaterialTheme.colorScheme.primary else PrimaryBlue
+                    isToday -> MaterialTheme.colorScheme.primary
                     else -> MaterialTheme.colorScheme.onBackground
                 },
             )
@@ -303,7 +298,7 @@ internal fun DayViewStripItem(
             Box(
                 modifier = Modifier
                     .size(dimens.calendarDotSize)
-                    .background(if (isReimagined) MaterialTheme.colorScheme.primary else PrimaryBlue, CircleShape),
+                    .background(MaterialTheme.colorScheme.primary, CircleShape),
             )
         } else {
             Spacer(Modifier.height(dimens.spacerMedium))

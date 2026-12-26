@@ -411,6 +411,217 @@ class SharedTaskPayloadTest {
         }
     }
 
+    @Test
+    fun androidAccountBoundShareIsDroppedWhenAccountChanges() {
+        try {
+            updateSharedTaskIntakeAppActive(true)
+            updateSharedTaskIntakeReadiness("account-a", 1L, isMounted = true, isUiBusy = true)
+            publishSharedTaskPayload(501L, description = "Private note for A", accountId = "account-a", boundaryEpoch = 1L)
+            assertNotNull(sharedTaskPayload.value)
+
+            updateSharedTaskIntakeReadiness("account-b", 2L, isMounted = true, isUiBusy = false)
+            assertNull(sharedTaskPayload.value)
+            assertNull(claimSharedTaskPayloadForReview(501L, "account-b", 2L))
+        } finally {
+            clearSharedTaskPayload(501L)
+            deactivateSharedTaskIntake("account-b", 2L)
+        }
+    }
+
+    @Test
+    fun publishedAndroidShareSurvivesSameAccountHostRecreationAndClaimsOnce() {
+        val host1 = nextSharedTaskIntakeHostId()
+        val host2 = nextSharedTaskIntakeHostId()
+        try {
+            updateSharedTaskIntakeAppActive(true)
+            updateSharedTaskIntakeReadiness("account-a", 1L, isMounted = true, isUiBusy = true, hostId = host1)
+            publishSharedTaskPayload(502L, description = "Queued while editor busy", accountId = "account-a", boundaryEpoch = 1L)
+            assertEquals(502L, sharedTaskPayload.value?.id)
+
+            detachSharedTaskIntakeHost(host1, "account-a", 1L)
+            assertEquals(502L, sharedTaskPayload.value?.id)
+
+            updateSharedTaskIntakeReadiness("account-a", 1L, isMounted = true, isUiBusy = false, hostId = host2)
+            assertNull(claimSharedTaskPayloadForReview(502L, "account-a", 1L, hostId = host1))
+            val claimed = assertNotNull(claimSharedTaskPayloadForReview(502L, "account-a", 1L, hostId = host2))
+            assertEquals(502L, claimed.id)
+            assertNull(claimSharedTaskPayloadForReview(502L, "account-a", 1L, hostId = host2))
+            assertTrue(completeSharedTaskReview(502L))
+        } finally {
+            completeSharedTaskReview(502L)
+            clearSharedTaskPayload(502L)
+            deactivateSharedTaskIntake("account-a", 1L)
+        }
+    }
+
+    @Test
+    fun shareIntakeDistinguishesPermanentInvalidFromTransientRetryAndAdvancesToValidItem() {
+        try {
+            updateSharedTaskIntakeAppActive(true)
+            updateSharedTaskIntakeReadiness("account-a", 1L, isMounted = true, isUiBusy = false)
+
+            val invalidTicket = assertNotNull(reserveSharedTaskIntake(503L))
+            assertEquals(
+                SharedTaskIntakePublishOutcome.PERMANENTLY_INVALID,
+                publishSharedTaskIntakeResult(
+                    invalidTicket.id, invalidTicket.readinessGeneration, invalidTicket.accountId, invalidTicket.boundaryEpoch,
+                    description = "\u001C",
+                ),
+            )
+            assertTrue(abandonSharedTaskIntakeReservation(503L))
+
+            val validTicket = assertNotNull(reserveSharedTaskIntake(504L))
+            assertEquals(
+                SharedTaskIntakePublishOutcome.PUBLISHED,
+                publishSharedTaskIntakeResult(
+                    validTicket.id, validTicket.readinessGeneration, validTicket.accountId, validTicket.boundaryEpoch,
+                    description = "Valid follow-up item",
+                ),
+            )
+            assertEquals(504L, sharedTaskPayload.value?.id)
+            clearSharedTaskPayload(504L)
+
+            val retryTicket = assertNotNull(reserveSharedTaskIntake(505L))
+            updateSharedTaskIntakeReadiness("account-a", 1L, isMounted = true, isUiBusy = true)
+            assertEquals(
+                SharedTaskIntakePublishOutcome.RETRY_LATER,
+                publishSharedTaskIntakeResult(
+                    retryTicket.id, retryTicket.readinessGeneration, retryTicket.accountId, retryTicket.boundaryEpoch,
+                    description = "Valid while busy",
+                ),
+            )
+        } finally {
+            listOf(503L, 504L, 505L).forEach { releaseSharedTaskPayloadReservation(it); clearSharedTaskPayload(it) }
+            deactivateSharedTaskIntake("account-a", 1L)
+        }
+    }
+
+    @Test
+    fun shareIntakeDistinguishesRetiredBoundaryFromSameOwnerRetryLater() {
+        val hostA = nextSharedTaskIntakeHostId()
+        try {
+            updateSharedTaskIntakeAppActive(true)
+            updateSharedTaskIntakeReadiness("account-a", 1L, isMounted = true, isUiBusy = false, hostId = hostA)
+
+            val ticket1 = assertNotNull(reserveSharedTaskIntake(601L))
+            updateSharedTaskIntakeReadiness("account-a", 1L, isMounted = true, isUiBusy = true, hostId = hostA)
+            assertEquals(
+                SharedTaskIntakePublishOutcome.RETRY_LATER,
+                publishSharedTaskIntakeResult(
+                    ticket1.id, ticket1.readinessGeneration, ticket1.accountId, ticket1.boundaryEpoch,
+                    description = "Temp busy",
+                ),
+            )
+            assertTrue(abandonSharedTaskIntakeReservation(ticket1.id))
+
+            updateSharedTaskIntakeReadiness("account-a", 1L, isMounted = true, isUiBusy = false, hostId = hostA)
+            val ticket2 = assertNotNull(reserveSharedTaskIntake(602L))
+            retireSharedTaskIntakeUnlessBoundary("account-b", 2L)
+            assertEquals(
+                SharedTaskIntakePublishOutcome.RETIRED_BOUNDARY,
+                publishSharedTaskIntakeResult(
+                    ticket2.id, ticket2.readinessGeneration, ticket2.accountId, ticket2.boundaryEpoch,
+                    description = "Must not leak to account B",
+                ),
+            )
+        } finally {
+            listOf(601L, 602L).forEach { releaseSharedTaskPayloadReservation(it); clearSharedTaskPayload(it) }
+            deactivateSharedTaskIntake("account-b", 2L)
+        }
+    }
+
+    @Test
+    fun overlappingAndroidHostsReRegisterOnResumeWithoutLosingShareIntake() {
+        val hostA = nextSharedTaskIntakeHostId()
+        val hostB = nextSharedTaskIntakeHostId()
+        try {
+            updateSharedTaskIntakeAppActive(true)
+            updateSharedTaskIntakeReadiness("account-a", 1L, isMounted = true, isUiBusy = false, hostId = hostA)
+            updateSharedTaskIntakeReadiness("account-a", 1L, isMounted = true, isUiBusy = false, hostId = hostB)
+            detachSharedTaskIntakeHost(hostB, "account-a", 1L)
+            assertEquals(hostA, sharedTaskIntakeStatus.value.mountedHostId)
+            assertTrue(sharedTaskIntakeStatus.value.isMounted)
+
+            detachSharedTaskIntakeHost(hostA, "account-a", 1L)
+            updateSharedTaskIntakeReadiness("account-a", 1L, isMounted = true, isUiBusy = false, hostId = hostB)
+            detachSharedTaskIntakeHost(hostB, "account-a", 1L)
+            updateSharedTaskIntakeReadiness("account-a", 1L, isMounted = true, isUiBusy = false, hostId = hostA)
+
+            publishSharedTaskPayload(506L, description = "After B closed", accountId = "account-a", boundaryEpoch = 1L)
+            val claimed = assertNotNull(claimSharedTaskPayloadForReview(506L, "account-a", 1L, hostId = hostA))
+            assertEquals(506L, claimed.id)
+            assertTrue(completeSharedTaskReview(506L))
+        } finally {
+            completeSharedTaskReview(506L)
+            clearSharedTaskPayload(506L)
+            deactivateSharedTaskIntake("account-a", 1L)
+        }
+    }
+
+    @Test
+    fun publishClaimedSharedTaskIntakeAtomicallyEnforcesBoundaryAndRetryLater() {
+        val hostA = nextSharedTaskIntakeHostId()
+        try {
+            updateSharedTaskIntakeAppActive(true)
+            updateSharedTaskIntakeReadiness("account-a", 1L, isMounted = true, isUiBusy = false, hostId = hostA)
+
+            assertEquals(
+                SharedTaskIntakePublishOutcome.PUBLISHED,
+                publishClaimedSharedTaskIntakeResult(603L, "account-a", 1L, description = "Atomic claim"),
+            )
+            assertEquals("Atomic claim", assertNotNull(claimSharedTaskPayloadForReview(603L, "account-a", 1L, hostId = hostA)).description)
+
+            assertEquals(
+                SharedTaskIntakePublishOutcome.RETRY_LATER,
+                publishClaimedSharedTaskIntakeResult(604L, "account-a", 1L, description = "While busy"),
+            )
+            assertTrue(completeSharedTaskReview(603L))
+
+            retireSharedTaskIntakeUnlessBoundary("account-b", 2L)
+            assertEquals(
+                SharedTaskIntakePublishOutcome.RETIRED_BOUNDARY,
+                publishClaimedSharedTaskIntakeResult(605L, "account-a", 1L, description = "Stale owner"),
+            )
+        } finally {
+            listOf(603L, 604L, 605L).forEach { completeSharedTaskReview(it); clearSharedTaskPayload(it) }
+            deactivateSharedTaskIntake("account-b", 2L)
+        }
+    }
+
+    @Test
+    fun captureReadySnapshotAndClaimedPublishRejectsStaleReadinessGenerationAndAccountSwitch() {
+        val hostA = nextSharedTaskIntakeHostId()
+        val hostB = nextSharedTaskIntakeHostId()
+        try {
+            updateSharedTaskIntakeAppActive(true)
+            updateSharedTaskIntakeReadiness("account-a", 1L, isMounted = true, isUiBusy = false, hostId = hostA)
+
+            val snapshot = assertNotNull(captureReadySharedTaskIntakeSnapshot())
+            assertEquals("account-a", snapshot.accountId)
+            assertEquals(1L, snapshot.boundaryEpoch)
+
+            updateSharedTaskIntakeReadiness("account-a", 1L, isMounted = true, isUiBusy = true, hostId = hostA)
+            updateSharedTaskIntakeReadiness("account-a", 1L, isMounted = true, isUiBusy = false, hostId = hostA)
+            assertEquals(
+                SharedTaskIntakePublishOutcome.RETRY_LATER,
+                publishClaimedSharedTaskIntakeResult(
+                    606L, snapshot.accountId ?: "", snapshot.boundaryEpoch, snapshot.readinessGeneration, description = "Stale generation",
+                ),
+            )
+
+            updateSharedTaskIntakeReadiness("account-b", 2L, isMounted = true, isUiBusy = false, hostId = hostB)
+            assertEquals(
+                SharedTaskIntakePublishOutcome.RETIRED_BOUNDARY,
+                publishClaimedSharedTaskIntakeResult(
+                    607L, snapshot.accountId ?: "", snapshot.boundaryEpoch, snapshot.readinessGeneration, description = "Switched account",
+                ),
+            )
+        } finally {
+            listOf(606L, 607L).forEach { completeSharedTaskReview(it); clearSharedTaskPayload(it) }
+            deactivateSharedTaskIntake("account-b", 2L)
+        }
+    }
+
     private fun validIcs(uid: String): String = """
         BEGIN:VCALENDAR
         VERSION:2.0

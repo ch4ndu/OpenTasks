@@ -153,6 +153,7 @@ class WidgetDataProvider : KoinComponent {
         for (task in tasks) {
             val deadline = task.deadline ?: continue
             val localMillis = utcMillisToLocalMillis(deadline)
+            if (localMillis < startLocalMillis || localMillis >= endLocalMillis) continue
             val day = extractDay(localMillis)
             val list = result.getOrPut(day) { mutableListOf() }
             if (list.size < maxPerDay) {

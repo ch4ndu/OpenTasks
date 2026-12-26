@@ -39,8 +39,18 @@ class AppearanceViewModel(
                 if (error is CancellationException) throw error
                 emit(lastExperience ?: UiExperience.CLASSIC)
             },
-        observeThemePreference().onStart { emit(currentAppearance().themePreference) },
-        observeTextSizePreference().onStart { emit(currentAppearance().textSizePreference) },
+        observeThemePreference()
+            .onStart { emit(currentAppearance().themePreference) }
+            .catch { error ->
+                if (error is CancellationException) throw error
+                emit(currentAppearance().themePreference)
+            },
+        observeTextSizePreference()
+            .onStart { emit(currentAppearance().textSizePreference) }
+            .catch { error ->
+                if (error is CancellationException) throw error
+                emit(currentAppearance().textSizePreference)
+            },
         ::AppearanceUiState,
     ).stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), AppearanceUiState())
 

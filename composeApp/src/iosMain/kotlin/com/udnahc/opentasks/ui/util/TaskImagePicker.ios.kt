@@ -3,10 +3,12 @@ package com.udnahc.opentasks.ui.util
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.viewinterop.UIKitView
 import com.udnahc.opentasks.data.attachment.AttachmentFilePolicy
@@ -51,6 +53,7 @@ import platform.UIKit.UIGraphicsBeginImageContextWithOptions
 import platform.UIKit.UIGraphicsEndImageContext
 import platform.UIKit.UIGraphicsGetImageFromCurrentImageContext
 import platform.UIKit.UIViewContentMode
+import platform.UIKit.UIViewController
 import platform.UIKit.accessibilityLabel
 import platform.UIKit.isAccessibilityElement
 import platform.darwin.NSObject
@@ -67,40 +70,107 @@ actual fun rememberTaskImagePickerActions(
     val currentOnImagePicked = rememberUpdatedState(onImagePicked)
     val currentOnError = rememberUpdatedState(onError)
     val read = remember(scope) { TaskImageRead(scope) }
-    DisposableEffect(read) { onDispose { read.cancel() } }
-    return remember(read) {
-        val cameraPickerDelegate = IosCameraImagePickerDelegate { image ->
+    val controller = remember(read) {
+        IosImagePickerController(
+            read = read,
+            onPicked = { currentOnImagePicked.value(it) },
+            onError = { currentOnError.value(it) },
+        )
+    }
+    DisposableEffect(controller) { onDispose { controller.dispose() } }
+    return remember(controller) {
+        TaskImagePickerActions(
+            pickFromGallery = controller::pickFromGallery,
+            captureFromCamera = controller::captureFromCamera,
+            busy = { controller.isBusy },
+            cancel = controller::cancel,
+        )
+    }
+}
+
+private class IosImagePickerController(
+    private val read: TaskImageRead,
+    private val onPicked: (PickedImage) -> Unit,
+    private val onError: (String) -> Unit,
+) {
+    private var activePicker: UIViewController? = null
+    private var presenting by mutableStateOf(false)
+    private var disposed = false
+
+    val isBusy: Boolean
+        get() {
+            val isPresenting = presenting
+            val isReading = read.isBusy
+            return isPresenting || isReading
+        }
+
+    private val cameraPickerDelegate = IosCameraImagePickerDelegate(
+        onFinished = {
+            presenting = false
+            activePicker = null
+        },
+        onImageSelected = { image ->
+            if (disposed) return@IosCameraImagePickerDelegate
             read.start(
-                onPicked = { currentOnImagePicked.value(it) },
-                onError = { currentOnError.value("image_capture_failed") },
+                onPicked = onPicked,
+                onError = { onError("image_capture_failed") },
             ) {
                 withContext(Dispatchers.Default) {
                     image?.preprocessForAttachment() ?: throw AttachmentImageDecodeException()
                 }
             }
-        }
-        val photoPickerDelegate = IosPhotoPickerDelegate { result ->
+        },
+    )
+
+    private val photoPickerDelegate = IosPhotoPickerDelegate(
+        onFinished = {
+            presenting = false
+            activePicker = null
+        },
+        onImageSelected = { result ->
+            if (disposed) return@IosPhotoPickerDelegate
             read.start(
-                onPicked = { currentOnImagePicked.value(it) },
-                onError = { currentOnError.value("image_pick_failed") },
+                onPicked = onPicked,
+                onError = { onError("image_pick_failed") },
             ) { result.loadBoundedPickedImage() }
-        }
-        TaskImagePickerActions(
-            pickFromGallery = {
-                if (!read.isBusy) presentPhotoPicker(
-                    delegate = photoPickerDelegate,
-                    onUnavailable = { currentOnError.value("gallery_unavailable") },
-                )
-            },
-            captureFromCamera = {
-                if (!read.isBusy) presentCameraPicker(
-                    delegate = cameraPickerDelegate,
-                    onUnavailable = { currentOnError.value("camera_unavailable") },
-                )
-            },
-            busy = { read.isBusy },
-            cancel = read::cancel,
+        },
+    )
+
+    fun pickFromGallery() {
+        if (disposed || isBusy) return
+        val picker = presentPhotoPicker(
+            delegate = photoPickerDelegate,
+            onUnavailable = { onError("gallery_unavailable") },
         )
+        if (picker != null) {
+            presenting = true
+            activePicker = picker
+        }
+    }
+
+    fun captureFromCamera() {
+        if (disposed || isBusy) return
+        val picker = presentCameraPicker(
+            delegate = cameraPickerDelegate,
+            onUnavailable = { onError("camera_unavailable") },
+        )
+        if (picker != null) {
+            presenting = true
+            activePicker = picker
+        }
+    }
+
+    fun cancel() {
+        read.cancel()
+        val picker = activePicker
+        presenting = false
+        activePicker = null
+        picker?.dismissViewControllerAnimated(flag = false, completion = null)
+    }
+
+    fun dispose() {
+        disposed = true
+        cancel()
     }
 }
 
@@ -148,37 +218,39 @@ private fun AttachmentImageContentMode.toUIViewContentMode(): UIViewContentMode 
 private fun presentCameraPicker(
     delegate: IosCameraImagePickerDelegate,
     onUnavailable: () -> Unit,
-) {
+): UIViewController? {
     val sourceType = UIImagePickerControllerSourceType.UIImagePickerControllerSourceTypeCamera
     if (!UIImagePickerController.isSourceTypeAvailable(sourceType)) {
         onUnavailable()
-        return
+        return null
     }
     val presenter = activeViewController() ?: run {
         onUnavailable()
-        return
+        return null
     }
-    try {
+    return try {
         val picker = UIImagePickerController()
         picker.sourceType = sourceType
         picker.delegate = delegate
         presenter.presentViewController(picker, animated = true, completion = null)
+        picker
     } catch (error: CancellationException) {
         throw error
     } catch (_: Exception) {
         onUnavailable()
+        null
     }
 }
 
 private fun presentPhotoPicker(
     delegate: IosPhotoPickerDelegate,
     onUnavailable: () -> Unit,
-) {
+): UIViewController? {
     val presenter = activeViewController() ?: run {
         onUnavailable()
-        return
+        return null
     }
-    try {
+    return try {
         val configuration = PHPickerConfiguration().apply {
             selectionLimit = 1L
             filter = PHPickerFilter.imagesFilter
@@ -186,14 +258,17 @@ private fun presentPhotoPicker(
         val picker = PHPickerViewController(configuration)
         picker.delegate = delegate
         presenter.presentViewController(picker, animated = true, completion = null)
+        picker
     } catch (error: CancellationException) {
         throw error
     } catch (_: Exception) {
         onUnavailable()
+        null
     }
 }
 
 private class IosCameraImagePickerDelegate(
+    private val onFinished: () -> Unit,
     private val onImageSelected: (UIImage?) -> Unit,
 ) : NSObject(), UIImagePickerControllerDelegateProtocol, UINavigationControllerDelegateProtocol {
 
@@ -204,22 +279,26 @@ private class IosCameraImagePickerDelegate(
     ) {
         val image = didFinishPickingMediaWithInfo[UIImagePickerControllerEditedImage] as? UIImage
             ?: didFinishPickingMediaWithInfo[UIImagePickerControllerOriginalImage] as? UIImage
+        onFinished()
         onImageSelected(image)
         picker.dismissViewControllerAnimated(true, completion = null)
     }
 
     override fun imagePickerControllerDidCancel(picker: UIImagePickerController) {
+        onFinished()
         picker.dismissViewControllerAnimated(true, completion = null)
     }
 }
 
 private class IosPhotoPickerDelegate(
+    private val onFinished: () -> Unit,
     private val onImageSelected: (PHPickerResult) -> Unit,
 ) : NSObject(), PHPickerViewControllerDelegateProtocol {
     override fun picker(
         picker: PHPickerViewController,
         didFinishPicking: List<*>,
     ) {
+        onFinished()
         val result = didFinishPicking.firstOrNull() as? PHPickerResult
         if (result != null) onImageSelected(result)
         picker.dismissViewControllerAnimated(flag = true, completion = null)

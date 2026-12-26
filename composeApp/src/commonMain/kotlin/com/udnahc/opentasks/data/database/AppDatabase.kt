@@ -11,6 +11,7 @@ import com.udnahc.opentasks.data.dao.AppSettingsDao
 import com.udnahc.opentasks.data.dao.AttachmentDao
 import com.udnahc.opentasks.data.dao.CategoryDao
 import com.udnahc.opentasks.data.dao.CountdownDao
+import com.udnahc.opentasks.data.dao.HabitDao
 import com.udnahc.opentasks.data.dao.NoteDao
 import com.udnahc.opentasks.data.dao.SyncStateDao
 import com.udnahc.opentasks.data.dao.TagDao
@@ -20,6 +21,8 @@ import com.udnahc.opentasks.data.model.Attachment
 import com.udnahc.opentasks.data.model.AttachmentFileCleanup
 import com.udnahc.opentasks.data.model.Category
 import com.udnahc.opentasks.data.model.Countdown
+import com.udnahc.opentasks.data.model.Habit
+import com.udnahc.opentasks.data.model.HabitCheck
 import com.udnahc.opentasks.data.model.Note
 import com.udnahc.opentasks.data.model.RecordSyncState
 import com.udnahc.opentasks.data.model.SyncCheckpoint
@@ -35,8 +38,9 @@ import com.udnahc.opentasks.data.model.TaskTag
         TaskCompletion::class, Task::class, Category::class, Note::class, Tag::class, TaskTag::class,
         AppSettings::class, Countdown::class, Attachment::class, AttachmentFileCleanup::class,
         RecordSyncState::class, SyncCheckpoint::class, SyncConflict::class, SyncConflictFile::class,
+        Habit::class, HabitCheck::class,
     ],
-    version = 18
+    version = 19
 )
 @TypeConverters(Converters::class, SyncOwnerConverter::class)
 @ConstructedBy(AppDatabaseConstructor::class)
@@ -48,6 +52,7 @@ abstract class AppDatabase : RoomDatabase() {
     abstract fun tagDao(): TagDao
     abstract fun appSettingsDao(): AppSettingsDao
     abstract fun countdownDao(): CountdownDao
+    abstract fun habitDao(): HabitDao
     abstract fun attachmentDao(): AttachmentDao
     abstract fun syncStateDao(): SyncStateDao
 }

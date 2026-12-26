@@ -1,7 +1,9 @@
 package com.udnahc.opentasks.navigation
 
 import com.udnahc.opentasks.data.model.AppConstants
+import com.udnahc.opentasks.data.model.CountdownType
 import com.udnahc.opentasks.data.model.TaskListFilter
+import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
 
 @Serializable
@@ -52,10 +54,12 @@ sealed class Screen : NavClass() {
     data class EditTask(val taskId: String) : Screen()
     @Serializable
     data object Settings : Screen()
+    // Back stacks saved before Habits joined this tab still use the old name.
+    @SerialName("com.udnahc.opentasks.navigation.Screen.Countdown")
     @Serializable
-    data object Countdown : Screen()
+    data object Track : Screen()
     @Serializable
-    data class CreateCountdown(val typeOrdinal: Int = 3) : Screen()
+    data class CreateCountdown(val typeOrdinal: Int = CountdownType.COUNTDOWN.ordinal) : Screen()
     @Serializable
     data class CountdownDetail(val countdownId: String) : Screen()
     @Serializable

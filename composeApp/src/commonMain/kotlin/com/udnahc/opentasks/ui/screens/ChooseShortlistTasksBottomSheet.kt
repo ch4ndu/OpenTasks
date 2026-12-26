@@ -123,15 +123,17 @@ internal fun ChooseShortlistTasksContent(
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
         Spacer(Modifier.size(dimens.spacerXLarge))
+        val accent = MaterialTheme.colorScheme.primary
+        val onAccent = MaterialTheme.colorScheme.onPrimary
         SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
-            listOf(false, true).forEachIndexed { index, isAllTasks ->
+            CHOOSER_TABS.forEachIndexed { index, isAllTasks ->
                 SegmentedButton(
                     selected = showAllTasks == isAllTasks,
                     onClick = { onTabSelected(isAllTasks) },
-                    shape = SegmentedButtonDefaults.itemShape(index, 2),
+                    shape = SegmentedButtonDefaults.itemShape(index, CHOOSER_TABS.size),
                     colors = SegmentedButtonDefaults.colors(
-                        activeContainerColor = PrimaryBlue,
-                        activeContentColor = Color.White,
+                        activeContainerColor = accent,
+                        activeContentColor = onAccent,
                     ),
                     icon = {},
                 ) {
@@ -181,13 +183,15 @@ internal fun ChooseShortlistTasksContent(
         )
         Button(
             onClick = onDone,
-            colors = ButtonDefaults.buttonColors(containerColor = PrimaryBlue, contentColor = Color.White),
+            colors = ButtonDefaults.buttonColors(containerColor = accent, contentColor = onAccent),
             modifier = Modifier.fillMaxWidth(),
         ) {
             Text(stringResource(Res.string.done))
         }
     }
 }
+
+private val CHOOSER_TABS = listOf(false, true)
 
 @Composable
 private fun SuggestionGroupHeader(suggestion: ShortlistSuggestion) {

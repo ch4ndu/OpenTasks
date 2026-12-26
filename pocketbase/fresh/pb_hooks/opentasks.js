@@ -228,9 +228,16 @@ function write(c, q, files) {
         const value = payload(v)
         const old = row ? decoded(row.getString("payload"), v.collection) : null
         check(!row || !c.importId, "occupied", 409)
-        if (old && old.isDeleted && !value.isDeleted && v.collection !== "task_tags") {
-            check(["categories", "tags", "notes", "countdowns"].includes(v.collection), "deleted", 409)
-            check(compareTime(value.updatedAt, old.updatedAt) > 0, "stale", 409)
+        if (old && old.isDeleted) {
+            check(!["tasks", "attachments", "habits", "habit_checks"].includes(v.collection), "deleted", 409)
+            if (!value.isDeleted && v.collection !== "task_tags") {
+                check(["categories", "tags", "notes", "countdowns"].includes(v.collection), "deleted", 409)
+                check(compareTime(value.updatedAt, old.updatedAt) > 0, "stale", 409)
+            }
+        }
+        if (old && v.collection === "habit_checks") {
+            check(value.isDeleted && value.habitId === old.habitId && value.day === old.day &&
+                value.createdAt === old.createdAt, "immutable", 409)
         }
         return { input: v, row, value, old }
     })
@@ -259,24 +266,111 @@ function write(c, q, files) {
     return { receipt }
 }
 
-// Type-check first so quoted numbers cannot pass as Longs. Keep wide literals exact for lifecycle checks.
+// Type-check first so quoted numbers cannot pass as Longs. Always reject duplicate top-level keys
+// and keep wide integer literals exact for lifecycle checks.
 function decoded(text, collection) {
+    const topLevel = scanTopLevelJsonObject(text)
+    check(topLevel !== null)
     const value = parse(text)
     check(value && typeof value === "object" && !Array.isArray(value))
     const schema = { ...base, ...fields[collection] }
     check(Object.keys(value).length === Object.keys(schema).length)
     for (const name of Object.keys(schema)) {
         check(schema[name](value[name]))
-        if (typeof value[name] !== "number" || Number.isSafeInteger(value[name])) continue
-        const match = new RegExp('"' + name + '"\\s*:\\s*(-?\\d+)\\s*[,}]').exec(text)
-        check(match && Number(match[1]) === value[name])
-        const negative = match[1][0] === "-"
-        const digits = negative ? match[1].slice(1) : match[1]
+        if (typeof value[name] !== "number") continue
+        const literal = topLevel.numberLiterals[name]
+        check(literal && /^(0|-?[1-9]\d*)$/.test(literal) && Number(literal) === value[name])
+        const negative = literal[0] === "-"
+        const digits = negative ? literal.slice(1) : literal
         const limit = negative ? "9223372036854775808" : "9223372036854775807"
         check(digits.length < limit.length || digits.length === limit.length && digits <= limit)
-        value[name] = match[1]
+        if (!Number.isSafeInteger(value[name])) {
+            value[name] = literal
+        }
     }
     return value
+}
+
+function scanTopLevelJsonObject(text) {
+    if (typeof text !== "string") return null
+    let i = 0
+    const len = text.length
+    const skipWs = () => {
+        while (i < len && (text[i] === " " || text[i] === "\t" || text[i] === "\r" || text[i] === "\n")) i++
+    }
+    const readString = () => {
+        if (text[i] !== '"') return null
+        const start = i
+        i++
+        while (i < len) {
+            const ch = text[i]
+            if (ch === "\\") { i += 2; continue }
+            if (ch === '"') {
+                i++
+                try { return JSON.parse(text.slice(start, i)) } catch (_) { return null }
+            }
+            i++
+        }
+        return null
+    }
+    const skipValue = () => {
+        skipWs()
+        if (i >= len) return false
+        const ch = text[i]
+        if (ch === '"') return readString() !== null
+        if (ch === "{" || ch === "[") {
+            let depth = 0
+            while (i < len) {
+                const c = text[i]
+                if (c === '"') { if (readString() === null) return false; continue }
+                if (c === "{" || c === "[") depth++
+                else if (c === "}" || c === "]") { depth--; i++; if (depth === 0) return true; continue }
+                i++
+            }
+            return false
+        }
+        const start = i
+        while (i < len && text[i] !== "," && text[i] !== "}" && text[i] !== "]" &&
+            text[i] !== " " && text[i] !== "\t" && text[i] !== "\r" && text[i] !== "\n") {
+            i++
+        }
+        return i > start
+    }
+    skipWs()
+    if (text[i] !== "{") return null
+    i++
+    const seenKeys = new Set()
+    const numberLiterals = Object.create(null)
+    while (i < len) {
+        skipWs()
+        if (text[i] === "}") {
+            i++
+            skipWs()
+            return i === len ? { numberLiterals } : null
+        }
+        const key = readString()
+        if (key === null || seenKeys.has(key)) return null
+        seenKeys.add(key)
+        skipWs()
+        if (text[i] !== ":") return null
+        i++
+        skipWs()
+        const valueStart = i
+        if (!skipValue()) return null
+        const rawValue = text.slice(valueStart, i)
+        if (/^-?\d+$/.test(rawValue)) {
+            numberLiterals[key] = rawValue
+        }
+        skipWs()
+        if (text[i] === ",") { i++; continue }
+        if (text[i] === "}") {
+            i++
+            skipWs()
+            return i === len ? { numberLiterals } : null
+        }
+        return null
+    }
+    return null
 }
 
 function compareTime(a, b) {
@@ -327,11 +421,81 @@ const fields = {
     task_completions: {
         taskId: key, title: string, categoryId: key, categoryName: string, completedAt: long, occurrenceAt: nullable(long),
     },
+    habits: {
+        title: string, icon: string, timeOfDay: oneOf("NONE", "MORNING", "DAYTIME", "EVENING"),
+        timesPerDay: integer, sortOrder: integer,
+    },
+    habit_checks: { habitId: key, day: long },
+}
+
+function utf8ByteLength(text) {
+    let bytes = 0
+    for (let i = 0; i < text.length; i++) {
+        const code = text.charCodeAt(i)
+        if (code <= 0x7f) {
+            bytes += 1
+        } else if (code <= 0x7ff) {
+            bytes += 2
+        } else if (code >= 0xd800 && code <= 0xdbff && i + 1 < text.length) {
+            const next = text.charCodeAt(i + 1)
+            if (next >= 0xdc00 && next <= 0xdfff) {
+                bytes += 4
+                i++
+            } else {
+                bytes += 3
+            }
+        } else {
+            bytes += 3
+        }
+    }
+    return bytes
+}
+
+function scalarUtf8Bytes(record) {
+    let total = 0
+    for (const k of Object.keys(record)) {
+        const val = record[k]
+        total += utf8ByteLength(val === null ? "null" : String(val))
+    }
+    return total
+}
+
+const syncNonBlank = /[^\u0009-\u000d\u001c-\u001f \u00a0\u1680\u2000-\u200a\u2028\u2029\u202f\u205f\u3000\ufeff]/
+const isSyncBlank = s => !syncNonBlank.test(s)
+
+function canonicalSubtasksOrNull(raw) {
+    if (!string(raw)) return null
+    let items
+    try {
+        items = parse(raw)
+    } catch (_) {
+        return null
+    }
+    if (!Array.isArray(items)) return null
+    for (const item of items) {
+        if (!item || typeof item !== "object" || Array.isArray(item)) return null
+        if (Object.keys(item).length !== 3 || !string(item.id) || !string(item.text) || !bool(item.isChecked)) return null
+    }
+    return JSON.stringify(items.map(item => ({ id: item.id, text: item.text, isChecked: item.isChecked })))
+}
+
+function hasStrictSubtaskIdentities(raw) {
+    const items = parse(raw)
+    if (!Array.isArray(items)) return false
+    const seen = new Set()
+    for (const item of items) {
+        if (!item || typeof item !== "object" || Array.isArray(item)) return false
+        if (Object.keys(item).length !== 3 || !string(item.id) || !string(item.text) || !bool(item.isChecked)) return false
+        if (isSyncBlank(item.id) || isSyncBlank(item.text) || seen.has(item.id)) return false
+        seen.add(item.id)
+    }
+    return true
 }
 
 function payload(input) {
     check(string(input.payload) && input.payload.length <= 1048576)
     const v = decoded(input.payload, input.collection)
+    check(scalarUtf8Bytes(v) <= 1040000)
     check(v.id === input.id)
     if (input.collection === "categories") {
         check(!v.isDeleted || v.id !== "00000000-0000-0000-0000-000000000001")
@@ -344,18 +508,22 @@ function payload(input) {
         check(v.advanceFrom === null || v.completionId && v.status !== "DONE" && v.recurrenceType !== "NONE" &&
             v.deadline !== null && compareTime(v.deadline, v.advanceFrom) > 0)
         const items = parse(v.subtasks)
-        check(Array.isArray(items) && items.every(item => item && Object.keys(item).length === 3 &&
-            string(item.id) && string(item.text) && bool(item.isChecked)))
+        check(Array.isArray(items) && items.every(item => item && typeof item === "object" && !Array.isArray(item) &&
+            Object.keys(item).length === 3 && string(item.id) && string(item.text) && bool(item.isChecked)))
+        check(v.subtasks === JSON.stringify(items.map(item => ({ id: item.id, text: item.text, isChecked: item.isChecked }))))
     } else if (input.collection === "notes") {
         for (const list of [v.tagIds, v.linkedNoteIds]) {
             const ids = parse(list)
             check(Array.isArray(ids) && ids.every(key) && new Set(ids).size === ids.length)
+            check(list === JSON.stringify(ids))
         }
         check(!parse(v.linkedNoteIds).includes(v.id))
     } else if (input.collection === "task_tags") {
         check(!v.taskId.includes(":") && !v.tagId.includes(":") && v.id === v.taskId + ":" + v.tagId)
     } else if (input.collection === "task_completions") {
         check(v.occurrenceAt === null || v.id === v.taskId + ":" + v.occurrenceAt)
+    } else if (input.collection === "habits") {
+        check(v.title && v.timesPerDay >= 1 && v.timesPerDay <= 99)
     }
     return v
 }
@@ -374,7 +542,13 @@ function validateEdits(c, edits, observed, files) {
         const row = c.importId ? c.record(collection, id) : observed(collection, id)
         check(row && !parse(row.getString("payload")).isDeleted, "parent", 409)
     }
-    if (task && !task.value.isDeleted) requireLive("categories", task.value.categoryId)
+    if (task && !task.value.isDeleted) {
+        requireLive("categories", task.value.categoryId)
+        const oldCanonical = task.old ? canonicalSubtasksOrNull(task.old.subtasks) : null
+        if (!(oldCanonical !== null && oldCanonical === task.value.subtasks)) {
+            check(hasStrictSubtaskIdentities(task.value.subtasks))
+        }
+    }
     if (input.collection === "task_tags" && !value.isDeleted) {
         requireLive("tasks", value.taskId)
         requireLive("tags", value.tagId)

@@ -90,9 +90,24 @@ internal data class TaskEdit(
         }
     }
 
+    // Same-lifecycle moved anchor OR reopened recurring task whose first queued edit credits its schedule.
+    fun reviewLinkedCompletion(): TaskEdit? {
+        if (completion != null || mine.isDeleted) return null
+        val next = following.firstOrNull() ?: return null
+        val event = next.completion ?: return null
+        val anchor = storedMine ?: return null
+        val before = next.storedBase ?: return null
+        return next.takeIf {
+            it.base.ownerId == base.ownerId && it.mine.id == mine.id && !it.mine.isDeleted && it.storedMine != null &&
+                it.generation <= generation && it.base.lifecycleId == nextLifecycle && it.nextLifecycle == event.id &&
+                anchor.sameField(before, ConflictField.SCHEDULE)
+        }
+    }
+
     fun reviewMine(): Task {
-        val credit = linkedCompletion() ?: return mine
-        return mine.withFields(credit.mine, setOf(ConflictField.SCHEDULE)).checkedTask(credit.advanceFrom != null)
+        val credit = reviewLinkedCompletion() ?: return mine
+        return mine.withFields(credit.mine, setOf(ConflictField.SCHEDULE))
+            .checkedTask(credit.advanceFrom != null, authoritativeUtc = credit.storedMine)
     }
 
     /**
@@ -162,7 +177,11 @@ internal fun TaskEdit?.acknowledge(
         underReview = review.fields,
     )
     // Only the completion proposal clears membership. The accepted open row still owns it.
-    val proposal = if (ConflictField.SCHEDULE in review.fields) remaining.reviewMine().checkedTask(held?.occurrenceAt != null)
-        else remaining.mine
+    val proposal = if (ConflictField.SCHEDULE in review.fields) {
+        remaining.reviewMine().checkedTask(
+            held?.occurrenceAt != null,
+            authoritativeUtc = remaining.reviewLinkedCompletion()?.storedMine ?: remaining.storedMine,
+        )
+    } else remaining.mine
     return TaskAcknowledgement(remaining, confirmed.copy(original = original, mine = proposal))
 }

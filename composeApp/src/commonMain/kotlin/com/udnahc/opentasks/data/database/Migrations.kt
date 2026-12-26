@@ -322,3 +322,29 @@ val MIGRATION_17_18 = object : Migration(17, 18) {
         connection.execSQL("CREATE INDEX index_sync_conflict_files_path ON sync_conflict_files(path)")
     }
 }
+
+val MIGRATION_18_19 = object : Migration(18, 19) {
+    override fun migrate(connection: SQLiteConnection) {
+        connection.execSQL("""
+            CREATE TABLE habits (
+                id TEXT NOT NULL PRIMARY KEY, title TEXT NOT NULL, icon TEXT NOT NULL, timeOfDay TEXT NOT NULL,
+                timesPerDay INTEGER NOT NULL, sortOrder INTEGER NOT NULL, pbId TEXT, isSynced INTEGER NOT NULL,
+                isDeleted INTEGER NOT NULL, createdAt INTEGER NOT NULL, updatedAt INTEGER NOT NULL
+            )
+        """.trimIndent())
+        connection.execSQL("CREATE INDEX index_habits_isDeleted_sortOrder ON habits(isDeleted, sortOrder)")
+        connection.execSQL("CREATE INDEX index_habits_isSynced ON habits(isSynced)")
+        connection.execSQL("CREATE INDEX index_habits_pbId ON habits(pbId)")
+        connection.execSQL("""
+            CREATE TABLE habit_checks (
+                id TEXT NOT NULL PRIMARY KEY, habitId TEXT NOT NULL, day INTEGER NOT NULL, pbId TEXT,
+                isSynced INTEGER NOT NULL, isDeleted INTEGER NOT NULL, createdAt INTEGER NOT NULL,
+                updatedAt INTEGER NOT NULL
+            )
+        """.trimIndent())
+        connection.execSQL("CREATE INDEX index_habit_checks_isDeleted_day ON habit_checks(isDeleted, day)")
+        connection.execSQL("CREATE INDEX index_habit_checks_habitId_day ON habit_checks(habitId, day)")
+        connection.execSQL("CREATE INDEX index_habit_checks_isSynced ON habit_checks(isSynced)")
+        connection.execSQL("CREATE INDEX index_habit_checks_pbId ON habit_checks(pbId)")
+    }
+}

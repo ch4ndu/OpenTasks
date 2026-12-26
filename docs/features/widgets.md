@@ -1,34 +1,29 @@
-# Android Widgets
+[Engineering Guide](../engineering/README.md) / Device integration
 
-## Overview
+# Android widgets
 
-OpenTasks includes Android Glance widgets for quick task and calendar access from the home screen. Widget functionality is Android-only.
+OpenTasks provides three Android Glance widgets. For home screen setup, see [settings and widgets](../user-guide/settings.md). The implementation lives in [the Android widget package](../../androidApp/src/main/kotlin/com/udnahc/opentasks/widget/).
 
-## User Flow
+## Data and navigation
 
-Users can add and configure:
+`WidgetDataProvider` reads DAOs directly for compact views outside the screen ViewModels. The summaries intentionally limit what fits.
 
-- Task widget for filtered task lists.
-- Calendar widget for month-style task and countdown indicators.
-- Week widget for week-style task and countdown indicators.
+| Widget | Data | Tap destination |
+| --- | --- | --- |
+| Task | Up to 15 unfinished tasks. Filter by **All**, **Today**, **Tomorrow**, **Next 7 Days** or list. Sort by date, priority or name. | **Open task** carries the task ID. **Go to list** opens the Tasks overview without a category. |
+| Calendar | Up to two entries per day in the month. | Calendar on the selected civil date. |
+| Week | Up to one entry per day. | Calendar on the selected civil date. |
 
-Task widget filters include all tasks, today, tomorrow, next seven days, and category. Sorting supports date, priority, and name where the widget configuration exposes it.
+Calendar and Week include completed tasks. They project recurring countdowns to the effective occurrence before grouping by day. Neither view edits tasks inline.
 
-## Technical Design
+`MainActivity` publishes a new `WidgetNavigationEvent` for each tap, including repeated intents. Keep a pending event across recreation or a running bulk action. Acknowledge only that event after delivery or account rejection. Calendar applies the date before acknowledging it. Month navigation uses a distinct intent URI for the widget ID, direction and account boundary.
 
-Widget code lives in `androidApp/src/main/kotlin/.../widget/`. `WidgetDataProvider` reads DAOs directly as a boundary exception because widgets need a compact Android-only data source outside normal screen ViewModels.
+## Preferences and refresh
 
-Widgets use Glance state for preferences and refresh triggers. `WidgetRefreshCallbacks` integrates app writes and sync events with widget refresh behavior. Widget click actions launch app activities or navigation targets through Android intents.
+Widget reads, saves, refreshes and clicks check the active owner and epoch in Local only, Firebase and PocketBase. Reject stale callbacks after clear, upload, logout or switch. A failed preference write keeps the draft or filter for retry. A failed refresh after a successful write leaves the preference saved.
 
-Widget reads, configuration, refresh, and click actions validate the durable active-cache owner and boundary epoch before DAO access. They work in both Local only and Firebase modes; callbacks from a previous local/remote epoch are rejected after clear, conversion, logout, or account switch.
+`WidgetRefreshCallbacks` connects app writes and sync to widget refreshes. Use widget helpers to update Glance state before calling `update()`. Load fresh data inside `provideContent` using `produceState` keyed on that state.
 
-Calendar and week widgets merge task dates and countdown dates into compact day summaries. To keep widgets readable, they cap the number of displayed items per day.
+`SyncWorker` can maintain reminders and all three widget families offline. It skips network work in Local only and rechecks the same account after a remote pass. Ordinary network or widget failures allow independent local steps to run. Authentication rejection, cancellation or an account change stops later work.
 
-## Shared Capabilities
-
-- [Sync and Storage](common/sync-and-storage.md) for local data reads and refresh behavior after sync.
-- [Reminders](common/reminders.md) for the notification flows that may bring users back to task screens.
-
-## Current Limitations
-
-Widgets are available only on Android. They intentionally use compact summaries and do not expose the full task editor, notes, or attachment viewer inline.
+See [Glance implementation rules](../ai/widgets.md) and [provider release checks](../runbooks/sync-provider-verification.md) for stale taps and account switches.

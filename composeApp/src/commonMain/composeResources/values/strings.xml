@@ -458,6 +458,7 @@
     <string name="account_email">Email</string>
     <string name="account_password">Password</string>
     <string name="account_storage_warning">Credential storage note: %1$s</string>
+    <string name="account_storage_warning_owner_only_file">Desktop sign-in uses an owner-only token file on this platform; native credential storage is unavailable.</string>
     <string name="account_restore">Restore session</string>
     <string name="account_restoring">Restoring your session…</string>
     <string name="account_restore_failed">Session restoration failed. Retry, or sign in again.</string>
@@ -517,9 +518,10 @@
     <string name="upload_attachments">Attachments</string>
     <string name="upload_task_tags">Task tags</string>
     <string name="upload_countdowns">Countdowns</string>
+    <string name="upload_habit_checks">Habit completions</string>
     <string name="firebase_other">Other records</string>
     <string name="clear_local_data">Clear local data</string>
-    <string name="clear_local_data_description">Delete all local tasks, categories, notes, countdowns, and attachments.</string>
+    <string name="clear_local_data_description">Delete all local tasks, categories, notes, countdowns, habits, and attachments.</string>
     <string name="clear_local_data_confirm_title">Clear all local data?</string>
     <string name="clear_local_data_confirm_message">This permanently deletes all task data and attachments stored by OpenTasks on this device.</string>
 
@@ -545,6 +547,8 @@
     <string name="widget_filter_picker_title">Choose List</string>
     <string name="widget_empty_tasks">No upcoming tasks</string>
     <string name="widget_settings_title">Widget Settings</string>
+    <string name="widget_settings_save_failed">Could not save widget settings. Tap Save to try again.</string>
+    <string name="widget_filter_save_failed">Could not save the filter. Select a filter to try again.</string>
     <string name="calendar_widget_title">Calendar Widget</string>
     <string name="week_widget_title">Week Widget</string>
     <string name="widget_settings_section_appearance">Appearance</string>
@@ -659,6 +663,33 @@
     <string name="shortlist_group_no_date">No due date</string>
     <string name="shortlist_sheet_footer">Tasks stay shortlisted until completed or removed.</string>
     <string name="shortlist_no_candidates">No other unfinished tasks to add.</string>
+    <string name="track">Track</string>
+    <string name="countdowns">Countdowns</string>
+    <string name="habits_empty">Add a habit to start tracking your week.</string>
+    <string name="habit_add">Add habit</string>
+    <string name="habit_edit">Edit habit</string>
+    <string name="habit_column">Habit</string>
+    <string name="habit_progress">Progress</string>
+    <string name="habit_name">Name</string>
+    <string name="habit_emoji">Emoji</string>
+    <string name="habit_when">When</string>
+    <string name="habit_when_none">Any time</string>
+    <string name="habit_when_morning">Morning</string>
+    <string name="habit_when_daytime">Daytime</string>
+    <string name="habit_when_evening">Evening</string>
+    <string name="habit_times_per_day">Times per day</string>
+    <string name="habit_fewer_times">Fewer times per day</string>
+    <string name="habit_more_times">More times per day</string>
+    <string name="habit_add_one">Add one</string>
+    <string name="habit_remove_one">Remove one</string>
+    <string name="habit_day_label">%1$s, %2$s</string>
+    <string name="habit_day_count">%1$d of %2$d</string>
+    <string name="habit_days_met">%1$d of 7 days complete</string>
+    <string name="habit_delete">Delete habit</string>
+    <string name="habit_delete_title">Delete habit?</string>
+    <string name="habit_delete_message">This habit and its history will no longer be shown.</string>
+    <string name="habit_save_failed">Could not save your changes. Try again.</string>
+    <string name="habit_update_failed">Could not update habit</string>
     <string name="weekly_review">Weekly review</string>
     <string name="completion_logbook">Completion logbook</string>
     <string name="bulk_tasks">Bulk task actions</string>
@@ -774,4 +805,13 @@
     <string name="dialog_select_image">Select image</string>
     <string name="dialog_select_file_type">Select .%1$s file</string>
     <string name="dialog_save_export_file">Save export file</string>
+    <string name="widget_preview_task_1">Review project proposal</string>
+    <string name="widget_preview_task_2">Prepare meeting agenda</string>
+    <string name="widget_preview_task_3">Update documentation</string>
+    <string name="widget_preview_date_sample">Mar 28</string>
+    <string name="widget_preview_month_sample">March 2026</string>
+    <string name="widget_preview_week_range">Mar 23 - 29</string>
+    <string name="widget_preview_week_task_1">Meeting</string>
+    <string name="widget_preview_week_task_2">Review</string>
+    <string name="widget_preview_week_task_3">Deploy</string>
 </resources>

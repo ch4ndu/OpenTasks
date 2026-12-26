@@ -4,6 +4,7 @@ import androidx.room.TypeConverter
 import com.udnahc.opentasks.data.model.AttachmentSyncState
 import com.udnahc.opentasks.data.model.CountdownType
 import com.udnahc.opentasks.data.model.CountingMode
+import com.udnahc.opentasks.data.model.HabitTimeOfDay
 import com.udnahc.opentasks.data.model.NotifyBeforeUnit
 import com.udnahc.opentasks.data.model.RecurrenceType
 import com.udnahc.opentasks.data.model.SmartListVisibility
@@ -15,7 +16,8 @@ class Converters {
     fun fromStringList(value: List<String>): String = kotlinx.serialization.json.Json.encodeToString(value)
 
     @TypeConverter
-    fun toStringList(value: String): List<String> = kotlinx.serialization.json.Json.decodeFromString(value)
+    fun toStringList(value: String): List<String> =
+        kotlinx.serialization.json.Json.decodeFromString(value)
 
 
     @TypeConverter
@@ -66,6 +68,13 @@ class Converters {
     @TypeConverter
     fun toTaskStatus(value: String): TaskStatus =
         TaskStatus.entries.firstOrNull { it.name == value } ?: TaskStatus.TODO
+
+    @TypeConverter
+    fun fromHabitTimeOfDay(value: HabitTimeOfDay): String = value.name
+
+    @TypeConverter
+    fun toHabitTimeOfDay(value: String): HabitTimeOfDay =
+        HabitTimeOfDay.entries.firstOrNull { it.name == value } ?: HabitTimeOfDay.NONE
 
     @TypeConverter
     fun fromAttachmentSyncState(value: AttachmentSyncState): String = value.name

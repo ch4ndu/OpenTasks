@@ -4,12 +4,15 @@ import org.jetbrains.compose.resources.stringResource
 import opentasks.composeapp.generated.resources.dialog_select_file_type
 import opentasks.composeapp.generated.resources.Res
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import com.udnahc.opentasks.ExternalInputFailure
 import com.udnahc.opentasks.ExternalInputPolicy
 import java.io.ByteArrayOutputStream
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.currentCoroutineContext
@@ -34,43 +37,77 @@ actual fun rememberFileImportLauncher(
     val dialogTitles = ImportFileType.entries.associateWith { type ->
         stringResource(Res.string.dialog_select_file_type, type.extension)
     }
-    return remember(dialogTitles) {
+    val busy = remember { AtomicBoolean(false) }
+    val disposed = remember { AtomicBoolean(false) }
+    val activeDialog = remember { AtomicReference<FileDialog?>(null) }
+    DisposableEffect(Unit) {
+        disposed.set(false)
+        onDispose {
+            disposed.set(true)
+            busy.set(false)
+            activeDialog.getAndSet(null)?.let { dialog ->
+                SwingUtilities.invokeLater { dialog.dispose() }
+            }
+        }
+    }
+    return remember(dialogTitles, scope) {
         { type ->
-            SwingUtilities.invokeLater {
-                try {
-                    val dialog = FileDialog(
-                        null as java.awt.Frame?,
-                        dialogTitles.getValue(type),
-                        FileDialog.LOAD,
-                    )
-                    val file = try {
-                        dialog.filenameFilter = FilenameFilter { _, name -> type.accepts(name) }
-                        dialog.isVisible = true
-                        val directory = dialog.directory
-                        val name = dialog.file
-                        if (directory != null && name != null) File(directory, name) else null
-                    } finally {
-                        dialog.dispose()
+            if (!disposed.get() && busy.compareAndSet(false, true)) {
+                SwingUtilities.invokeLater {
+                    if (disposed.get()) {
+                        busy.set(false)
+                        return@invokeLater
                     }
-                    if (file == null) {
-                        currentOnResult.value(FileImportResult.Cancelled)
-                    } else {
-                        scope.launch {
-                            val result = try {
-                                withContext(Dispatchers.IO) { readImportedFile(file, type) }
-                            } catch (e: CancellationException) {
-                                throw e
-                            } catch (_: Exception) {
-                                FileImportResult.Error(ExternalInputFailure.UNREADABLE)
+                    var launchedRead = false
+                    try {
+                        val dialog = FileDialog(
+                            null as java.awt.Frame?,
+                            dialogTitles.getValue(type),
+                            FileDialog.LOAD,
+                        )
+                        activeDialog.set(dialog)
+                        val file = try {
+                            if (disposed.get()) {
+                                null
+                            } else {
+                                dialog.filenameFilter = FilenameFilter { _, name -> type.accepts(name) }
+                                dialog.isVisible = true
+                                val directory = dialog.directory
+                                val name = dialog.file
+                                if (directory != null && name != null) File(directory, name) else null
                             }
-                            currentCoroutineContext().ensureActive()
-                            currentOnResult.value(result)
+                        } finally {
+                            activeDialog.compareAndSet(dialog, null)
+                            dialog.dispose()
                         }
+                        if (disposed.get()) return@invokeLater
+                        if (file == null) {
+                            currentOnResult.value(FileImportResult.Cancelled)
+                        } else {
+                            launchedRead = true
+                            scope.launch {
+                                try {
+                                    val result = try {
+                                        withContext(Dispatchers.IO) { readImportedFile(file, type) }
+                                    } catch (e: CancellationException) {
+                                        throw e
+                                    } catch (_: Exception) {
+                                        FileImportResult.Error(ExternalInputFailure.UNREADABLE)
+                                    }
+                                    currentCoroutineContext().ensureActive()
+                                    if (!disposed.get()) currentOnResult.value(result)
+                                } finally {
+                                    busy.set(false)
+                                }
+                            }
+                        }
+                    } catch (error: CancellationException) {
+                        throw error
+                    } catch (_: Exception) {
+                        if (!disposed.get()) currentOnResult.value(FileImportResult.Error())
+                    } finally {
+                        if (!launchedRead) busy.set(false)
                     }
-                } catch (error: CancellationException) {
-                    throw error
-                } catch (_: Exception) {
-                    currentOnResult.value(FileImportResult.Error())
                 }
             }
         }

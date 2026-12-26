@@ -127,8 +127,12 @@ internal fun ConflictReviewSheet(viewModel: ConflictReviewViewModel) {
     } else {
         val dimens = OpenTasksTheme.dimens
         Dialog(
-            onDismissRequest = { viewModel.onIntent(ConflictReviewIntent.Close) },
-            properties = DialogProperties(usePlatformDefaultWidth = false),
+            onDismissRequest = { if (!state.busy) viewModel.onIntent(ConflictReviewIntent.Close) },
+            properties = DialogProperties(
+                usePlatformDefaultWidth = false,
+                dismissOnBackPress = !state.busy,
+                dismissOnClickOutside = !state.busy,
+            ),
         ) {
             Surface(
                 modifier = Modifier.padding(dimens.paddingXXLarge).widthIn(max = dimens.taskOverviewMaxWidth),
@@ -158,16 +162,13 @@ internal fun ConflictReviewPanel(state: ConflictReviewState, viewModel: Conflict
     val selected = state.selected
     if (state.confirmingDiscard && selected != null) {
         val cancel = { viewModel.onIntent(ConflictReviewIntent.ConfirmDiscard(selected, false)) }
-        AlertDialog(
-            onDismissRequest = cancel,
-            title = { Text(stringResource(Res.string.conflict_discard_title)) },
-            text = { Text(stringResource(Res.string.conflict_discard_message, selected.title)) },
-            dismissButton = { DialogCancelTextButton(onClick = cancel) },
-            confirmButton = {
-                TextButton(onClick = { viewModel.onIntent(ConflictReviewIntent.Discard(selected)) }) {
-                    Text(stringResource(Res.string.discard), color = MaterialTheme.colorScheme.error)
-                }
-            },
+        ConfirmDestructiveDialog(
+            title = stringResource(Res.string.conflict_discard_title),
+            message = stringResource(Res.string.conflict_discard_message, selected.title),
+            confirmLabel = stringResource(Res.string.discard),
+            enabled = !state.busy,
+            onConfirm = { viewModel.onIntent(ConflictReviewIntent.Discard(selected)) },
+            onDismiss = cancel,
         )
     }
 }
@@ -308,7 +309,7 @@ private fun FieldComparison(
         if (field.field == ConflictField.SCHEDULE) {
             Text(stringResource(Res.string.conflict_schedule_help), style = MaterialTheme.typography.bodySmall)
         }
-        var showSource by remember(field) { mutableStateOf(false) }
+        var showSource by remember(field.field) { mutableStateOf(false) }
         if (field.hasDescriptionSource) {
             TextButton(onClick = { showSource = !showSource }) {
                 Text(stringResource(if (showSource) Res.string.conflict_show_preview else Res.string.conflict_show_source))

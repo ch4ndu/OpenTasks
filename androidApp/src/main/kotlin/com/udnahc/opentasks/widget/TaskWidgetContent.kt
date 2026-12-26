@@ -52,7 +52,7 @@ private fun mainIntent(
         if (taskId != null) putExtra(EXTRA_WIDGET_TASK_ID, taskId)
         if (accountId != null) putExtra(EXTRA_ACCOUNT_ID, accountId)
         putExtra(EXTRA_BOUNDARY_EPOCH, boundaryEpoch)
-        flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
+        flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP
     }
 
 private fun filterPickerIntent(appWidgetId: Int, accountId: String?, boundaryEpoch: Long): Intent =
@@ -72,10 +72,23 @@ private fun filterPickerIntent(appWidgetId: Int, accountId: String?, boundaryEpo
         flags = Intent.FLAG_ACTIVITY_NEW_TASK
     }
 
-private fun taskSettingsIntent(appWidgetId: Int): Intent =
+private fun taskSettingsIntent(
+    appWidgetId: Int,
+    accountId: String?,
+    boundaryEpoch: Long,
+): Intent =
     Intent().apply {
         component = ComponentName(PKG, "$PKG.widget.WidgetSettingsActivity")
+        data = Uri.Builder()
+            .scheme("opentasks")
+            .authority("widget-settings")
+            .appendPath(appWidgetId.toString())
+            .appendPath(accountId.orEmpty())
+            .appendPath(boundaryEpoch.toString())
+            .build()
         putExtra(AppWidgetManager.EXTRA_APPWIDGET_ID, appWidgetId)
+        if (accountId != null) putExtra(EXTRA_ACCOUNT_ID, accountId)
+        putExtra(EXTRA_BOUNDARY_EPOCH, boundaryEpoch)
         flags = Intent.FLAG_ACTIVITY_NEW_TASK
     }
 
@@ -145,7 +158,7 @@ fun TaskWidgetContent(
                 style = TextStyle(color = textColor, fontSize = 20.sp, fontWeight = FontWeight.Bold),
                 modifier = GlanceModifier
                     .padding(start = 4.dp)
-                    .clickable(actionStartActivity(taskSettingsIntent(appWidgetId))),
+                    .clickable(actionStartActivity(taskSettingsIntent(appWidgetId, accountId, boundaryEpoch))),
             )
         }
 

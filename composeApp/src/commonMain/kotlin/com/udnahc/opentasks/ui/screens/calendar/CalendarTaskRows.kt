@@ -48,7 +48,6 @@ import com.udnahc.opentasks.ui.screens.TaskCheckboxButton
 import com.udnahc.opentasks.ui.screens.TaskTitleText
 import com.udnahc.opentasks.ui.theme.isReimagined
 import com.udnahc.opentasks.ui.theme.OpenTasksTheme
-import com.udnahc.opentasks.ui.theme.PrimaryBlue
 import com.udnahc.opentasks.ui.theme.priorityColor
 import opentasks.composeapp.generated.resources.Res
 import opentasks.composeapp.generated.resources.all_day
@@ -238,14 +237,14 @@ internal fun CardTaskRow(
                     Text(
                         text = "$dayPrefix$timeStr",
                         style = MaterialTheme.typography.labelMedium,
-                        color = if (isReimagined) MaterialTheme.colorScheme.primary else PrimaryBlue,
+                        color = MaterialTheme.colorScheme.primary,
                     )
                     if (task.notifyBeforeValue > 0) {
                         Spacer(Modifier.width(dimens.spacerSmall))
                         Icon(
                             painter = painterResource(Res.drawable.ic_alarm),
                             contentDescription = null,
-                            tint = if (isReimagined) MaterialTheme.colorScheme.primary else PrimaryBlue,
+                            tint = MaterialTheme.colorScheme.primary,
                             modifier = Modifier.size(dimens.iconSmall),
                         )
                     }
@@ -300,7 +299,7 @@ internal fun CalendarTaskRow(
                 Text(
                     text = if (isReimagined && row.isAllDay) stringResource(Res.string.all_day) else row.cardTimeText,
                     style = MaterialTheme.typography.labelMedium,
-                    color = if (isReimagined) MaterialTheme.colorScheme.primary else PrimaryBlue,
+                    color = MaterialTheme.colorScheme.primary,
                 )
             }
         }
@@ -430,8 +429,6 @@ internal val LocalCalendarModalBusy = androidx.compose.runtime.staticComposition
 /** Full, virtualized access also covers dense lanes and truncated all-day previews. */
 @Composable
 internal fun CalendarDayItemsButton(day: com.udnahc.opentasks.domain.usecase.task.CalendarDayProjection, onTaskClick: (com.udnahc.opentasks.data.model.Task) -> Unit, onToggleComplete: (com.udnahc.opentasks.data.model.Task) -> Unit, compactOverflowCount: Int? = null, modifier: Modifier = Modifier) {
-    val names = LocalCalendarCategoryNames.current
-    val defaultList = stringResource(opentasks.composeapp.generated.resources.Res.string.inbox)
     var expanded by androidx.compose.runtime.remember { androidx.compose.runtime.mutableStateOf(false) }
     val modalOwner = androidx.compose.runtime.remember { Any() }
     val reportBusy = LocalCalendarModalBusy.current
@@ -451,20 +448,24 @@ internal fun CalendarDayItemsButton(day: com.udnahc.opentasks.domain.usecase.tas
     } else androidx.compose.material3.TextButton(onClick = { expanded = true }, modifier = modifier.fillMaxWidth()) {
         Text(allItemsDescription, maxLines = 1)
     }
-    if (expanded) androidx.compose.material3.AlertDialog(
-        onDismissRequest = { expanded = false },
-        title = { Text(day.formattedDate) },
-        text = {
-            androidx.compose.foundation.lazy.LazyColumn(Modifier.height(OpenTasksTheme.dimens.minPagerHeight)) {
-                items(day.rows.size, key = { day.rows[it].task.id }) { index ->
-                    val row = day.rows[index]
-                    CalendarTaskRow(row = row, categoryName = names[row.task.categoryId] ?: defaultList, onToggleComplete = { onToggleComplete(row.task) }, onClick = { expanded = false; onTaskClick(row.task) })
+    if (expanded) {
+        val names = LocalCalendarCategoryNames.current
+        val defaultList = stringResource(opentasks.composeapp.generated.resources.Res.string.inbox)
+        androidx.compose.material3.AlertDialog(
+            onDismissRequest = { expanded = false },
+            title = { Text(day.formattedDate) },
+            text = {
+                androidx.compose.foundation.lazy.LazyColumn(Modifier.height(OpenTasksTheme.dimens.minPagerHeight)) {
+                    items(day.rows.size, key = { day.rows[it].task.id }) { index ->
+                        val row = day.rows[index]
+                        CalendarTaskRow(row = row, categoryName = names[row.task.categoryId] ?: defaultList, onToggleComplete = { onToggleComplete(row.task) }, onClick = { expanded = false; onTaskClick(row.task) })
+                    }
+                    if (day.rows.isEmpty()) item(key = "empty") { EmptyDayPlaceholder() }
                 }
-                if (day.rows.isEmpty()) item { EmptyDayPlaceholder() }
-            }
-        },
-        confirmButton = { androidx.compose.material3.TextButton(onClick = { expanded = false }) { Text(stringResource(opentasks.composeapp.generated.resources.Res.string.close)) } },
-    )
+            },
+            confirmButton = { androidx.compose.material3.TextButton(onClick = { expanded = false }) { Text(stringResource(opentasks.composeapp.generated.resources.Res.string.close)) } },
+        )
+    }
 }
 
 @Composable
